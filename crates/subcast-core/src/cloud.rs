@@ -91,6 +91,11 @@ async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, offset: f64, l
                 let body = r.text().await.unwrap_or_default();
                 if !status.is_success() {
                     let detail: String = body.chars().take(200).collect();
+                    // Volcengine 45000030: the key is real but this app was never granted the 极速版 ASR resource.
+                    // "Key 无效或没有权限" sent people looking for a typo in a key that worked everywhere else.
+                    if body.contains("45000030") || body.contains("requested resource not") {
+                        return Err(anyhow!("这个 Key 没有开通「录音文件识别（极速版）」。到火山引擎控制台给它开通该服务（volc.bigasr.auc_turbo），或改用本地 Qwen3-ASR"));
+                    }
                     if status.as_u16() == 401 || status.as_u16() == 403 { return Err(anyhow!("识别服务拒绝了请求：Key 无效或没有权限（{detail}）")); }
                     if status.is_client_error() && status.as_u16() != 429 { return Err(anyhow!("识别服务出错（{status}）：{detail}")); }
                     last = format!("{status} {detail}");

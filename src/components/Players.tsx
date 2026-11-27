@@ -56,6 +56,16 @@ function markBlocked(videoId?: string) {
   if (!videoId || wasBlocked(videoId)) return;
   try { localStorage.setItem(BLOCKED_KEY, JSON.stringify([...blockedIds(), videoId].slice(-500))); } catch { /* storage unavailable */ }
 }
+/** 150 does not always mean the owner said no: YouTube returns it for sign-in and age checks too. When the
+ *  direct stream then asks for a sign-in, the "blocked" memory is wrong — drop it so the embed is tried again. */
+function unmarkBlocked(videoId?: string) {
+  if (!videoId) return;
+  try {
+    const ids = blockedIds();
+    if (!ids.includes(videoId)) return;
+    localStorage.setItem(BLOCKED_KEY, JSON.stringify(ids.filter((id) => id !== videoId)));
+  } catch { /* storage unavailable */ }
+}
 
 // Videos the listener switched to the original audio (YouTube's embedded player picks an AI dub by region or
 // language and has no audio menu here): played through the direct stream, which keeps only the original track.
@@ -294,8 +304,20 @@ export function AudioEngine() {
 type StreamMode = "native-hls" | "proxy-hls" | "mp4";
 const nativeHls = () => document.createElement("video").canPlayType("application/vnd.apple.mpegurl") !== "";
 /** How long to wait for a video address (yt-dlp, its bot-check retries, the proxy) before trying something else.
- *  The backend has its own, longer limit; this keeps the player from spinning for minutes. */
-const STREAM_WAIT = 40_000;
+ *  The backend gives up at 75 s with the real reason (a bot check, a dead proxy); waiting past that keeps the
+ *  player from turning that reason into a misleading "network timed out" of its own. */
+const STREAM_WAIT = 85_000;
+/** One lookup per (video, mode, freshness). A remount, the retry button and a second player instance must not
+ *  each start yt-dlp: they would queue on the backend's per-video lock and time out together. */
+const streamLookups = new Map<string, Promise<{ url: string; kind: "hls" | "mp4"; duration?: number | null }>>();
+function streamOnce(videoId: string, mode: StreamMode, fresh = false) {
+  const key = `${videoId}|${mode}|${fresh}`;
+  const running = streamLookups.get(key);
+  if (running) return running;
+  const p = api.youtubeStream(videoId, mode, fresh).finally(() => streamLookups.delete(key));
+  streamLookups.set(key, p);
+  return p;
+}
 /** How long a direct stream may take to show its first frame's details (its length) before it counts as stuck. */
 const STALL_WAIT = 20_000;
 /** Play loading this long gets a "loading slowly" note with the ways out (audio, YouTube). */
@@ -358,7 +380,21 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
     setNative(null); setDirect(true);
     setError(t("{reason}。{detail}", { reason: why, detail }));
   };
-  const fallback = async (why: string, noRoute = false) => {
+  /** Failures with their own answer: a YouTube sign-in, or macOS refusing the browser's data. Returns true when
+   *  the player has taken over and the caller should not fall through to the generic error. */
+  const handleStreamProblem = (msg: string, why: string) => {
+    // YouTube wants a signed-in browser: ask once, here, instead of failing or silently falling back to audio.
+    if (isBotCheck(msg)) {
+      unmarkBlocked(ep.videoId);
+      if (mine()) waiting(false);
+      setBotCheck(why);
+      setBotWhy(browserLocked(msg) ? "locked" : signInExpired(msg) ? "expired" : "ask");
+      return true;
+    }
+    if (needsBrowserAccess(msg)) { if (mine()) waiting(false); setDenied(why); return true; }
+    return false;
+  };
+  const fallback = async (why: string, noRoute = false, fresh = false) => {
     if (resolving.current) return;
     resolving.current = true;
     viaApp.current ||= noRoute;
@@ -377,7 +413,7 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
     // Play was pressed (or it was playing): the direct stream picks up where the embed left off.
     const wanted = () => { const s = useStore.getState(); return s.current?.id === ep.id && (!!s.loadingSince || s.playWhenReady === ep.id || s.playing); };
     try {
-      const stream = await withTimeout(api.youtubeStream(ep.videoId!, mode), STREAM_WAIT);
+      const stream = await withTimeout(streamOnce(ep.videoId!, mode, fresh), STREAM_WAIT);
       plan.current = mode === "native-hls" ? ["proxy-hls", "mp4"] : mode === "proxy-hls" ? ["mp4"] : [];
       playingMode.current = mode; loadedOnce.current = false;
       if (wanted()) useStore.getState().set({ playWhenReady: ep.id });
@@ -385,14 +421,14 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
     }
     catch (e) {
       const msg = typeof e === "string" ? e : String((e as any)?.message ?? e);
-      // YouTube wants a signed-in browser: ask once, here, instead of failing or silently falling back to audio.
-      if (isBotCheck(msg)) { if (mine()) waiting(false); setBotCheck(why); setBotWhy(browserLocked(msg) ? "locked" : signInExpired(msg) ? "expired" : "ask"); return; }
-      if (needsBrowserAccess(msg)) { if (mine()) waiting(false); setDenied(why); return; }
-      giveUp(why, tr(msg));
+      if (handleStreamProblem(msg, why)) return;
+      // The embed's reason ("not embeddable", "no response") is not why the direct stream failed. Blaming the
+      // author for a bot check or a dead proxy sent people after the wrong fix (issue #80).
+      giveUp(t("视频无法播放"), tr(msg) || t("可能是网络或代理不通，检查代理设置后重试，或在 YouTube 打开"));
     }
     finally { resolving.current = false; setFallingBack(null); void off.then((f) => f()); }
   };
-  const retry = () => { setError(null); void fallback(t("重新获取视频")); };
+  const retry = () => { setError(null); void fallback(t("重新获取视频"), false, true); };
   // The stream on screen failed or never started (expired address, no route from the WebView, HLS unsupported):
   // everything through the app's proxy, then the MP4; then the audio, or a clear error.
   const fetching = useRef(false);
@@ -410,15 +446,20 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
     const resume = mine() && (s.playing || !!s.loadingSince || s.playWhenReady === ep.id);
     if (mine()) waiting(true);
     setFallingBack(t("视频没能播放，正在换一种方式…"));
-    void withTimeout(api.youtubeStream(ep.videoId!, mode, true), STREAM_WAIT).then(
+    void withTimeout(streamOnce(ep.videoId!, mode, true), STREAM_WAIT).then(
       (stream) => { fetching.current = false; setFallingBack(null); playingMode.current = mode; if (resume) useStore.getState().set({ playWhenReady: ep.id }); setNative(stream); },
       // This kind can't be had either: on to the next one (or the audio, or the error).
-      () => { fetching.current = false; setFallingBack(null); failed(); });
+      (e) => {
+        fetching.current = false; setFallingBack(null);
+        const msg = typeof e === "string" ? e : String((e as any)?.message ?? e);
+        if (handleStreamProblem(msg, t("重新获取视频"))) return;
+        failed();
+      });
   };
   const [botCheck, setBotCheck] = useState<string | null>(null);
   /** Why the check is being shown: never signed in, the browser's sign-in is unreadable, or SubCast's expired. */
   const [botWhy, setBotWhy] = useState<"ask" | "locked" | "expired">("ask");
-  const signIn = useYouTubeSignIn(() => { const why = botCheck ?? ""; setBotCheck(null); void fallback(why); });
+  const signIn = useYouTubeSignIn(() => { const why = botCheck ?? ""; setBotCheck(null); void fallback(why, false, true); });
   /** macOS refused access to the browser's data; holds the reason to retry with. */
   const [denied, setDenied] = useState<string | null>(null);
   const [browser, setBrowser] = useState(useStore.getState().settings.ytCookiesBrowser || "chrome");
@@ -426,7 +467,7 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
     const why = botCheck ?? "";
     setBotCheck(null);
     await useStore.getState().saveSettings({ ytCookiesBrowser: browser });
-    void fallback(why);
+    void fallback(why, false, true);
   };
   useEffect(() => { setNative(null); setError(null); setDenied(null); plan.current = []; }, [ep.id]);
   // Known to refuse embedding: skip the embedded player and fetch the direct stream right away.
@@ -435,7 +476,7 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
   useEffect(() => setLocalBroken(false), [ep.id]);
   const saved = useOffline((s) => s.saved[ep.id]?.path);
   const localVideo = !localBroken && saved && /\.(mp4|m4v|mov|webm)$/i.test(saved) ? saved : undefined;
-  useEffect(() => { if (direct && !localVideo) void fallback(wasBlocked(ep.videoId) ? t("作者限制了嵌入播放") : t("使用原声")); }, []);
+  useEffect(() => { if (direct && !localVideo) void fallback(wasBlocked(ep.videoId) ? t("视频不允许嵌入播放") : t("使用原声")); }, []);
   useEffect(() => {
     const on = (e: Event) => {
       if ((e as CustomEvent<string>).detail !== ep.videoId || native || localVideo) return;
@@ -643,7 +684,7 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError }: { ep: Episode; onF
             if (e.data === 101 || e.data === 150) markBlocked(ep.videoId);
             if (![100, 101, 150, 152, 153].includes(e.data) && mine()) waiting(false);
             if ([100, 101, 150, 152, 153].includes(e.data)) onBlocked(e.data === 100 ? t("视频不存在或已设为私享")
-              : e.data === 101 || e.data === 150 ? t("作者限制了嵌入播放")
+              : e.data === 101 || e.data === 150 ? t("视频不允许嵌入播放")
               : t("YouTube 播放器加载失败（错误 {code}）", { code: e.data }));
             else onError(t("视频无法播放（错误 {code}）", { code: e.data }));
           },

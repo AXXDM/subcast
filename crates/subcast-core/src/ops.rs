@@ -695,9 +695,9 @@ pub async fn youtube_stream(
     .await?;
     emit("resolve", 0.0);
     let lock = stream_lock(video_id);
-    // Bounded: the player gives up after 40 s and tries something else; past this the lookup (and its yt-dlp,
+    // Bounded: the player gives up after 85 s and tries something else; past this the lookup (and its yt-dlp,
     // killed when dropped) stops too instead of holding the network for minutes.
-    let url = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+    let url = tokio::time::timeout(std::time::Duration::from_secs(75), async {
         let _one = lock.lock().await;
         asr::with_ytdlp(&ctx.data, |bin| {
             let v = video_id.to_string();
@@ -1251,7 +1251,13 @@ pub async fn transcribe(
             }
             asr::with_ytdlp(&ctx.data, |bin| {
                 let (v, w, c) = (vid.clone(), work.clone(), cancel.clone());
-                async move { asr::youtube_audio(&bin, &v, &w, c).await }
+                let (sink, id) = (sink.clone(), episode_id.to_string());
+                async move {
+                    asr::youtube_audio(&bin, &v, &w, c, move |p| {
+                        emit_asr(sink.as_ref(), &id, "download", p, None, None);
+                    })
+                    .await
+                }
             })
             .await?
         } else {

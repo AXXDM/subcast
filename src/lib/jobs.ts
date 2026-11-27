@@ -9,7 +9,7 @@ import { subtitleModeFor } from "./settings";
 import { refreshSaved } from "./offline";
 
 // Messages and errors are kept as the backend wrote them (so they can be matched) and translated with tr() where shown.
-export interface AsrJob { stage: "download" | "transcribe" | "done" | "error"; progress: number; message?: string; live: Segment[] }
+export interface AsrJob { stage: "download" | "transcribe" | "done" | "error"; progress: number; message?: string; live: Segment[]; startedAt?: number }
 /** youtube: the publisher's own Chinese subtitles, paired with the original lines by the backend. */
 export type TranslateEngine = "llm" | "google" | "youtube" | "shared";
 export interface TranslationJob { items: (string | null)[]; running: boolean; error?: string; failed: number; engine?: TranslateEngine }
@@ -30,7 +30,7 @@ export function startJobListeners() {
   if (listening) return;
   listening = true;
   listen<AsrEvent>("asr", ({ payload: p }) => {
-    const job = useJobs.getState().asr[p.episodeId] ?? { stage: "download", progress: 0, live: [] };
+    const job = useJobs.getState().asr[p.episodeId] ?? { stage: "download", progress: 0, live: [], startedAt: Date.now() };
     if (p.stage === "segment" && p.segment) patch("asr", p.episodeId, { ...job, live: [...job.live, p.segment] });
     else patch("asr", p.episodeId, { ...job, stage: p.stage as AsrJob["stage"], progress: p.progress, message: p.message ?? undefined });
   });
@@ -69,7 +69,7 @@ export async function loadTranscript(ep: Episode) {
 }
 
 export async function generateTranscript(ep: Episode, model: string, language: string) {
-  patch("asr", ep.id, { stage: "download", progress: 0, live: [] });
+  patch("asr", ep.id, { stage: "download", progress: 0, live: [], startedAt: Date.now() });
   try {
     const { settings } = useStore.getState();
     const cloud = settings.asrEngine !== "local" ? settings.cloudAsr[settings.asrEngine] : undefined;

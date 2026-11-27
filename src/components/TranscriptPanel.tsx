@@ -912,6 +912,15 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
   // checked by now) starts transcribing by itself. The first time still takes a click (it downloads ~1 GB).
   const playing = useStore((s) => s.playing && s.current?.id === ep.id);
   const ready = !!model && (cloud ? cloudKey === true || !cloud.needsKey : model.installed);
+  // Fetching a video's audio spends its first half against YouTube's sign-in check, before a byte arrives and
+  // the progress bar can move; a running clock says "still working" in the meantime.
+  const [, tick] = useState(0);
+  const fetching = asr?.stage === "download" && !asr.progress;
+  useEffect(() => {
+    if (!fetching) return;
+    const timer = window.setInterval(() => tick((n) => n + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [fetching]);
   useEffect(() => {
     if (playing && ready && official === "none" && !asr && !autoStarted.has(ep.id)) { autoStarted.add(ep.id); void generateTranscript(ep, model!.id, settings.asrLanguage); }
   }, [playing, ready, official, !!asr, ep.id]);
@@ -955,7 +964,10 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
         </GenCard>
       );
     }
-    const label = asr.message ? tr(asr.message) : asr.stage === "download" ? t("正在获取音频") : ep.duration ? t("正在识别 · {elapsed} / {total}", { elapsed: clock(asr.progress * ep.duration), total: clock(ep.duration) }) : t("正在识别");
+    const waited = asr.startedAt ? Math.max(0, Math.round((Date.now() - asr.startedAt) / 1000)) : 0;
+    const label = asr.message ? tr(asr.message)
+      : asr.stage === "download" ? (waited >= 3 && !asr.progress ? `${t("正在获取音频")} · ${clock(waited)}` : t("正在获取音频"))
+      : ep.duration ? t("正在识别 · {elapsed} / {total}", { elapsed: clock(asr.progress * ep.duration), total: clock(ep.duration) }) : t("正在识别");
     return (
       <div className="transcript">
         <StatusLine text={`${label} · ${Math.round(asr.progress * 100)}%`} spin progress={asr.progress} action={

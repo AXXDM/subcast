@@ -424,8 +424,9 @@ where F: Fn(PathBuf) -> Fut, Fut: std::future::Future<Output = Result<T>> {
     let bin = ytdlp(data).await?;
     match job(bin.clone()).await {
         Ok(v) => Ok(v),
-        // Cancelled or timed out: a newer yt-dlp wouldn't help, and updating would only double the wait.
-        Err(e) if e.to_string().contains("已取消") || e.to_string().contains("超时") => Err(e),
+        // Cancelled, timed out, or asked to sign in: a newer yt-dlp wouldn't help, and updating would only
+        // double the wait — the listener would see a timeout instead of the real reason.
+        Err(e) if e.to_string().contains("已取消") || e.to_string().contains("超时") || needs_sign_in(&e.to_string()) => Err(e),
         Err(e) => match update_ytdlp(data, true).await {
             Ok(true) => job(data.join("bin").join(exe("yt-dlp"))).await,
             _ => Err(e),
@@ -471,42 +472,65 @@ pub fn ytdlp_command(ytdlp: &Path) -> tokio::process::Command {
     cmd
 }
 
-/// Runs a yt-dlp job and, when YouTube answers with its "confirm you're not a bot" check, tries other YouTube
-/// clients, then a configured cookies file, desktop WebView sign-in, or the listener's browser sign-in.
+/// Runs a yt-dlp job and, when YouTube answers with its "confirm you're not a bot" check, tries a configured
+/// cookies file, the desktop WebView sign-in, or the listener's browser sign-in — and only then another client,
+/// which costs another cold start (about 15–25 s) and rarely defeats a bot check on its own.
 pub async fn with_bot_fallback<T, F, Fut>(job: F) -> Result<T>
 where F: Fn(Vec<String>) -> Fut, Fut: std::future::Future<Output = Result<T>> {
+    let browser = YT_BROWSER.read().clone();
+    // This network needed the browser's sign-in a moment ago: go straight there instead of spending 15 s on the
+    // request that would fail the same way (and count once more against the connection).
+    if !browser.is_empty() && browser_proven() {
+        if let Ok(v) = with_browser_cookies(&job, &browser).await { return Ok(v); }
+    }
     match job(vec![]).await {
-        Err(e) if bot_check(&e.to_string()) => {
-            let alt = vec!["--extractor-args".to_string(), "youtube:player_client=tv,web_safari,mweb".to_string()];
-            match job(alt).await {
-                Err(e2) if bot_check(&e2.to_string()) => {
-                    let file_cookie = YT_COOKIES_FILE.read().clone().filter(|p| p.is_file());
-                    if let Some(jar) = file_cookie {
-                        return job(vec!["--cookies".into(), jar.to_string_lossy().into_owned()]).await;
-                    }
-                    // Signed in to YouTube in SubCast: that sign-in first, it needs no browser.
-                    if let Some(provider) = COOKIE_PROVIDER.get() {
-                        if let Some(jar) = provider().await {
-                            let r = job(vec!["--cookies".into(), jar.to_string_lossy().into_owned()]).await;
-                            let _ = std::fs::remove_file(&jar);
-                            return r.map_err(|e3| if bot_check(&e3.to_string()) { anyhow!(YT_SIGN_IN_AGAIN) } else { e3 });
-                        }
-                    }
-                    let browser = YT_BROWSER.read().clone();
-                    if browser.is_empty() { return Err(anyhow!("YouTube 要求验证「不是机器人」。选一个已登录 YouTube 的浏览器，SubCast 借用它的登录再试")); }
-                    { let b = browser.clone(); tokio::task::spawn_blocking(move || crate::import::ensure_browser_access(&b)).await??; }
-                    job(vec!["--cookies-from-browser".into(), browser.clone()]).await
-                        .map_err(|e3| {
-                            let m = e3.to_string();
-                            if bot_check(&m) { anyhow!("YouTube 仍然要求验证。请在 {browser} 里打开 youtube.com 确认已登录后再试") }
-                            else if browser_locked(&m) { anyhow!("YouTube 要求验证「不是机器人」。{browser} 把登录信息加密了，SubCast 读不到，请在 SubCast 里登录 YouTube") }
-                            else { e3 }
-                        })
-                }
-                other => other,
+        Ok(v) => Ok(v),
+        Err(e) if !bot_check(&e.to_string()) => Err(e),
+        Err(_) => {
+            // Bound first: an `if let` scrutinee keeps its temporaries (the read guard) alive for the whole block,
+            // which would make this future non-Send across the `.await` below.
+            let file_cookie = YT_COOKIES_FILE.read().clone().filter(|p| p.is_file());
+            if let Some(jar) = file_cookie {
+                return job(vec!["--cookies".into(), jar.to_string_lossy().into_owned()]).await
+                    .map_err(|e| if bot_check(&e.to_string()) { anyhow!(YT_SIGN_IN_AGAIN) } else { e });
             }
+            // Signed in to YouTube in SubCast: that sign-in first, it needs no browser.
+            if let Some(provider) = COOKIE_PROVIDER.get() {
+                if let Some(jar) = provider().await {
+                    let r = job(vec!["--cookies".into(), jar.to_string_lossy().into_owned()]).await;
+                    let _ = std::fs::remove_file(&jar);
+                    return r.map_err(|e| if bot_check(&e.to_string()) { anyhow!(YT_SIGN_IN_AGAIN) } else { e });
+                }
+            }
+            if !browser.is_empty() {
+                return with_browser_cookies(&job, &browser).await;
+            }
+            // Nothing to sign in with: another client can still play some videos without an account.
+            let alt = vec!["--extractor-args".to_string(), "youtube:player_client=tv,web_safari,mweb".to_string()];
+            job(alt).await.map_err(|e| if bot_check(&e.to_string()) { anyhow!(YT_NEEDS_SIGN_IN) } else { e })
         }
-        other => other,
+    }
+}
+
+/// One lookup with the listener's browser sign-in. macOS may refuse the browser's data folder; that error is
+/// passed through so the interface can offer the permission instead of blaming the video.
+async fn with_browser_cookies<T, F, Fut>(job: &F, browser: &str) -> Result<T>
+where F: Fn(Vec<String>) -> Fut, Fut: std::future::Future<Output = Result<T>> {
+    let b = browser.to_string();
+    tokio::task::spawn_blocking(move || crate::import::ensure_browser_access(&b)).await??;
+    match job(vec!["--cookies-from-browser".into(), browser.to_string()]).await {
+        // Remembered, so the next lookup skips the doomed request first (30 minutes).
+        Ok(v) => { note_browser_worked(); Ok(v) }
+        Err(e) => {
+            let m = e.to_string();
+            if bot_check(&m) {
+                return Err(anyhow!("YouTube 仍然要求验证。请在 {browser} 里打开 youtube.com 确认已登录后再试"));
+            }
+            if browser_locked(&m) {
+                return Err(anyhow!("YouTube 要求验证「不是机器人」。{browser} 把登录信息加密了，SubCast 读不到，请在 SubCast 里登录 YouTube"));
+            }
+            Err(e)
+        }
     }
 }
 
@@ -529,8 +553,41 @@ fn knows_js_runtimes(ytdlp: &Path) -> bool {
     ok
 }
 
+/// What to tell the listener when YouTube wants a sign-in and SubCast has no usable one.
+pub const YT_NEEDS_SIGN_IN: &str = "YouTube 要求验证「不是机器人」。选一个已登录 YouTube 的浏览器，SubCast 借用它的登录再试"; // i18n-ignore (the interface shows its own text)
+
 /// The sign-in made in SubCast no longer satisfies YouTube (signed out elsewhere, or expired).
 pub const YT_SIGN_IN_AGAIN: &str = "YouTube 要求验证「不是机器人」。在 SubCast 里登录的 YouTube 已失效，请重新登录"; // i18n-ignore (the interface shows its own text)
+
+/// Videos YouTube just asked to sign in for, and until when. The player can ask twice (a remount, the retry
+/// button, two actions racing); the second lookup would otherwise queue behind the first and run yt-dlp again,
+/// pushing the pair past the caller's timeout — which then reports "获取视频地址超时" instead of the sign-in.
+static SIGN_IN_UNTIL: once_cell::sync::Lazy<parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+    once_cell::sync::Lazy::new(Default::default);
+/// Long enough to absorb a second lookup in flight; short enough that signing in and pressing play again works.
+const SIGN_IN_MEMORY: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn sign_in_recent(video_id: &str) -> bool {
+    let mut m = SIGN_IN_UNTIL.lock();
+    m.retain(|_, at| at.elapsed() < SIGN_IN_MEMORY);
+    m.contains_key(video_id)
+}
+
+fn note_sign_in(video_id: &str) {
+    SIGN_IN_UNTIL.lock().insert(video_id.to_string(), std::time::Instant::now());
+}
+
+/// Either yt-dlp's English "confirm you're not a bot", or one of the sign-in texts this module produces.
+fn needs_sign_in(msg: &str) -> bool { bot_check(msg) || msg.contains("不是机器人") } // i18n-ignore (a match, not text shown)
+
+/// Until when the browser's sign-in is known to be what YouTube wants from this network. Set after a lookup
+/// with browser cookies succeeded, cleared by nothing but time: the plain request would fail the same way.
+static BROWSER_PROVEN: once_cell::sync::Lazy<parking_lot::Mutex<Option<std::time::Instant>>> =
+    once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
+const BROWSER_PROVEN_FOR: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+fn browser_proven() -> bool { BROWSER_PROVEN.lock().is_some_and(|at| at.elapsed() < BROWSER_PROVEN_FOR) }
+fn note_browser_worked() { *BROWSER_PROVEN.lock() = Some(std::time::Instant::now()); }
 
 /// yt-dlp could not read the browser's cookies because the browser encrypts them for itself (Chrome 127+ on
 /// Windows, yt-dlp issue 10927), or the browser holds its cookie file open.
@@ -541,29 +598,47 @@ fn browser_locked(msg: &str) -> bool {
 
 fn bot_check(msg: &str) -> bool { let m = msg.to_lowercase(); m.contains("confirm you") && m.contains("bot") || m.contains("sign in to confirm") }
 
-/// Downloads a video's audio (with the bot-check fallbacks).
-pub async fn youtube_audio(ytdlp: &Path, video_id: &str, dir: &Path, cancel: Arc<AtomicBool>) -> Result<PathBuf> {
-    with_bot_fallback(|extra| { let c = cancel.clone(); async move { let x: Vec<&str> = extra.iter().map(String::as_str).collect(); youtube_audio_with(ytdlp, video_id, dir, c, &x).await } }).await
+/// Downloads a video's audio (with the bot-check fallbacks). `progress` gets yt-dlp's own 0–1 percentages: a
+/// download that reports nothing leaves the interface at 0 % for a minute while it waits for a bot check.
+pub async fn youtube_audio(ytdlp: &Path, video_id: &str, dir: &Path, cancel: Arc<AtomicBool>, progress: impl Fn(f64) + Send + Sync + Clone + 'static) -> Result<PathBuf> {
+    with_bot_fallback(|extra| {
+        let (c, p) = (cancel.clone(), progress.clone());
+        async move {
+            let x: Vec<&str> = extra.iter().map(String::as_str).collect();
+            youtube_audio_with(ytdlp, video_id, dir, c, &x, p).await
+        }
+    }).await
 }
 
-async fn youtube_audio_with(ytdlp: &Path, video_id: &str, dir: &Path, cancel: Arc<AtomicBool>, extra: &[&str]) -> Result<PathBuf> {
+async fn youtube_audio_with(ytdlp: &Path, video_id: &str, dir: &Path, cancel: Arc<AtomicBool>, extra: &[&str], progress: impl Fn(f64)) -> Result<PathBuf> {
     tokio::fs::create_dir_all(dir).await?;
     let template = dir.join(format!("{video_id}.%(ext)s"));
     warm_ytdlp(ytdlp).await;
     let mut cmd = ytdlp_command(ytdlp);
     // m4a (AAC) decodes without ffmpeg; format 18 (mp4 with AAC audio) is the fallback every video has.
-    cmd.args(["-f", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/18", "--no-playlist", "--no-part"]).args(extra).arg("-o").arg(&template);
-    cmd.arg(format!("https://www.youtube.com/watch?v={video_id}")).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    cmd.args(["-f", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/18", "--no-playlist", "--no-part", "--newline"]).args(extra).arg("-o").arg(&template);
+    cmd.arg(format!("https://www.youtube.com/watch?v={video_id}")).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().context("无法启动 yt-dlp")?;
-    let stderr = child.stderr.take();
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<f64>();
+    let reader = tokio::spawn(async move {
+        let Some(s) = stdout else { return };
+        let re = regex::Regex::new(r"\[download\]\s+([\d.]+)%").unwrap();
+        let mut lines = BufReader::new(s).lines();
+        while let Ok(Some(l)) = lines.next_line().await {
+            if let Some(v) = re.captures(&l).and_then(|c| c[1].parse::<f64>().ok()) { let _ = tx.send(v / 100.0); }
+        }
+    });
     let tail = tokio::spawn(async move {
         let mut text = String::new();
         if let Some(s) = stderr { let mut lines = BufReader::new(s).lines(); while let Ok(Some(l)) = lines.next_line().await { text = l; } }
         text
     });
     loop {
+        while let Ok(v) = rx.try_recv() { progress(v.min(0.99)); }
         if cancel.load(Ordering::Relaxed) { let _ = child.kill().await; return Err(anyhow!("已取消")); }
         if let Some(status) = child.try_wait()? {
+            let _ = reader.await;
             let last = tail.await.unwrap_or_default();
             if !status.success() {
                 return Err(anyhow!("下载 YouTube 音频失败：{}", last.chars().take(200).collect::<String>()));
@@ -651,7 +726,16 @@ pub async fn youtube_stream_url(ytdlp: &Path, video_id: &str, hls: bool, fresh: 
     // An address is reused until 20 minutes before YouTube's own expiry (about 6 hours), across restarts.
     let key = format!("{video_id}|{hls}");
     if !fresh { if let Some(url) = streams::get(&key) { return Ok(url); } }
-    let url = with_bot_fallback(|extra| async move { stream_once(ytdlp, video_id, hls, &extra).await }).await?;
+    // A lookup that just heard "sign in" is answered at once: the second caller would only queue behind the
+    // first one and then run the same 15–25 s yt-dlp again. `fresh` skips this (sign-in retry, retry button).
+    if !fresh && sign_in_recent(video_id) { return Err(anyhow!(YT_NEEDS_SIGN_IN)); }
+    let url = with_bot_fallback(|extra| async move { stream_once(ytdlp, video_id, hls, &extra).await })
+        .await
+        .map_err(|e| {
+            if needs_sign_in(&e.to_string()) { note_sign_in(video_id); }
+            e
+        })?;
+    SIGN_IN_UNTIL.lock().remove(video_id);
     streams::put(&key, &url);
     Ok(url)
 }
