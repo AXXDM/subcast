@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/subcast-core", "crates/subcast-cli", "src-tauri"]
+members = ["crates/subcast-core", "crates/subcast-cli", "src-tauri", "mobile/src-tauri"]
 
 [profile.release]
 codegen-units = 1

@@ -1,5 +1,7 @@
 //! Settings defaults, dot-path inspection/mutation, and provider/ASR/TTS resolution aligned with `src/lib/settings.ts`.
-use crate::{agents, cloud, ctx::CoreCtx, llm, ops, speech};
+#[cfg(feature = "desktop")]
+use crate::{agents, cloud, speech};
+use crate::{ctx::CoreCtx, llm, ops};
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -267,6 +269,7 @@ pub struct ResolvedProvider {
 }
 
 fn resolve_id_from_settings(s: &Value, id: &str, model_override: Option<&str>) -> Option<ResolvedProvider> {
+    #[cfg(feature = "desktop")]
     if let Some(kind_name) = id.strip_prefix("cli-") {
         if agents::Kind::parse(kind_name).is_some() {
             let p = &s["providers"][id];
@@ -323,8 +326,13 @@ fn resolve_id_from_settings(s: &Value, id: &str, model_override: Option<&str>) -
 
 pub fn provider_ready(r: &ResolvedProvider) -> bool {
     if r.provider.protocol == "cli" {
+        #[cfg(feature = "desktop")]
+        {
         let kind = agents::Kind::parse(r.provider.id.trim_start_matches("cli-"));
         return kind.and_then(agents::path_of).is_some();
+        }
+        #[cfg(not(feature = "desktop"))]
+        return false;
     }
     !r.provider.model.is_empty()
         && !r.provider.base_url.is_empty()
@@ -355,6 +363,7 @@ pub fn resolve_translate_provider(ctx: &CoreCtx, id_override: Option<&str>, mode
     resolve_id_from_settings(&s, id, model_override)
 }
 
+#[cfg(feature = "desktop")]
 pub fn resolve_cloud_asr(ctx: &CoreCtx, engine_id: Option<&str>, model_override: Option<&str>) -> Result<Option<cloud::CloudAsr>> {
     let s = load_effective(ctx)?;
     let engine = engine_id
@@ -375,6 +384,7 @@ pub fn resolve_cloud_asr(ctx: &CoreCtx, engine_id: Option<&str>, model_override:
     Ok(Some(cfg))
 }
 
+#[cfg(feature = "desktop")]
 pub fn resolve_tts_request(
     ctx: &CoreCtx,
     text: &str,

@@ -1,15 +1,22 @@
 //! Headless application operations shared by the Tauri desktop shell and the `subcast` CLI.
 use crate::ctx::{apply_remote_config, apply_runtime_settings, CoreCtx, ProgressEvent, ProgressSink};
+use crate::{db, feeds, import, llm, model::*, net, qiaomu, transcript, translate, youtube};
+#[cfg(feature = "desktop")]
 use crate::{
-    agents, align, asr, asr_context, clip, cloud, db, feeds, hlsproxy, import, llm, local_tts,
-    model::*, net, offline, qiaomu, shared, speech, transcript, translate, videoclip, youtube,
+    agents, align, asr, asr_context, clip, cloud, hlsproxy, local_tts, offline, shared, speech,
+    videoclip,
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
+#[cfg(feature = "desktop")]
+use anyhow::Context;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
+#[cfg(feature = "desktop")]
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "desktop")]
 use std::sync::Arc;
 
 pub const REMOTE_CONFIG_URL: &str = "https://subcast.qiaomu.ai/tools/config.json";
@@ -67,6 +74,7 @@ pub struct VideoStream {
 
 /// One address lookup per video at a time: a second request (the player and its fallback can both ask) waits for
 /// the first and then finds its address in the cache, instead of starting another yt-dlp.
+#[cfg(feature = "desktop")]
 fn stream_lock(video_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     static LOCKS: once_cell::sync::Lazy<parking_lot::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = once_cell::sync::Lazy::new(Default::default);
     let mut m = LOCKS.lock();
@@ -76,6 +84,7 @@ fn stream_lock(video_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg(feature = "desktop")]
 pub struct Aligned {
     /// same: subtitles fit the file that plays | aligned: `map` converts | unknown: nothing to compare with | failed: files share too little
     pub status: &'static str,
@@ -578,6 +587,7 @@ pub async fn qiaomu_detail(ctx: &CoreCtx, episode_id: &str) -> Result<qiaomu::De
     Ok(qiaomu::Detail { transcript: None, ..d })
 }
 
+#[cfg(feature = "desktop")]
 pub async fn learn_clip(ctx: &CoreCtx, episode_id: &str, start: f64, end: f64) -> Result<String> {
     let data = &ctx.data;
     let done = clip::path_for(data, episode_id, start, end);
@@ -624,6 +634,7 @@ pub async fn learn_clip(ctx: &CoreCtx, episode_id: &str, start: f64, end: f64) -
     Err(anyhow!("没能截取原声"))
 }
 
+#[cfg(feature = "desktop")]
 pub async fn video_clip_prepare(
     ctx: &CoreCtx,
     job_id: &str,
@@ -651,6 +662,7 @@ pub async fn video_clip_prepare(
     res
 }
 
+#[cfg(feature = "desktop")]
 pub async fn video_clip_render(
     ctx: &CoreCtx,
     job_id: &str,
@@ -672,6 +684,7 @@ pub async fn video_clip_render(
     res
 }
 
+#[cfg(feature = "desktop")]
 pub async fn youtube_stream(
     ctx: &CoreCtx,
     video_id: &str,
@@ -719,12 +732,14 @@ pub async fn youtube_stream(
     Ok(VideoStream { url, kind: "mp4", duration })
 }
 
+#[cfg(feature = "desktop")]
 pub async fn prepare_youtube(ctx: &CoreCtx) -> Result<()> {
     let bin = asr::ytdlp(&ctx.data).await?;
     asr::warm_ytdlp(&bin).await;
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 pub async fn download_episode(ctx: &CoreCtx, episode_id: &str, sink: &dyn ProgressSink) -> Result<offline::Saved> {
     if let Some(s) = offline::find(&ctx.data, episode_id) {
         return Ok(s);
@@ -743,6 +758,7 @@ pub async fn download_episode(ctx: &CoreCtx, episode_id: &str, sink: &dyn Progre
     result
 }
 
+#[cfg(feature = "desktop")]
 pub async fn full_notes(ctx: &CoreCtx, episode_id: &str) -> Result<Option<String>> {
     if let Some(cached) = db::get_blob(&ctx.db.lock(), episode_id, "notes-full")? {
         return Ok(Some(cached).filter(|s| !s.is_empty()));
@@ -777,6 +793,7 @@ pub async fn full_notes(ctx: &CoreCtx, episode_id: &str) -> Result<Option<String
     Ok(out)
 }
 
+#[cfg(feature = "desktop")]
 fn dir_bytes(p: &Path) -> u64 {
     std::fs::read_dir(p)
         .map(|rd| {
@@ -791,6 +808,7 @@ fn dir_bytes(p: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(feature = "desktop")]
 pub fn storage_info(ctx: &CoreCtx) -> Value {
     let d = &ctx.data;
     let library: u64 = ["subcast.db", "subcast.db-wal", "subcast.db-shm"]
@@ -808,6 +826,7 @@ pub fn storage_info(ctx: &CoreCtx) -> Value {
     })
 }
 
+#[cfg(feature = "desktop")]
 pub fn clear_temp(ctx: &CoreCtx) -> Result<()> {
     let dir = ctx.data.join("work");
     if dir.exists() {
@@ -816,6 +835,7 @@ pub fn clear_temp(ctx: &CoreCtx) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 pub async fn take_shared(ctx: &CoreCtx, ep: &Episode) -> Option<Transcript> {
     let mut hit = shared::lookup(&shared::keys(ep)).await?;
     let translation = hit.translation.take();
@@ -845,6 +865,7 @@ pub async fn take_shared(ctx: &CoreCtx, ep: &Episode) -> Option<Transcript> {
     Some(t)
 }
 
+#[cfg(feature = "desktop")]
 pub fn audio_ref(ctx: &CoreCtx, episode_id: &str) -> Option<align::AudioRef> {
     db::get_blob(&ctx.db.lock(), episode_id, "audio-ref")
         .ok()
@@ -853,6 +874,7 @@ pub fn audio_ref(ctx: &CoreCtx, episode_id: &str) -> Option<align::AudioRef> {
         .filter(|r| r.fp.is_some())
 }
 
+#[cfg(feature = "desktop")]
 pub async fn align_audio(
     ctx: &CoreCtx,
     episode_id: &str,
@@ -987,6 +1009,7 @@ pub async fn align_audio(
     result
 }
 
+#[cfg(feature = "desktop")]
 async fn listen_probes(
     ctx: &CoreCtx,
     path: &Path,
@@ -1028,11 +1051,13 @@ async fn listen_probes(
     heard
 }
 
+#[cfg(feature = "desktop")]
 pub async fn shared_transcript(ctx: &CoreCtx, episode_id: &str) -> Result<Option<Transcript>> {
     let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     Ok(take_shared(ctx, &ep).await)
 }
 
+#[cfg(feature = "desktop")]
 pub async fn shared_exists(ctx: &CoreCtx, episode_ids: &[String]) -> Result<Vec<String>> {
     let eps: Vec<Episode> = {
         let conn = ctx.db.lock();
@@ -1043,6 +1068,7 @@ pub async fn shared_exists(ctx: &CoreCtx, episode_ids: &[String]) -> Result<Vec<
     Ok(eps.into_iter().zip(hits).filter(|(_, h)| *h).map(|(ep, _)| ep.id).collect())
 }
 
+#[cfg(feature = "desktop")]
 fn emit_asr(sink: &dyn ProgressSink, id: &str, stage: &str, progress: f64, message: Option<&str>, segment: Option<Segment>) {
     sink.emit(ProgressEvent::Asr {
         episode_id: id.to_string(),
@@ -1053,6 +1079,7 @@ fn emit_asr(sink: &dyn ProgressSink, id: &str, stage: &str, progress: f64, messa
     });
 }
 
+#[cfg(feature = "desktop")]
 async fn run_asr_pipeline(
     ctx: &CoreCtx,
     ep: &Episode,
@@ -1213,6 +1240,7 @@ async fn run_asr_pipeline(
     Ok((t, engine_label, model_name))
 }
 
+#[cfg(feature = "desktop")]
 pub async fn transcribe(
     ctx: &CoreCtx,
     episode_id: &str,
@@ -1365,6 +1393,7 @@ pub async fn transcribe(
 }
 
 /// Imports and transcribes a local audio/video file as a standalone `single` episode so translate/guide/ask/export all work on it.
+#[cfg(feature = "desktop")]
 pub async fn transcribe_local_file(
     ctx: &CoreCtx,
     file_path: &Path,
@@ -1428,6 +1457,7 @@ pub async fn transcribe_local_file(
     }
 }
 
+#[cfg(feature = "desktop")]
 pub async fn share_translation(ctx: &CoreCtx, episode_id: &str, engine: &str, model: &str) -> Result<String> {
     let (ep, t, items, made_by, share_on, install) = {
         let conn = ctx.db.lock();
@@ -1484,6 +1514,7 @@ pub async fn share_translation(ctx: &CoreCtx, episode_id: &str, engine: &str, mo
     shared::upload_with(&keys, meta, &t.segments, engine, model).await
 }
 
+#[cfg(feature = "desktop")]
 pub async fn shared_guide(ctx: &CoreCtx, episode_id: &str) -> Result<Option<String>> {
     let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let Some(text) = shared::lookup_guide(&shared::keys(&ep)).await else { return Ok(None) };
@@ -1493,6 +1524,7 @@ pub async fn shared_guide(ctx: &CoreCtx, episode_id: &str) -> Result<Option<Stri
     Ok(Some(text))
 }
 
+#[cfg(feature = "desktop")]
 pub async fn share_guide(ctx: &CoreCtx, episode_id: &str, text: &str, model: &str) -> Result<String> {
     let (ep, on, install) = {
         let conn = ctx.db.lock();
@@ -1522,6 +1554,7 @@ pub fn install_id(conn: &Connection) -> String {
     id
 }
 
+#[cfg(feature = "desktop")]
 pub async fn download_model(ctx: &CoreCtx, id: &str, mirror_first: bool, sink: &dyn ProgressSink) -> Result<()> {
     let job = format!("model:{id}");
     let cancel = ctx.job(&job);
@@ -1537,12 +1570,14 @@ pub async fn download_model(ctx: &CoreCtx, id: &str, mirror_first: bool, sink: &
     r
 }
 
+#[cfg(feature = "desktop")]
 pub fn delete_model(ctx: &CoreCtx, id: &str) -> Result<()> {
     let r = asr::resolve(&ctx.data, id).ok_or_else(|| anyhow!("未知模型"))?;
     let _ = std::fs::remove_file(&r.path);
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 pub async fn local_tts_install(ctx: &CoreCtx, id: &str, mirror_first: bool, sink: &dyn ProgressSink) -> Result<()> {
     let job = format!("local-tts:{id}");
     let cancel = ctx.job(&job);
@@ -1572,28 +1607,36 @@ pub async fn llm_chat(
     let cancel = ctx.job(request_id);
     let rid = request_id.to_string();
     let r = if provider.protocol == "cli" {
-        let kind = agents::Kind::parse(provider.id.trim_start_matches("cli-")).ok_or_else(|| anyhow!("未知的本机 AI"))?;
-        let path = agents::path_of(kind)
-            .ok_or_else(|| anyhow!("没有找到 {}，请在设置里点「重新检测」", agents::display(kind)))?;
-        let user = flatten(messages);
-        agents::complete(
-            kind,
-            &path,
-            agents::Request {
-                system,
-                user: &user,
-                model: Some(provider.model.as_str()).filter(|m| !m.is_empty() && *m != "default"),
-                json: json_mode.unwrap_or(false),
-            },
-            cancel.clone(),
-            |d| {
-                sink.emit(ProgressEvent::LlmDelta {
-                    request_id: rid.clone(),
-                    delta: d.to_string(),
-                });
-            },
-        )
-        .await
+        #[cfg(feature = "desktop")]
+        {
+            let kind = agents::Kind::parse(provider.id.trim_start_matches("cli-")).ok_or_else(|| anyhow!("未知的本机 AI"))?;
+            let path = agents::path_of(kind)
+                .ok_or_else(|| anyhow!("没有找到 {}，请在设置里点「重新检测」", agents::display(kind)))?;
+            let user = flatten(messages);
+            agents::complete(
+                kind,
+                &path,
+                agents::Request {
+                    system,
+                    user: &user,
+                    model: Some(provider.model.as_str()).filter(|m| !m.is_empty() && *m != "default"),
+                    json: json_mode.unwrap_or(false),
+                },
+                cancel.clone(),
+                |d| {
+                    sink.emit(ProgressEvent::LlmDelta {
+                        request_id: rid.clone(),
+                        delta: d.to_string(),
+                    });
+                },
+            )
+            .await
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            let _ = flatten(messages);
+            Err(anyhow!("手机端不支持本机 CLI 模型，请在设置里选一个在线模型"))
+        }
     } else {
         llm::chat(
             provider,
@@ -1734,6 +1777,7 @@ pub fn favorites_remove(ctx: &CoreCtx, episode_id: &str) -> Result<Vec<Favorite>
 }
 
 #[derive(Clone, Debug)]
+#[cfg(feature = "desktop")]
 pub struct ClipVideoOptions {
     pub episode_id: String,
     pub job_id: String,
@@ -1762,6 +1806,7 @@ pub struct ClipVideoOptions {
     pub show_brand: bool,
 }
 
+#[cfg(feature = "desktop")]
 impl Default for ClipVideoOptions {
     fn default() -> Self {
         Self {
@@ -1794,6 +1839,7 @@ impl Default for ClipVideoOptions {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub async fn clip_video_full(
     ctx: &CoreCtx,
     opts: ClipVideoOptions,

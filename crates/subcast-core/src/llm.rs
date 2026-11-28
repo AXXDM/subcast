@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "desktop")]
 const KEYRING_SERVICE: &str = "ai.qiaomu.subcast";
 static NO_KEYCHAIN: AtomicBool = AtomicBool::new(false);
 
@@ -36,13 +37,71 @@ pub struct Message {
 }
 
 pub fn set_key(provider: &str, key: &str) -> Result<()> {
+    store_key(provider, if key.is_empty() { None } else { Some(key) })
+}
+
+/// The OS keychain on desktop. Android has no keyring backend, so the phone keeps the key in its private
+/// app data directory instead (mode 0600), which is the same place its library lives.
+#[cfg(feature = "desktop")]
+fn store_key(provider: &str, key: Option<&str>) -> Result<()> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, provider)?;
-    if key.is_empty() {
-        let _ = entry.delete_credential();
-    } else {
-        entry.set_password(key)?;
+    match key {
+        None => {
+            let _ = entry.delete_credential();
+        }
+        Some(k) => entry.set_password(k)?,
     }
     Ok(())
+}
+
+#[cfg(feature = "desktop")]
+fn read_stored_key(provider: &str) -> Option<String> {
+    keyring::Entry::new(KEYRING_SERVICE, provider)
+        .ok()?
+        .get_password()
+        .ok()
+        .filter(|k| !k.trim().is_empty())
+}
+
+#[cfg(not(feature = "desktop"))]
+fn secret_path(provider: &str) -> Result<std::path::PathBuf> {
+    let safe: String = provider
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let dir = crate::ctx::default_data_dir()?.join("secrets");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(format!("{safe}.txt")))
+}
+
+#[cfg(not(feature = "desktop"))]
+fn store_key(provider: &str, key: Option<&str>) -> Result<()> {
+    let path = secret_path(provider)?;
+    match key {
+        None => {
+            if path.exists() {
+                std::fs::remove_file(&path)?;
+            }
+        }
+        Some(k) => {
+            std::fs::write(&path, k)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "desktop"))]
+fn read_stored_key(provider: &str) -> Option<String> {
+    let path = secret_path(provider).ok()?;
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn std_env_var(provider: &str) -> Option<&'static str> {
@@ -94,11 +153,7 @@ pub fn get_key(provider: &str) -> Option<String> {
     if skip_keychain() {
         return None;
     }
-    keyring::Entry::new(KEYRING_SERVICE, provider)
-        .ok()?
-        .get_password()
-        .ok()
-        .filter(|k| !k.trim().is_empty())
+    read_stored_key(provider)
 }
 
 pub fn key_source(provider: &str) -> Option<&'static str> {
@@ -108,11 +163,7 @@ pub fn key_source(provider: &str) -> Option<&'static str> {
     if skip_keychain() {
         return None;
     }
-    if keyring::Entry::new(KEYRING_SERVICE, provider)
-        .ok()
-        .and_then(|e| e.get_password().ok())
-        .is_some_and(|k| !k.trim().is_empty())
-    {
+    if read_stored_key(provider).is_some() {
         return Some("keyring");
     }
     None
@@ -122,10 +173,9 @@ pub fn key_source(provider: &str) -> Option<&'static str> {
 /// Any stable value passes; a per-install id from the keychain gives the best cache affinity.
 fn opencode_session() -> &'static str {
     static ID: once_cell::sync::Lazy<String> = once_cell::sync::Lazy::new(|| {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, "opencode-session").ok();
-        if let Some(v) = entry.as_ref().and_then(|e| e.get_password().ok()).filter(|v| !v.is_empty()) { return v; }
+        if let Some(v) = read_stored_key("opencode-session") { return v; }
         let v = uuid::Uuid::new_v4().to_string();
-        if let Some(e) = entry { let _ = e.set_password(&v); }
+        let _ = store_key("opencode-session", Some(&v));
         v
     });
     &ID
