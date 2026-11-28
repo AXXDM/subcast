@@ -1,0 +1,1109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>声渡 SubCast · 能力全景文档</title>
+<meta name="description" content="SubCast（声渡）v0.3.10 功能全景、关键机制、架构与二次开发指南。" />
+<style>
+  :root{
+    --paper:#f7f5ef;
+    --paper-2:#fdfcf8;
+    --ink:#17171a;
+    --ink-2:#303036;
+    --muted:#6b6b74;
+    --faint:#9a9aa2;
+    --line:#e3dfd4;
+    --line-2:#d5d0c2;
+    --accent:#e8582a;
+    --accent-2:#b8401a;
+    --accent-soft:#fbe7de;
+    --green:#2f7a55;
+    --blue:#2f5d8a;
+    --dark:#131315;
+    --dark-2:#1c1c1f;
+    --dark-line:#33333a;
+    --serif:"Noto Serif SC","Source Han Serif SC","Songti SC","SimSun",serif;
+    --sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    --mono:"SF Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+    --shadow:0 1px 2px rgba(23,23,26,.05),0 12px 32px -18px rgba(23,23,26,.35);
+    --radius:14px;
+    --maxw:1180px;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;background:var(--paper);color:var(--ink);
+    font-family:var(--sans);font-size:16px;line-height:1.72;
+    -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
+  }
+  img{max-width:100%;display:block}
+  a{color:inherit}
+  code,.mono{font-family:var(--mono);font-size:.86em;letter-spacing:-.01em}
+  code{background:rgba(23,23,26,.055);padding:.12em .4em;border-radius:5px;color:var(--ink-2)}
+  ::selection{background:var(--accent);color:#fff}
+
+  /* ---------- progress ---------- */
+  #progress{position:fixed;left:0;top:0;height:2px;width:0;background:var(--accent);z-index:90;transition:width .12s linear}
+
+  /* ---------- hero ---------- */
+  .hero{
+    position:relative;background:var(--dark);color:#f3efe6;overflow:hidden;
+    padding:clamp(56px,8vw,104px) 24px clamp(44px,6vw,72px);
+  }
+  .hero::before{
+    content:"";position:absolute;inset:0;pointer-events:none;
+    background:
+      radial-gradient(900px 420px at 82% -10%,rgba(232,88,42,.28),transparent 65%),
+      radial-gradient(700px 380px at 4% 108%,rgba(232,88,42,.10),transparent 70%);
+  }
+  .hero::after{
+    content:"";position:absolute;inset:0;pointer-events:none;opacity:.16;
+    background-image:linear-gradient(rgba(255,255,255,.06) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.06) 1px,transparent 1px);
+    background-size:72px 72px;
+    mask-image:linear-gradient(to bottom,transparent,#000 30%,#000 60%,transparent);
+  }
+  .hero-in{position:relative;max-width:var(--maxw);margin:0 auto}
+  .kicker{display:flex;align-items:center;gap:12px;font-family:var(--mono);font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:#b9b2a6}
+  .kicker i{width:26px;height:1px;background:var(--accent);display:inline-block}
+  .hero h1{
+    font-family:var(--serif);font-weight:600;letter-spacing:.01em;
+    font-size:clamp(44px,7.2vw,88px);line-height:1.04;margin:28px 0 0;
+  }
+  .hero h1 span{color:var(--accent)}
+  .hero .lede{
+    max-width:640px;margin:24px 0 0;color:#c9c3b7;font-size:clamp(16px,1.6vw,19px);line-height:1.75;
+  }
+  .hero-meta{display:flex;flex-wrap:wrap;gap:10px;margin-top:32px}
+  .pill{
+    display:inline-flex;align-items:center;gap:8px;border:1px solid rgba(255,255,255,.16);
+    border-radius:999px;padding:7px 13px;font-family:var(--mono);font-size:11.5px;color:#d8d2c6;
+    background:rgba(255,255,255,.03);letter-spacing:.02em;
+  }
+  .pill b{color:#fff;font-weight:600}
+  .hero-stats{
+    display:grid;grid-template-columns:repeat(6,1fr);gap:0;margin-top:56px;
+    border-top:1px solid rgba(255,255,255,.14);
+  }
+  .hstat{padding:22px 16px 0 0;border-right:1px solid rgba(255,255,255,.10)}
+  .hstat:last-child{border-right:0}
+  .hstat b{display:block;font-family:var(--serif);font-size:clamp(26px,3vw,38px);line-height:1;font-weight:600}
+  .hstat span{display:block;margin-top:8px;font-size:11.5px;color:#a8a294;letter-spacing:.04em}
+
+  /* ---------- layout ---------- */
+  .shell{max-width:var(--maxw);margin:0 auto;padding:0 24px}
+  .doc{display:grid;grid-template-columns:206px minmax(0,1fr);gap:clamp(28px,4vw,64px);align-items:start;padding-top:56px;padding-bottom:96px}
+  aside.toc{position:sticky;top:24px;font-size:13px;max-height:calc(100vh - 48px);overflow:auto;padding-right:6px}
+  aside.toc .toc-h{font-family:var(--mono);font-size:10.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--muted);padding-bottom:12px;border-bottom:1px solid var(--line);margin-bottom:12px}
+  aside.toc a{display:flex;gap:10px;text-decoration:none;padding:6px 0;color:var(--muted);line-height:1.5;border-radius:6px}
+  aside.toc a:hover{color:var(--ink)}
+  aside.toc a.on{color:var(--ink);font-weight:600}
+  aside.toc a em{font-family:var(--mono);font-style:normal;font-size:10.5px;color:var(--faint);padding-top:3px;min-width:16px}
+  aside.toc a.on em{color:var(--accent)}
+  .toc-note{margin-top:22px;font-size:11.5px;color:var(--faint);line-height:1.7}
+  main{min-width:0}
+
+  section{padding:0 0 clamp(56px,7vw,84px);scroll-margin-top:22px}
+  .sec-head{display:flex;align-items:baseline;gap:14px;margin-bottom:8px}
+  .sec-no{font-family:var(--mono);font-size:11px;letter-spacing:.14em;color:var(--accent);padding-top:6px}
+  h2{font-family:var(--serif);font-weight:600;font-size:clamp(26px,3.2vw,36px);line-height:1.25;margin:0}
+  .sec-sub{color:var(--muted);max-width:660px;margin:12px 0 30px;font-size:15.5px}
+  h3{font-family:var(--serif);font-weight:600;font-size:19px;margin:0 0 8px;line-height:1.4}
+  h4{font-size:14px;margin:0 0 6px;font-weight:600;letter-spacing:.01em}
+  p{margin:0 0 14px}
+  .small{font-size:13px}
+  .muted{color:var(--muted)}
+
+  /* ---------- cards ---------- */
+  .grid{display:grid;gap:16px}
+  .g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .g3{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .g4{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .card{
+    background:var(--paper-2);border:1px solid var(--line);border-radius:var(--radius);
+    padding:22px 22px 20px;box-shadow:var(--shadow);transition:transform .22s ease,box-shadow .22s ease,border-color .22s ease;
+    position:relative;overflow:hidden;
+  }
+  .card:hover{transform:translateY(-3px);border-color:var(--line-2);box-shadow:0 2px 4px rgba(23,23,26,.05),0 22px 44px -24px rgba(23,23,26,.4)}
+  .card .tag{font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--accent);display:block;margin-bottom:12px}
+  .card .ic{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent-2);margin-bottom:14px}
+  .card p{font-size:13.5px;color:var(--muted);margin:0 0 14px}
+  .card ul{margin:0;padding:0;list-style:none;display:grid;gap:6px}
+  .card li{font-size:13px;color:var(--ink-2);padding-left:14px;position:relative;line-height:1.55}
+  .card li::before{content:"";position:absolute;left:0;top:.62em;width:5px;height:5px;border-radius:50%;background:var(--line-2)}
+  .card:hover li::before{background:var(--accent)}
+  .card .ev{margin-top:14px;padding-top:12px;border-top:1px dashed var(--line);font-family:var(--mono);font-size:10.5px;color:var(--faint);letter-spacing:.01em;word-break:break-all}
+  .card.wide{grid-column:span 2}
+
+  /* ---------- filter ---------- */
+  .filters{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 20px}
+  .chip{
+    appearance:none;border:1px solid var(--line-2);background:transparent;color:var(--muted);
+    border-radius:999px;padding:7px 14px;font-size:12.5px;cursor:pointer;font-family:var(--sans);
+    transition:all .16s ease;
+  }
+  .chip:hover{border-color:var(--ink-2);color:var(--ink)}
+  .chip[aria-pressed="true"]{background:var(--ink);border-color:var(--ink);color:#fff}
+  .chip b{font-family:var(--mono);font-weight:500;opacity:.6;margin-left:6px;font-size:11px}
+
+  /* ---------- screenshots ---------- */
+  .shots{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
+  figure{margin:0}
+  figure .frame{
+    border:1px solid var(--line-2);border-radius:12px;overflow:hidden;background:#eae6dc;
+    box-shadow:var(--shadow);
+  }
+  figure img{width:100%;height:auto;transition:transform .5s ease;cursor:zoom-in}
+  figure:hover img{transform:scale(1.012)}
+  figcaption{display:flex;gap:10px;align-items:baseline;margin-top:10px;font-size:12.5px;color:var(--muted)}
+  figcaption b{color:var(--ink);font-weight:600;font-size:13px;white-space:nowrap}
+  .shot-poster{grid-column:span 2;justify-self:center;max-width:320px}
+
+  /* ---------- pipeline ---------- */
+  .pipe{display:grid;grid-template-columns:repeat(4,1fr);gap:0;margin:26px 0 8px;position:relative}
+  .step{position:relative;padding:20px 22px 18px 0}
+  .step:not(:last-child)::after{
+    content:"";position:absolute;right:8px;top:44px;width:calc(100% - 24px);height:1px;
+    background:repeating-linear-gradient(90deg,var(--line-2) 0 5px,transparent 5px 10px);
+  }
+  .step .n{
+    font-family:var(--mono);font-size:11px;color:#fff;background:var(--ink);width:26px;height:26px;border-radius:50%;
+    display:grid;place-items:center;margin-bottom:14px;position:relative;z-index:1;
+  }
+  .step:last-child .n{background:var(--accent)}
+  .step h4{font-size:14.5px}
+  .step p{font-size:12.5px;color:var(--muted);margin:0}
+  .step .src{margin-top:10px;display:flex;flex-wrap:wrap;gap:5px}
+  .step .src span{font-family:var(--mono);font-size:10px;border:1px solid var(--line-2);border-radius:4px;padding:2px 6px;color:var(--muted);background:#fff}
+
+  .note{
+    border:1px solid var(--line);background:#fffdf7;border-radius:12px;padding:18px 20px;font-size:13.5px;color:var(--ink-2);
+    display:grid;grid-template-columns:auto 1fr;gap:14px;align-items:start;
+  }
+  .note .badge{font-family:var(--mono);font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--accent-2);background:var(--accent-soft);border-radius:4px;padding:3px 7px;white-space:nowrap}
+  .note p{margin:0}
+  .note p + p{margin-top:8px}
+
+  /* ---------- architecture ---------- */
+  .arch{background:var(--dark);color:#e9e4d9;border-radius:18px;padding:clamp(24px,3.4vw,42px);margin-top:8px;position:relative;overflow:hidden}
+  .arch::before{content:"";position:absolute;inset:0;background:radial-gradient(600px 300px at 88% 0%,rgba(232,88,42,.18),transparent 70%);pointer-events:none}
+  .arch h3{color:#fff;font-size:20px;position:relative}
+  .arch .arch-sub{color:#a49e91;font-size:13px;margin:-2px 0 26px;position:relative}
+  .layer{position:relative;border:1px solid var(--dark-line);border-radius:12px;padding:16px 18px;margin-bottom:12px;background:rgba(255,255,255,.022)}
+  .layer-h{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:10px}
+  .layer-h b{font-size:13.5px;letter-spacing:.02em;color:#fff;font-weight:600}
+  .layer-h span{font-family:var(--mono);font-size:10px;color:#8d877a;letter-spacing:.06em}
+  .mods{display:flex;flex-wrap:wrap;gap:6px}
+  .mod{font-family:var(--mono);font-size:10.5px;border:1px solid #3b3b42;border-radius:5px;padding:3px 7px;color:#c6c0b4;background:#1b1b1e}
+  .mod.hot{border-color:rgba(232,88,42,.55);color:#ffc7b3;background:rgba(232,88,42,.1)}
+  .arrow-down{display:grid;place-items:center;color:#5a5a62;font-family:var(--mono);font-size:11px;margin:-4px 0 8px;letter-spacing:.2em}
+  .arch-foot{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:24px;position:relative}
+  .arch-foot div{border-top:1px solid var(--dark-line);padding-top:12px}
+  .arch-foot b{display:block;font-family:var(--serif);font-size:22px;color:#fff;line-height:1.2}
+  .arch-foot span{font-size:11.5px;color:#9b9588}
+
+  /* ---------- loop (learning) ---------- */
+  .loop-wrap{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:26px;align-items:center;margin-top:6px}
+  .loop svg{width:100%;height:auto}
+  .loop-list{display:grid;gap:12px}
+  .loop-item{display:grid;grid-template-columns:26px 1fr;gap:12px;align-items:start}
+  .loop-item .k{font-family:var(--mono);font-size:11px;color:var(--accent);padding-top:3px}
+  .loop-item b{font-size:13.5px}
+  .loop-item p{margin:2px 0 0;font-size:12.5px;color:var(--muted)}
+
+  /* ---------- table ---------- */
+  .tbl{width:100%;border-collapse:collapse;font-size:13.5px;background:var(--paper-2);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+  .tbl th,.tbl td{text-align:left;padding:12px 16px;border-bottom:1px solid var(--line);vertical-align:top}
+  .tbl thead th{font-family:var(--mono);font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);background:#f1eee5;font-weight:500}
+  .tbl tr:last-child td{border-bottom:0}
+  .tbl td b{font-weight:600}
+  .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:7px;vertical-align:1px}
+  .dot.local{background:var(--green)}
+  .dot.cloud{background:var(--accent)}
+  .dot.both{background:var(--blue)}
+
+  /* ---------- code block ---------- */
+  pre{
+    margin:0 0 16px;background:var(--dark-2);color:#e6e1d7;border:1px solid var(--dark-line);border-radius:12px;
+    padding:16px 18px;overflow:auto;font-family:var(--mono);font-size:12.5px;line-height:1.75;
+  }
+  pre .c{color:#8a8478}
+  pre .k{color:#ff9a76}
+  .files{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 24px;font-size:12.5px;margin:0}
+  .files div{display:grid;grid-template-columns:150px 1fr;gap:10px;padding:7px 0;border-bottom:1px dashed var(--line)}
+  .files code{background:transparent;padding:0;color:var(--ink)}
+  .files span{color:var(--muted);font-size:12px}
+
+  /* ---------- misc ---------- */
+  .kv{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+  .kv .card{padding:18px 20px}
+  .kv .card p{margin:0}
+  .callout{border:1px solid var(--line-2);background:#fff;border-radius:12px;padding:18px 20px;font-size:13.5px;margin-top:16px}
+  .callout b{color:var(--accent-2)}
+  .lightbox{position:fixed;inset:0;background:rgba(14,14,17,.94);z-index:95;display:none;place-items:center;padding:4vh 4vw}
+  .lightbox.on{display:grid}
+  .lightbox img{max-width:100%;max-height:90vh;border-radius:10px;box-shadow:0 30px 80px rgba(0,0,0,.5);cursor:zoom-out}
+  .lightbox button{
+    position:absolute;top:18px;right:22px;background:transparent;border:1px solid rgba(255,255,255,.3);
+    color:#fff;width:38px;height:38px;border-radius:50%;font-size:18px;cursor:pointer;line-height:1;
+  }
+  .lightbox button:hover{background:rgba(255,255,255,.12)}
+  footer{border-top:1px solid var(--line);padding:30px 0 60px;color:var(--muted);font-size:12.5px}
+  footer .shell{display:flex;flex-wrap:wrap;justify-content:space-between;gap:14px;align-items:baseline}
+
+  @media (max-width:1000px){
+    .doc{grid-template-columns:1fr;padding-top:36px}
+    aside.toc{position:static;display:none}
+    .hero-stats{grid-template-columns:repeat(3,1fr);row-gap:22px}
+    .hstat:nth-child(3n){border-right:0}
+    .g3,.g4{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .pipe{grid-template-columns:repeat(2,1fr);row-gap:18px}
+    .step:not(:last-child)::after{display:none}
+    .loop-wrap{grid-template-columns:1fr}
+    .arch-foot{grid-template-columns:1fr}
+  }
+  @media (max-width:660px){
+    body{font-size:15px}
+    .g2,.g3,.g4,.shots,.kv,.files{grid-template-columns:1fr}
+    .card.wide,.shot-poster{grid-column:span 1}
+    .hero-stats{grid-template-columns:repeat(2,1fr)}
+    .hstat{border-right:0}
+    .tbl{display:block;overflow-x:auto}
+  }
+  @media print{
+    #progress,aside.toc{display:none}
+    body{background:#fff;font-size:11pt}
+    .hero{background:#fff;color:#000;padding:20px 0}
+    .hero::before,.hero::after{display:none}
+    .hero h1{font-size:34pt}
+    .card,.arch,pre{box-shadow:none;break-inside:avoid}
+    section{padding-bottom:26px}
+    .doc{display:block;padding-top:10px}
+  }
+</style>
+</head>
+<body>
+<div id="progress" aria-hidden="true"></div>
+
+<header class="hero">
+  <div class="hero-in">
+    <div class="kicker"><i></i>开源能力文档 · AGPL-3.0 · v0.3.10</div>
+    <h1>声渡 <span>SubCast</span></h1>
+    <p class="lede">
+      把海外播客和 YouTube 变成「看得懂、追得问、学得会、出得来」的中文材料：
+      双语字幕、精读长文、带时间戳的 AI 问答，以及从生词到海报的一整条产出链。
+    </p>
+    <div class="hero-meta">
+      <span class="pill">源仓库 <b>joeseesun/subcast</b></span>
+      <span class="pill">你的 fork <b>AXXDM/subcast</b></span>
+      <span class="pill">技术栈 <b>Tauri 2 + Rust + React/TS</b></span>
+      <span class="pill">平台 <b>macOS · Windows · Linux</b></span>
+    </div>
+    <div class="hero-stats">
+      <div class="hstat"><b data-count="105">105</b><span>Tauri 命令</span></div>
+      <div class="hstat"><b data-count="39">39</b><span>Rust 核心模块</span></div>
+      <div class="hstat"><b data-count="62">62</b><span>精选节目</span></div>
+      <div class="hstat"><b data-count="4">4</b><span>界面语言</span></div>
+      <div class="hstat"><b data-count="6">6</b><span>字幕导出格式</span></div>
+      <div class="hstat"><b data-count="10">10</b><span>Agent 接入目标</span></div>
+    </div>
+  </div>
+</header>
+
+<div class="shell">
+  <div class="doc">
+    <aside class="toc" aria-label="目录">
+      <div class="toc-h">Contents</div>
+      <a href="#overview"><em>01</em>这份文档怎么看</a>
+      <a href="#map"><em>02</em>能力全景</a>
+      <a href="#shots"><em>03</em>产品实景</a>
+      <a href="#pipeline"><em>04</em>字幕流水线</a>
+      <a href="#learn"><em>05</em>学习闭环</a>
+      <a href="#arch"><em>06</em>系统架构</a>
+      <a href="#integrations"><em>07</em>集成与自动化</a>
+      <a href="#privacy"><em>08</em>隐私与边界</a>
+      <a href="#dev"><em>09</em>二次开发</a>
+      <a href="#limits"><em>10</em>已知边界</a>
+      <div class="toc-note">
+        由仓库源码与 docs/ 实测整理，落在本仓库
+        <code>docs/subcast-capabilities.html</code>。
+      </div>
+    </aside>
+
+    <main>
+      <section id="overview">
+        <div class="sec-head"><span class="sec-no">01</span><h2>这份文档怎么看</h2></div>
+        <p class="sec-sub">
+          SubCast 不是「又一个播客客户端」，它把一集英文长节目拆成四种可用素材：可对照的句子、可追问的文稿、可复习的词汇、可发布的片段。
+          下面按「谁在用 → 能做什么 → 怎么做到 → 怎么改」四层展开。
+        </p>
+
+        <div class="grid g3">
+          <div class="card">
+            <span class="tag">Persona 01</span>
+            <h3>追不动英文播客的人</h3>
+            <p>想听 Acquired、Huberman、Lex，但两三个小时英文听着累，也没有中文字幕。</p>
+            <ul>
+              <li>自动拉新集，官方字幕优先</li>
+              <li>没有字幕就本机听写，音频不出门</li>
+              <li>中文/原文/双语三种显示，点句跳转</li>
+            </ul>
+          </div>
+          <div class="card">
+            <span class="tag">Persona 02</span>
+            <h3>要「读懂一期」的人</h3>
+            <p>不满足于摘要，想知道嘉宾到底说了什么、哪里反直觉、哪句话值得引用。</p>
+            <ul>
+              <li>AI 导读：一句话、时间线、观点、原话</li>
+              <li>AI 问答：整集上下文，回答带可点时间戳</li>
+              <li>乔木精读：人工/半自动的中文长文</li>
+            </ul>
+          </div>
+          <div class="card">
+            <span class="tag">Persona 03</span>
+            <h3>边听边学、还要输出的人</h3>
+            <p>想把听到的表达变成自己的，顺手做成海报、短视频或 Anki 卡片。</p>
+            <ul>
+              <li>划线即生词，FSRS 排期复习</li>
+              <li>跟读打分，本机麦克风 + 本机模型</li>
+              <li>金句海报、视频切片、6 种字幕格式</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="note" style="margin-top:18px">
+          <span class="badge">一句话</span>
+          <div>
+            <p><b>能力主线：</b>订阅 → 拿到字幕（官方 / 共享 / 本机 / 云端）→ 翻译 → 精读与问答 → 学习与产出。每一环都可以单独用，也可以串成一条流水线。</p>
+            <p><b>二次开发主线：</b>UI 在 <code>src/</code>，业务在 <code>crates/subcast-core/</code>，桌面壳在 <code>src-tauri/</code>，共享字幕服务在 <code>server/</code>，命令行与 MCP 在 <code>crates/subcast-cli/</code>。</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="map">
+        <div class="sec-head"><span class="sec-no">02</span><h2>能力全景</h2></div>
+        <p class="sec-sub">16 项能力，按「听懂 / 读透 / 学会 / 出得来」四组归类。点上面的筛选可以只看一组。</p>
+
+        <div class="filters" role="group" aria-label="按能力分组筛选">
+          <button class="chip" data-filter="all" aria-pressed="true">全部 <b>16</b></button>
+          <button class="chip" data-filter="listen" aria-pressed="false">听懂 <b>4</b></button>
+          <button class="chip" data-filter="read" aria-pressed="false">读透 <b>4</b></button>
+          <button class="chip" data-filter="learn" aria-pressed="false">学会 <b>4</b></button>
+          <button class="chip" data-filter="output" aria-pressed="false">出得来 <b>4</b></button>
+        </div>
+
+        <div class="grid g2">
+          <!-- 听懂 -->
+          <div class="card" data-pillar="listen">
+            <span class="tag">听懂 · 输入</span>
+            <h3>订阅与发现</h3>
+            <p>一个入口接住所有节目源，粘链接、搜名字、或者从别人分享的单集反向订阅。</p>
+            <ul>
+              <li>YouTube 频道 / 播放列表 / @handle、Apple Podcasts、小宇宙、任意 RSS</li>
+              <li>62 档精选节目（含乔木精读改写源），按「科技 / 商业 / 人文 / 成长」分类</li>
+              <li>OPML 批量导入导出；打开单集即可订阅所属频道</li>
+              <li>后台定时刷新，新集数在侧栏计数</li>
+            </ul>
+            <div class="ev">feeds.rs · qiaomu.rs · picks.json · import.rs</div>
+          </div>
+
+          <div class="card" data-pillar="listen">
+            <span class="tag">听懂 · 播放</span>
+            <h3>播放器与视频</h3>
+            <p>播客按音频播，YouTube 按视频看；同一套进度、倍速与字幕轨。</p>
+            <ul>
+              <li>0.5–3× 倍速、±15 秒、记忆进度、收藏、播放全部自动连播</li>
+              <li>YouTube 内嵌播放走本机 HLS 代理，绕开 CORS 与防盗链</li>
+              <li>离线下载与缓存管理，能看到占用、打开文件夹、一键清理</li>
+              <li>浮动视频窗：听播客时把视频钉在角落</li>
+            </ul>
+            <div class="ev">hlsproxy.rs · youtube.rs · offline.rs · VideoDock.tsx</div>
+          </div>
+
+          <div class="card wide" data-pillar="listen">
+            <span class="tag">听懂 · 核心</span>
+            <h3>双语字幕</h3>
+            <p>四级来源逐层降级：节目自带 → 别人共享 → 本机听写 → 云端听写。永远先给最快的那一份。</p>
+            <ul>
+              <li>官方字幕：YouTube 人工 &gt; 自动；RSS <code>podcast:transcript</code>（VTT / SRT / JSON）</li>
+              <li>共享字幕：命中就直接用，含别人翻译好的中文</li>
+              <li>本机听写：Qwen3-ASR 0.6B（默认，约 1 GB，Metal 加速）或 Whisper large-v3-turbo / small / base，跑在子进程，崩了不拖垮主程序</li>
+              <li>云端听写：豆包、硅基流动、Groq、OpenAI 兼容</li>
+              <li>翻译：免费谷歌翻译，或换成自己的 LLM；分批 ≤6 段 / 3500 字，带上下文</li>
+              <li>当前句高亮随播放滚动；字幕可手动微调、可导出 6 种格式</li>
+            </ul>
+            <div class="ev">asr.rs · transcript.rs · translate.rs · shared.rs · subexport.rs</div>
+          </div>
+
+          <div class="card" data-pillar="listen">
+            <span class="tag">听懂 · 实验</span>
+            <h3>中文配音</h3>
+            <p>把英文节目按句读成中文，仍按原文时间轴播放——适合通勤时「听中文版」。</p>
+            <ul>
+              <li>三种混音：静音等待 / 原声压低垫底 / 纯中文重排</li>
+              <li>按句合成、按时间槽限长、超长自动重合成</li>
+              <li>本机 SenseVoice 回听校验，用字错率当客观指标</li>
+            </ul>
+            <div class="ev">docs/zh-dub.md · scripts/zh-dub/</div>
+          </div>
+
+          <!-- 读透 -->
+          <div class="card" data-pillar="read">
+            <span class="tag">读透 · 精读</span>
+            <h3>乔木精读</h3>
+            <p>精选节目的一期一篇中文长文：不是摘要，而是把论证、背景和关键原话重新组织一遍。</p>
+            <ul>
+              <li>与节目订阅联动：订了原版会提示「有精读版」</li>
+              <li>Markdown 渲染，含时间戳、表格、引用</li>
+              <li>可用豆包语音整篇朗读</li>
+            </ul>
+            <div class="ev">qiaomu.rs · DeepRead.tsx · Markdown.tsx</div>
+          </div>
+
+          <div class="card" data-pillar="read">
+            <span class="tag">读透 · 导读</span>
+            <h3>AI 导读</h3>
+            <p>一集两小时，先看四块：一句话总结、时间线、核心观点、值得记住的原话。</p>
+            <ul>
+              <li>每个时间戳可点，直接跳回原话</li>
+              <li>左侧可折叠卡片，不打断播放</li>
+              <li>可分享成公开导读页（可选）</li>
+            </ul>
+            <div class="ev">llm.rs · AiPanels.tsx · shared.rs</div>
+          </div>
+
+          <div class="card" data-pillar="read">
+            <span class="tag">读透 · 追问</span>
+            <h3>AI 问答</h3>
+            <p>不是泛泛聊天，而是拿整集带时间戳的文稿当上下文，回答必须引用原话。</p>
+            <ul>
+              <li>回答里的 <code>[mm:ss]</code> 渲染成可点击跳转</li>
+              <li>随时切换模型，从下一个问题生效；每条回答标注模型</li>
+              <li>10 条内置快捷提示词，可增删改与恢复</li>
+              <li>全局指令、重新回答、编辑重问、新开对话、带/不带时间戳复制</li>
+            </ul>
+            <div class="ev">llm.rs · Cloud · ChatTools.tsx · settings.ts</div>
+          </div>
+
+          <div class="card" data-pillar="read">
+            <span class="tag">读透 · 标记</span>
+            <h3>划线工具条</h3>
+            <p>选中字幕里的任意一句，工具条就在手边：复制带出处、翻译、做海报、存笔记。</p>
+            <ul>
+              <li>复制自动带节目名与时间戳</li>
+              <li>选中即可查词、加入生词本</li>
+              <li>长按拖拽可成段摘录（clip）</li>
+            </ul>
+            <div class="ev">SelectionTools.tsx · highlights.rs · clip.rs</div>
+          </div>
+
+          <!-- 学会 -->
+          <div class="card" data-pillar="learn">
+            <span class="tag">学会 · 词汇</span>
+            <h3>生词本与 FSRS</h3>
+            <p>查过的词自动进本，按 FSRS 间隔重复排期；字幕按「生词 / 学习中 / 已掌握」上色。</p>
+            <ul>
+              <li>内置词频与释义，选中即查</li>
+              <li>拼写复习、听写复习、每日新词上限</li>
+              <li>学习统计：到期数、连续天数、掌握曲线</li>
+              <li>一键导出 Anki（.apkg）或 CSV</li>
+            </ul>
+            <div class="ev">vocab.rs · ts-fsrs · Learn.tsx · anki.rs</div>
+          </div>
+
+          <div class="card" data-pillar="learn">
+            <span class="tag">学会 · 口语</span>
+            <h3>跟读打分</h3>
+            <p>挑一句，跟着说一遍，本机模型听你说了什么，把读到的词点亮。</p>
+            <ul>
+              <li>麦克风音频只在本机流转，不上传</li>
+              <li>按词对齐显示命中 / 漏读</li>
+              <li>可反复重录，配合逐句循环</li>
+            </ul>
+            <div class="ev">shadow.rs · Shadowing.tsx</div>
+          </div>
+
+          <div class="card" data-pillar="learn">
+            <span class="tag">学会 · 复习</span>
+            <h3>逐句精听</h3>
+            <p>把一集拆成「一句一停」的练习单元：听、看、复述、再听。</p>
+            <ul>
+              <li>单句循环、AB 复读、慢速</li>
+              <li>中文遮罩，先听后看</li>
+              <li>生词与笔记回链到原时间点</li>
+            </ul>
+            <div class="ev">ReadAlong.tsx · reading.ts · readAlong.ts</div>
+          </div>
+
+          <div class="card" data-pillar="learn">
+            <span class="tag">学会 · 复盘</span>
+            <h3>收听统计与画像</h3>
+            <p>只统计真正播放的时间（拖动不算），把「听了多久」变成可看的形状。</p>
+            <ul>
+              <li>连续收听天数、最长纪录、周分布</li>
+              <li>收听生物钟：一天里你什么时候在听</li>
+              <li>热力图与近 7 天 / 30 天 / 一年切换</li>
+              <li>可选 AI 收听画像（只在你点击时发送数据）</li>
+            </ul>
+            <div class="ev">ops.rs · StatsView.tsx · log_listen</div>
+          </div>
+
+          <!-- 出得来 -->
+          <div class="card" data-pillar="output">
+            <span class="tag">出得来 · 图像</span>
+            <h3>金句海报</h3>
+            <p>一句原话 + 出处 + 二维码，生成可以直接发朋友圈的竖版海报。</p>
+            <ul>
+              <li>5 套主题：纸白 / 暖橙 / 墨夜 / 竹青 / 砂岩</li>
+              <li>5 款开源中文字体（思源宋体、霞鹜文楷、京华老宋等）</li>
+              <li>二维码扫回原片段，海报存到「下载」</li>
+            </ul>
+            <div class="ev">poster.ts · save_image · PosterDialog.tsx</div>
+          </div>
+
+          <div class="card" data-pillar="output">
+            <span class="tag">出得来 · 视频</span>
+            <h3>视频切片</h3>
+            <p>选一段高光，自动裁成短视频：竖屏、横屏、方形都行，字幕烧进画面。</p>
+            <ul>
+              <li>4 种版式：抖音/视频号、小红书、B站横屏、朋友圈</li>
+              <li>自动切掉长停顿，字幕按短句重排</li>
+              <li>检测原片是否已有硬字幕，避免叠字</li>
+              <li>本机 ffmpeg（VideoToolbox 加速）渲染</li>
+            </ul>
+            <div class="ev">videoclip.rs · render.rs · VideoClipDialog.tsx</div>
+          </div>
+
+          <div class="card" data-pillar="output">
+            <span class="tag">出得来 · 文本</span>
+            <h3>字幕与文稿导出</h3>
+            <p>同一份字幕，按用途换个壳：剪辑用 SRT/ASS，阅读用 Markdown，随身听用 LRC。</p>
+            <ul>
+              <li>SRT · WebVTT · ASS（双语样式）· LRC · TXT · Markdown</li>
+              <li>可选只要中文 / 只要原文 / 双语</li>
+              <li>整集笔记与精读可存为 Markdown</li>
+            </ul>
+            <div class="ev">subexport.rs · SubtitleExport.tsx · full_notes</div>
+          </div>
+
+          <div class="card" data-pillar="output">
+            <span class="tag">出得来 · 卡片</span>
+            <h3>Anki 与笔记</h3>
+            <p>生词、原句、出处、音频一次带走，做成能复习的卡片而不是死列表。</p>
+            <ul>
+              <li>导出 .apkg 牌组（正面词 / 背面释义 + 例句）</li>
+              <li>CSV 兼容其他工具</li>
+              <li>划线笔记可回跳原时间点</li>
+            </ul>
+            <div class="ev">anki.rs · export_anki · learn_clip</div>
+          </div>
+        </div>
+      </section>
+
+      <section id="shots">
+        <div class="sec-head"><span class="sec-no">03</span><h2>产品实景</h2></div>
+        <p class="sec-sub">截图来自仓库 <code>docs/assets/</code>，是当前界面的真实形态。</p>
+
+        <div class="shots">
+          <figure>
+            <div class="frame"><img src="assets/home.webp" alt="首页：继续收听、最新单集、为你推荐" loading="lazy" /></div>
+            <figcaption><b>首页</b>继续收听、最新单集、为你推荐，一屏决定今天听什么。</figcaption>
+          </figure>
+          <figure>
+            <div class="frame"><img src="assets/episode.webp" alt="单集页：左边播放，右边双语字幕" loading="lazy" /></div>
+            <figcaption><b>单集页</b>左播放、右字幕；当前句高亮，点句即跳转。</figcaption>
+          </figure>
+          <figure>
+            <div class="frame"><img src="assets/chat.webp" alt="AI 问答：回答带可点击的时间戳" loading="lazy" /></div>
+            <figcaption><b>AI 问答</b>整集文稿进上下文，回答里的时间戳点一下就回到原话。</figcaption>
+          </figure>
+          <figure>
+            <div class="frame"><img src="assets/deep.webp" alt="乔木精读长文" loading="lazy" /></div>
+            <figcaption><b>乔木精读</b>把一期节目重写成可读的中文长文，可整篇朗读。</figcaption>
+          </figure>
+          <figure>
+            <div class="frame"><img src="assets/discover.webp" alt="发现页：精选节目" loading="lazy" /></div>
+            <figcaption><b>发现</b>按主题挑节目，一键订阅，含乔木精读改写源。</figcaption>
+          </figure>
+          <figure class="shot-poster">
+            <div class="frame"><img src="assets/poster.webp" alt="金句海报" loading="lazy" /></div>
+            <figcaption><b>金句海报</b>5 套版式 × 5 款中文字体，带回到原片段的二维码。</figcaption>
+          </figure>
+        </div>
+      </section>
+      <section id="pipeline">
+        <div class="sec-head"><span class="sec-no">04</span><h2>字幕流水线</h2></div>
+        <p class="sec-sub">
+          整条链路只做一件事：用最低成本拿到「能对上播放器时钟」的一句句话。顺序不能反——先找现成的，再自己动手。
+        </p>
+
+        <div class="pipe">
+          <div class="step">
+            <div class="n">1</div>
+            <h4>找现成字幕</h4>
+            <p>节目自带优先：官方字幕最准，其次是别人转写完共享的版本。命中即用，省掉转写与翻译。</p>
+            <div class="src"><span>YouTube 人工</span><span>YouTube 自动</span><span>podcast:transcript</span><span>共享字幕</span></div>
+          </div>
+          <div class="step">
+            <div class="n">2</div>
+            <h4>没有就听写</h4>
+            <p>本机默认 Qwen3-ASR 0.6B，中文标点自带、中英都稳；也可换 Whisper 或云端服务。</p>
+            <div class="src"><span>Qwen3-ASR</span><span>Whisper</span><span>豆包</span><span>硅基流动</span></div>
+          </div>
+          <div class="step">
+            <div class="n">3</div>
+            <h4>翻译成中文</h4>
+            <p>免费谷歌翻译兜底，或用自己的模型按批翻；每批带邻近上下文，失败有块格式兜底。</p>
+            <div class="src"><span>Google</span><span>DeepSeek</span><span>OpenAI 兼容</span><span>本机模型</span></div>
+          </div>
+          <div class="step">
+            <div class="n">4</div>
+            <h4>对上时间轴</h4>
+            <p>播客常被重剪、换广告，字幕和音频可能不是同一版。用声音指纹换算出时间映射。</p>
+            <div class="src"><span>audio-ref</span><span>chromaprint</span><span>tmap</span><span>手动对齐</span></div>
+          </div>
+        </div>
+
+        <div class="grid g2" style="margin-top:24px">
+          <div class="card">
+            <span class="tag">Mechanism · 对齐</span>
+            <h3>字幕为什么能一直对上</h3>
+            <p>字幕记下它对应的音频：字节数、时长、以及一段声音指纹。播放前先比对。</p>
+            <ul>
+              <li>完全一致：什么都不做</li>
+              <li>不一致：下载当前音频，比对两份指纹，求出「共有的段」</li>
+              <li>映射只发生在播放器层（<code>timemap.ts</code>），字幕、译文、生词、导读时间戳都不用改</li>
+              <li>旧字幕可用「重新自动对齐」：每 120 秒探一段，按 4 词一组定位偏移</li>
+            </ul>
+            <div class="ev">align.rs · timemap.ts · audio-ref / tmap blob</div>
+          </div>
+
+          <div class="card">
+            <span class="tag">Mechanism · 共享</span>
+            <h3>共享字幕的边界</h3>
+            <p>只共享文本，不含音频；默认开启，可在「设置 › 通用」关闭。</p>
+            <ul>
+              <li>每集 1–4 个键（YouTube ID / guid / 音频 sha1 / 精读 id），任一命中即同集</li>
+              <li>服务端每集保留最多 3 个版本，按评分自动挑最佳</li>
+              <li>安装 ID 只存加盐哈希，数据库不存 IP</li>
+              <li>零依赖 Node.js + 内置 SQLite，6 MB 请求上限、按 IP 限流</li>
+            </ul>
+            <div class="ev">shared.rs · server/src/store.js · server/README.md</div>
+          </div>
+        </div>
+
+        <div class="note" style="margin-top:16px">
+          <span class="badge">工程取舍</span>
+          <div>
+            <p><b>为什么网络请求都在 Rust：</b>RSS 主机与 YouTube InnerTube 都不发 CORS 头，WebView 直接 fetch 必失败；放在 Rust 侧还能统一走用户设置的代理。</p>
+            <p><b>为什么听写跑子进程：</b>模型或解码器遇到坏文件会崩，子进程崩了只丢一次任务，主窗口还在。</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="learn">
+        <div class="sec-head"><span class="sec-no">05</span><h2>学习闭环</h2></div>
+        <p class="sec-sub">SubCast 的学习功能不是独立模块，而是挂在「听懂一集」之后的四步：标记 → 排期 → 跟读 → 产出。数据全部在本机。</p>
+
+        <div class="loop-wrap">
+          <div class="loop">
+            <svg viewBox="0 0 360 360" role="img" aria-label="学习闭环：划线、排期复习、跟读与产出">
+              <defs>
+                <marker id="ah" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M0,0 L10,5 L0,10 z" fill="#e8582a"></path>
+                </marker>
+              </defs>
+              <circle cx="180" cy="180" r="128" fill="none" stroke="#e3dfd4" stroke-width="1" stroke-dasharray="3 6"></circle>
+              <circle cx="180" cy="180" r="66" fill="#fdfcf8" stroke="#e3dfd4"></circle>
+              <text x="180" y="172" text-anchor="middle" font-family="Noto Serif SC, Songti SC, serif" font-size="17" fill="#17171a">一集节目</text>
+              <text x="180" y="194" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#8b8b93" letter-spacing="1">EPISODE</text>
+
+              <g font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5">
+                <rect x="126" y="18" width="108" height="44" rx="10" fill="#fff" stroke="#d5d0c2"></rect>
+                <text x="180" y="38" text-anchor="middle" fill="#17171a" font-weight="600">划线标记</text>
+                <text x="180" y="53" text-anchor="middle" fill="#8b8b93" font-size="10">生词 · 金句 · 笔记</text>
+
+                <rect x="246" y="146" width="106" height="44" rx="10" fill="#fff" stroke="#d5d0c2"></rect>
+                <text x="299" y="166" text-anchor="middle" fill="#17171a" font-weight="600">FSRS 排期</text>
+                <text x="299" y="181" text-anchor="middle" fill="#8b8b93" font-size="10">到期就复习</text>
+
+                <rect x="126" y="296" width="108" height="44" rx="10" fill="#fff" stroke="#d5d0c2"></rect>
+                <text x="180" y="316" text-anchor="middle" fill="#17171a" font-weight="600">跟读与复述</text>
+                <text x="180" y="331" text-anchor="middle" fill="#8b8b93" font-size="10">本机听写打分</text>
+
+                <rect x="8" y="146" width="106" height="44" rx="10" fill="#fff" stroke="#d5d0c2"></rect>
+                <text x="61" y="166" text-anchor="middle" fill="#17171a" font-weight="600">产出卡片</text>
+                <text x="61" y="181" text-anchor="middle" fill="#8b8b93" font-size="10">Anki · 海报</text>
+              </g>
+
+              <path d="M180 62 A118 118 0 0 1 288 138" fill="none" stroke="#e8582a" stroke-width="1.2" marker-end="url(#ah)"></path>
+              <path d="M300 190 A118 118 0 0 1 236 300" fill="none" stroke="#e8582a" stroke-width="1.2" marker-end="url(#ah)"></path>
+              <path d="M180 296 A118 118 0 0 1 72 190" fill="none" stroke="#e8582a" stroke-width="1.2" marker-end="url(#ah)"></path>
+              <path d="M60 138 A118 118 0 0 1 172 62" fill="none" stroke="#e8582a" stroke-width="1.2" marker-end="url(#ah)"></path>
+            </svg>
+          </div>
+          <div class="loop-list">
+            <div class="loop-item">
+              <span class="k">01</span>
+              <div><b>标记发生在原文里</b><p>划词即查、即入生词本；句子带节目与时间戳，复习时能一键回到现场。</p></div>
+            </div>
+            <div class="loop-item">
+              <span class="k">02</span>
+              <div><b>排期用 FSRS，不用「明天再来」</b><p>每次评分更新记忆稳定性；字幕按掌握度上色，一眼看出哪些词还虚。</p></div>
+            </div>
+            <div class="loop-item">
+              <span class="k">03</span>
+              <div><b>跟读是本机闭环</b><p>录音只在本机转成文字，按词比对，漏读的词直接标出来，可反复重录。</p></div>
+            </div>
+            <div class="loop-item">
+              <span class="k">04</span>
+              <div><b>产出即回收</b><p>海报、短视频、Anki 牌组都能追溯回原句；发出去的内容也是下一次复习的入口。</p></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="arch">
+        <div class="sec-head"><span class="sec-no">06</span><h2>系统架构</h2></div>
+        <p class="sec-sub">四层：WebView 只负责画界面，Rust 负责所有网络与磁盘，重活下沉到子进程，服务端只做共享与配置。</p>
+
+        <div class="arch">
+          <h3>分层与职责</h3>
+          <p class="arch-sub">React 不直接 fetch 外网；所有跨进程调用都由 105 个 Tauri 命令收口。</p>
+
+          <div class="layer">
+            <div class="layer-h"><b>WebView · React 19 + TypeScript</b><span>src/ · 52 components</span></div>
+            <div class="mods">
+              <span class="mod">订阅列表</span><span class="mod">单集页</span><span class="mod">播放器</span>
+              <span class="mod">双语字幕</span><span class="mod hot">AI 问答</span><span class="mod">精读</span>
+              <span class="mod">生词本</span><span class="mod">海报</span><span class="mod">切片</span>
+              <span class="mod">设置</span><span class="mod">统计</span>
+            </div>
+          </div>
+          <div class="arrow-down">invoke · events · 105 commands</div>
+
+          <div class="layer">
+            <div class="layer-h"><b>Tauri 2 壳 · Rust</b><span>src-tauri/src · lib.rs 61 KB</span></div>
+            <div class="mods">
+              <span class="mod">命令注册</span><span class="mod">菜单与快捷键</span><span class="mod">窗口与文件对话框</span>
+              <span class="mod">更新器 OTA</span><span class="mod hot">guard::guarded</span><span class="mod">panic log</span>
+            </div>
+          </div>
+          <div class="arrow-down">crates · subcast-core</div>
+
+          <div class="layer" style="border-color:rgba(232,88,42,.4);background:rgba(232,88,42,.05)">
+            <div class="layer-h"><b>业务核心 · 39 个 Rust 模块</b><span>crates/subcast-core/src</span></div>
+            <div class="mods">
+              <span class="mod">feeds</span><span class="mod">captions</span><span class="mod">asr</span><span class="mod">align</span>
+              <span class="mod">llm</span><span class="mod">translate</span><span class="mod">db (SQLite)</span><span class="mod">secrets (keyring)</span>
+              <span class="mod">speech / tts</span><span class="mod">videoclip</span><span class="mod">render</span><span class="mod">poster</span>
+              <span class="mod">vocab</span><span class="mod">anki</span><span class="mod">highlights</span><span class="mod">net / proxy</span>
+              <span class="mod">offline</span><span class="mod">shared</span><span class="mod">qiaomu</span><span class="mod">ops</span>
+            </div>
+          </div>
+          <div class="arrow-down">spawn · stdin/stdout · sidecar</div>
+
+          <div class="layer">
+            <div class="layer-h"><b>子进程与外部程序</b><span>崩溃隔离</span></div>
+            <div class="mods">
+              <span class="mod">whisper.cpp worker</span><span class="mod">CrispASR / Qwen3</span><span class="mod">yt-dlp</span>
+              <span class="mod">ffmpeg</span><span class="mod">sherpa-onnx (Melo/Kokoro)</span><span class="mod">macOS say</span>
+            </div>
+          </div>
+
+          <div class="arch-foot">
+            <div><b>SQLite</b><span>订阅、单集、字幕、译文、对话、进度、生词</span></div>
+            <div><b>Keychain</b><span>API Key 只进系统钥匙串，不进数据库</span></div>
+            <div><b>subcast.qiaomu.ai</b><span>共享字幕、远程配置、精读源</span></div>
+          </div>
+        </div>
+
+        <div class="grid g3" style="margin-top:18px">
+          <div class="card">
+            <h4>线程与崩溃</h4>
+            <p class="small muted" style="margin:0">异步命令返回 <code>Res&lt;T&gt;</code> 并包在 <code>guard::guarded</code> 里，panic 变成错误而不是永挂的 Promise。</p>
+          </div>
+          <div class="card">
+            <h4>数据迁移</h4>
+            <p class="small muted" style="margin:0">SQLite 启动时按列补齐（如 <code>episodes.deep</code>），旧库无需手动迁移。</p>
+          </div>
+          <div class="card">
+            <h4>发布形态</h4>
+            <p class="small muted" style="margin:0">纯前端改动走界面热更新（免公证）；动了 <code>src-tauri/</code> 就必须整包发布。</p>
+          </div>
+        </div>
+      </section>
+      <section id="integrations">
+        <div class="sec-head"><span class="sec-no">07</span><h2>集成与自动化</h2></div>
+        <p class="sec-sub">SubCast 不只服务「坐在电脑前听」的人：它把同一套能力开放成命令行、MCP 工具和 HTTP 服务，方便接进 Agent 工作流。</p>
+
+        <div class="grid g2">
+          <div class="card">
+            <span class="tag">CLI</span>
+            <h3>subcast 命令行</h3>
+            <p>一条命令完成「抓字幕 → 翻译 → 提问 → 切片」，输出可管道给别的程序。</p>
+            <ul>
+              <li><code>ep</code> 单集信息与文稿 · <code>caption</code> 取/生成字幕</li>
+              <li><code>ai</code> 摘要与问答 · <code>learn</code> 生词与复盘</li>
+              <li><code>sub</code> 订阅 · <code>clip</code> 高光切片 · <code>ops</code> 维护</li>
+              <li><code>pipe</code> 标准输入输出 · <code>nl</code> 自然语言转命令</li>
+              <li><code>mcp</code> 起 MCP 服务</li>
+            </ul>
+            <div class="ev">crates/subcast-cli/src/cmd</div>
+          </div>
+
+          <div class="card">
+            <span class="tag">MCP</span>
+            <h3>让 Agent 直接读你的播客库</h3>
+            <p>App 内一键把 MCP 服务写进常见 Agent 的配置，连上就能搜单集、取字幕、问这期。</p>
+            <ul>
+              <li>支持 10 个目标：Claude Code / 桌面版、Codex、Cursor、Gemini CLI、Qwen Code、Kimi、OpenCode、Antigravity 等</li>
+              <li>自动探测已安装的 CLI，写配置、校验、可一键断开</li>
+              <li>App 移动或改名后，指向旧路径的条目自动修复</li>
+            </ul>
+            <div class="ev">mcp_targets.rs · agents.rs · AgentConnect.tsx</div>
+          </div>
+
+          <div class="card">
+            <span class="tag">Service</span>
+            <h3>共享字幕服务</h3>
+            <p>零依赖 Node.js，内置 SQLite；别人转写过的单集，你打开就有字幕。</p>
+            <ul>
+              <li>GET 取最佳版本，POST 上传；支持 gzip、ETag / 304</li>
+              <li>批量 <code>exists</code> 查询，列表页直接标「有字幕」</li>
+              <li>管理接口（Bearer）、VACUUM 备份、限流与举报</li>
+              <li>Docker Compose + systemd + Nginx 反代示例齐全</li>
+            </ul>
+            <div class="ev">server/ · server/deploy/README.md</div>
+          </div>
+
+          <div class="card">
+            <span class="tag">Release</span>
+            <h3>三条发布通道</h3>
+            <p>改界面不必整包重装，改原生层才走签名公证的完整发布。</p>
+            <ul>
+              <li><b>界面热更新</b>：<code>scripts/ui-release.sh</code>，只发前端，免公证</li>
+              <li><b>整包发布</b>：<code>scripts/release.sh</code>，签名 + 公证 + <code>latest.json</code></li>
+              <li><b>远程配置</b>：<code>refresh_config</code> 拉共享服务端的开关与推荐</li>
+              <li>Windows / Linux 由 GitHub Actions 矩阵构建草稿</li>
+            </ul>
+            <div class="ev">docs/RELEASING.md · ota.rs · appupdate.rs</div>
+          </div>
+        </div>
+
+        <table class="tbl" style="margin-top:18px">
+          <thead><tr><th>入口</th><th>适合谁</th><th>典型用法</th></tr></thead>
+          <tbody>
+            <tr><td><b>桌面 App</b></td><td>日常听、读、学</td><td>订阅 → 看双语字幕 → 问这期 → 存生词</td></tr>
+            <tr><td><b>CLI</b></td><td>脚本与批处理</td><td><code>subcast caption --url … --out srt</code> 批量取字幕</td></tr>
+            <tr><td><b>MCP</b></td><td>Claude Code / Codex 等</td><td>让 Agent 检索你的订阅库、引用某期原话</td></tr>
+            <tr><td><b>HTTP 服务</b></td><td>自建 / 团队共享</td><td>部署共享字幕站，团队共用一份转写结果</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="privacy">
+        <div class="sec-head"><span class="sec-no">08</span><h2>隐私与边界</h2></div>
+        <p class="sec-sub">默认本地优先：只有你主动选择云端识别 / 翻译 / 问答时，相关内容才会离开这台机器。</p>
+
+        <table class="tbl">
+          <thead><tr><th>数据</th><th>默认位置</th><th>什么时候会出去</th></tr></thead>
+          <tbody>
+            <tr><td><b><span class="dot local"></span>订阅、单集、进度</b></td><td>本机 SQLite</td><td>不出去。除非你自己备份数据目录</td></tr>
+            <tr><td><b><span class="dot local"></span>API Key</b></td><td>系统钥匙串（Keychain / 凭据管理器 / Secret Service）</td><td>只在调用对应模型服务时随请求发送</td></tr>
+            <tr><td><b><span class="dot local"></span>音频</b></td><td>本机缓存</td><td>选「本机模型」时不出门；选云端识别时上传到该服务</td></tr>
+            <tr><td><b><span class="dot both"></span>字幕文本</b></td><td>本机 SQLite</td><td>共享字幕开启时匿名上传（不含音频）；可在设置关闭</td></tr>
+            <tr><td><b><span class="dot cloud"></span>问答与翻译内容</b></td><td>本机保存对话</td><td>发送给你选的模型服务商，按其条款处理</td></tr>
+            <tr><td><b><span class="dot local"></span>跟读录音</b></td><td>内存 / 本机</td><td>不出去。本机模型转文字后即丢</td></tr>
+            <tr><td><b><span class="dot cloud"></span>AI 收听画像</b></td><td>本机</td><td>只在你点「生成」时，把节目名、单集标题、时段发给模型</td></tr>
+          </tbody>
+        </table>
+
+        <div class="grid g3" style="margin-top:18px">
+          <div class="card">
+            <h4>可以关掉的</h4>
+            <p class="small muted" style="margin:0">共享字幕上传、自动检查更新、学习模式侧栏、精读推荐、各类云端识别与 TTS。</p>
+          </div>
+          <div class="card">
+            <h4>网络与代理</h4>
+            <p class="small muted" style="margin:0">设置里可填 http / socks5 代理，留空走系统代理；YouTube 内嵌播放与 RSS 抓取都走它。</p>
+          </div>
+          <div class="card">
+            <h4>版权</h4>
+            <p class="small muted" style="margin:0">SubCast 是播放器与学习工具，不托管节目内容；切片与海报请自行确认使用范围。</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="dev">
+        <div class="sec-head"><span class="sec-no">09</span><h2>二次开发</h2></div>
+        <p class="sec-sub">这是一份可运行的 Tauri 2 工程：前端热更新快，原生层改动要重新构建。下面是从克隆到提交的完整路线。</p>
+
+        <h3 style="margin-top:4px">目录地图</h3>
+        <div class="files" style="margin-bottom:22px">
+          <div><code>src/</code><span>React 界面：组件、状态、样式、i18n</span></div>
+          <div><code>crates/subcast-core/</code><span>业务核心：39 个 Rust 模块</span></div>
+          <div><code>src-tauri/</code><span>桌面壳：命令注册、菜单、更新器</span></div>
+          <div><code>crates/subcast-cli/</code><span>CLI 与 MCP 服务</span></div>
+          <div><code>server/</code><span>共享字幕 API（Node，零依赖）</span></div>
+          <div><code>scripts/</code><span>开发、发版、i18n、切片工具</span></div>
+          <div><code>docs/</code><span>架构、发布、精读接入、中文配音</span></div>
+          <div><code>src/locales/</code><span>en / ja / zh-TW（中文为源语言）</span></div>
+        </div>
+
+        <h3>常用命令</h3>
+<pre><span class="c"># 依赖与开发</span>
+npm install
+npm run tauri dev          <span class="c"># 开发模式（Vite + Rust）</span>
+scripts/dev-app.sh         <span class="c"># 签名的本地 .app，可测 YouTube 内嵌</span>
+
+<span class="c"># 提交前必跑</span>
+npx tsc --noEmit -p .
+npm run i18n -- --strict
+npm run build
+<span class="k">cd</span> src-tauri &amp;&amp; cargo test --lib
+node src/lib/subtitleText.test.ts
+
+<span class="c"># 打包</span>
+npm run tauri build        <span class="c"># 当前平台</span></pre>
+
+        <h3>加一个新能力，要动哪四处</h3>
+        <div class="grid g4" style="margin-bottom:18px">
+          <div class="card"><span class="tag">Step 1</span><h4>Rust 函数</h4><p class="small muted" style="margin:0">在 <code>crates/subcast-core</code> 写业务，异步返回 <code>Res&lt;T&gt;</code>，包 <code>guard::guarded</code>。</p></div>
+          <div class="card"><span class="tag">Step 2</span><h4>注册命令</h4><p class="small muted" style="margin:0"><code>lib.rs</code> 的 <code>invoke_handler</code> 加一行。</p></div>
+          <div class="card"><span class="tag">Step 3</span><h4>清单同步</h4><p class="small muted" style="margin:0"><code>src-tauri/build.rs</code> 的 <code>COMMANDS</code> 与 <code>capabilities/default.json</code>。</p></div>
+          <div class="card"><span class="tag">Step 4</span><h4>前端接线</h4><p class="small muted" style="margin:0"><code>src/lib/api.ts</code> 包一层，组件用 <code>useShallow</code> 选状态。</p></div>
+        </div>
+
+        <div class="callout">
+          <b>代码约定（来自仓库 AGENTS.md）：</b>界面文案一律走 <code>t("中文")</code> 并在三种语言文件补齐；
+          不用 <code>window.confirm/alert/prompt</code>，改用 <code>ask()</code>；不在组件里定义组件；
+          不订阅整个 store；Git 走「短分支 → PR → merge commit」，不直接推 <code>main</code>。
+        </div>
+
+        <div class="callout" style="margin-top:12px">
+          <b>许可证提醒：</b>项目是 AGPL-3.0。你可以自由修改、自用；但分发修改版，或把它做成对外提供的网络服务，
+          必须以 AGPL-3.0 公开完整源码（含你对 <code>src-tauri/</code> 与 <code>server/</code> 的改动）。
+        </div>
+      </section>
+
+      <section id="limits">
+        <div class="sec-head"><span class="sec-no">10</span><h2>已知边界</h2></div>
+        <p class="sec-sub">这一节写清楚「做不到什么」，避免二次开发时把时间花在平台限制上。</p>
+
+        <div class="grid g2">
+          <div class="card">
+            <h3>平台与内容</h3>
+            <ul>
+              <li>Apple Podcasts 自己生成的文字稿只在它 App 内可见，拿不到；走 <code>podcast:transcript</code> 或转写</li>
+              <li>小宇宙没有公开文字稿接口，一律转写</li>
+              <li>中国大陆看 YouTube 需要代理；谷歌翻译不可用时自动换国内中转</li>
+              <li>内容版权归原作者，App 不托管节目</li>
+            </ul>
+            <div class="ev">docs/PRD.md · README 隐私与边界</div>
+          </div>
+
+          <div class="card">
+            <h3>工程侧</h3>
+            <ul>
+              <li>本机 Qwen3-ASR 首次需下载约 1 GB 模型；Whisper 另算</li>
+              <li>视频切片依赖 ffmpeg（按需下载），首次渲染要预取</li>
+              <li>中文配音仍是实验原型，混音与语速在打磨中</li>
+              <li>Qwen3 分支的音频解码目前仍在主进程（<code>spawn_blocking</code>），坏文件可能拖慢 UI</li>
+              <li>发版脚本与签名流程只在本机 macOS 完整验证</li>
+            </ul>
+            <div class="ev">docs/ARCHITECTURE.md · docs/zh-dub.md</div>
+          </div>
+        </div>
+
+        <div class="note" style="margin-top:16px">
+          <span class="badge">你的仓库</span>
+          <div>
+            <p>本地 <code>main</code> 是 <code>v0.3.10</code>（提交 <code>af32c5c</code>），<code>origin</code> 指向你的 fork，<code>upstream</code> 拉到作者仓库的全部标签与分支。</p>
+            <p>想跟进上游：<code>git fetch upstream &amp;&amp; git merge upstream/main</code>；开发新功能请另开分支，别在 <code>main</code> 上直接改。</p>
+          </div>
+        </div>
+      </section>
+
+      <div class="note" style="margin-top:6px">
+        <span class="badge">文档说明</span>
+        <div>
+          <p>本文基于仓库 <code>docs/</code>、<code>README</code>、<code>AGENTS.md</code> 与源码（<code>crates/subcast-core</code>、<code>src/</code>、<code>server/</code>）整理，统计口径为 v0.3.10：105 个注册的 Tauri 命令、39 个核心 Rust 模块、62 档精选节目、1961 条 i18n 词条。</p>
+          <p>如需补充某一模块的接口细节，可直接在本文档追加章节，或另写 <code>docs/</code> 下的专题文档。</p>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<footer>
+  <div class="shell">
+    <span>SubCast · 声渡 — 能力全景文档 · 基于 v0.3.10（af32c5c）</span>
+    <span>SubCast 只是播放器与学习工具，节目版权归原作者所有。</span>
+  </div>
+</footer>
+
+<div class="lightbox" id="lightbox" aria-hidden="true" role="dialog" aria-label="查看大图">
+  <button type="button" id="lightbox-close" aria-label="关闭">×</button>
+  <img alt="" />
+</div>
+
+<script>
+(function(){
+  var bar = document.getElementById('progress');
+  function onScroll(){
+    var h = document.documentElement;
+    var max = h.scrollHeight - h.clientHeight;
+    bar.style.width = (max > 0 ? (h.scrollTop / max) * 100 : 0) + '%';
+  }
+  document.addEventListener('scroll', onScroll, {passive:true});
+  onScroll();
+
+  var links = Array.prototype.slice.call(document.querySelectorAll('aside.toc a'));
+  var sections = links.map(function(a){ return document.querySelector(a.getAttribute('href')); });
+  if ('IntersectionObserver' in window){
+    var io = new IntersectionObserver(function(entries){
+      entries.forEach(function(e){
+        if (!e.isIntersecting) return;
+        links.forEach(function(l){ l.classList.toggle('on', l.getAttribute('href') === '#' + e.target.id); });
+      });
+    }, {rootMargin:'-18% 0px -70% 0px'});
+    sections.forEach(function(s){ if (s) io.observe(s); });
+  }
+
+  var chips = document.querySelectorAll('.chip[data-filter]');
+  var cards = document.querySelectorAll('[data-pillar]');
+  chips.forEach(function(chip){
+    chip.addEventListener('click', function(){
+      var f = chip.getAttribute('data-filter');
+      chips.forEach(function(c){ c.setAttribute('aria-pressed', String(c === chip)); });
+      cards.forEach(function(card){
+        var show = f === 'all' || card.getAttribute('data-pillar') === f;
+        card.style.display = show ? '' : 'none';
+      });
+    });
+  });
+
+  var lb = document.getElementById('lightbox');
+  var lbImg = lb.querySelector('img');
+  document.querySelectorAll('figure .frame img').forEach(function(img){
+    img.addEventListener('click', function(){
+      lbImg.src = img.currentSrc || img.src;
+      lbImg.alt = img.alt || '';
+      lb.classList.add('on');
+      lb.setAttribute('aria-hidden', 'false');
+    });
+  });
+  function closeLightbox(){
+    lb.classList.remove('on');
+    lb.setAttribute('aria-hidden', 'true');
+    lbImg.removeAttribute('src');
+  }
+  lb.addEventListener('click', closeLightbox);
+  document.getElementById('lightbox-close').addEventListener('click', function(e){ e.stopPropagation(); closeLightbox(); });
+  document.addEventListener('keydown', function(e){ if (e.key === 'Escape') closeLightbox(); });
+
+})();
+</script>
+</body>
+</html>
