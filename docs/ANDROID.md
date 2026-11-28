@@ -69,6 +69,19 @@ mobile/src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal
 adb install -r mobile/src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
 ```
 
+正式包（15 MB 左右，debug 包有调试符号，会到 400 MB+）：
+
+```sh
+cd mobile && ../node_modules/.bin/tauri android build -t aarch64
+$ANDROID_HOME/build-tools/35.0.0/apksigner sign \
+  --ks ~/.android/debug.keystore --ks-pass pass:android --key-pass pass:android \
+  --ks-key-alias androiddebugkey \
+  --out ~/Downloads/SubCast-Android-0.1.0.apk \
+  src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
+```
+
+自用侧装用本机 debug keystore 就够了；要上架再换成正式签名。
+
 > `mobile/src-tauri/tauri.js` 是个转发脚本：Tauri 生成的 Gradle 插件会用 `node tauri android android-studio-script` 构建 Rust，而命令行的 `node` 只会在工作目录里找 `tauri`，所以这里放一个转发到仓库 `node_modules/@tauri-apps/cli` 的入口。
 
 ## 运行时
@@ -80,8 +93,9 @@ adb install -r mobile/src-tauri/gen/android/app/build/outputs/apk/universal/debu
 
 ## 已知边界
 
+0. **已验证**：Android 14（arm64）模拟器上跑通了订阅页、设置页、添加订阅弹层（含键盘避让）、底部导航。联网链路因为本机到不了 YouTube，仍需真机回归。
 1. **YouTube 内嵌播放要看真机**：Android WebView 里 YouTube IFrame 偶尔报 `Error 153`（缺 Referer/Origin）。界面保留了"在 YouTube 打开"兜底；真机验证后如果普遍失败，下一步是把页面用本地 HTTP 伺服（桌面版已经这么做）。
-2. **debug APK 约 200 MB**：带调试符号；release 会开 LTO + strip，体积会小一个数量级（release 还需要配签名）。
+2. **APK 体积**：debug 约 435 MB（带调试符号），release + LTO + strip 约 15 MB。
 3. **没有后台播放控制**：播客音频用系统播放器，锁屏可控；YouTube 内嵌播放器锁屏会停。
 4. **没有离线下载**：手机上只读在线流。
 5. **字幕翻译按整集分段调用**：一集 40 分钟大约几十次请求，走 `translate_texts` 的缓存，重复翻译不再花钱。
