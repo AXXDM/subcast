@@ -3,6 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import { TopBar } from "./Chrome";
 import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { t, tk } from "../lib/i18n";
+import { scheduleAutoSync } from "../lib/sync";
 import { rememberEpisodes, updateCachedProgress } from "../lib/cache";
 
 class PanelBoundary extends Component<{ children: ReactNode }, { error: string | null }> {
@@ -285,6 +286,7 @@ function useShowSubscription(ep: Episode) {
       if (!r.show) { notify(t("找不到这个节目的订阅源")); return; }
       setInput(r.show.feedUrl);
       await reloadShows();
+      scheduleAutoSync();
       notify(t("已订阅「{name}」", { name: showName(r.show.title) }));
     } catch (e) { notify(errorText(e)); }
     finally { setBusy(false); }
@@ -298,6 +300,7 @@ function useShowSubscription(ep: Episode) {
       await api.removeShow(show.id, ep.id);
       setInput(show.feedUrl);
       await reloadShows();
+      scheduleAutoSync();
       notify(t("已取消订阅「{name}」", { name: label }));
     } catch (e) { notify(errorText(e)); }
     finally { setBusy(false); }
@@ -587,6 +590,11 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
                   </button>
                 )}
                 {watched && <span className="ep-watched-tag"><Check size={11} strokeWidth={2.5} /> {t("已看")}</span>}
+                {epShow?.kind === "qiaomu" && !hasDeep && (
+                  <span className="ep-deep-pending" title={t("已同步官方最新音频，乔木精读上线后会自动补齐")}>
+                    <BookOpen size={11} /> {t("精读生成中")}
+                  </span>
+                )}
               </p>
               <h1>{titleZh ?? ep.title}</h1>
               {titleZh && titleZh !== ep.title && <p className="orig-line clamp1">{ep.title}</p>}

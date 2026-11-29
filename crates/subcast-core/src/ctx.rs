@@ -119,6 +119,7 @@ pub struct CoreCtx {
 pub fn apply_remote_config(v: &Value) {
     youtube::set_clients(&v["youtubeClients"]);
     crate::curated_video::set_overrides(&v["curatedYoutube"]);
+    crate::qiaomu::set_upstream_overrides(&v["curatedUpstream"]);
 }
 
 pub fn apply_runtime_settings(v: &Value) {

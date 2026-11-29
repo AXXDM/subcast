@@ -99,11 +99,18 @@ pub struct Favorite {
     pub at: i64,
 }
 
-pub fn store(ctx: &CoreCtx, show: &Show, eps: &[Episode]) -> Result<()> {
+fn store_count(ctx: &CoreCtx, show: &Show, eps: &[Episode]) -> Result<usize> {
     let mut conn = ctx.db.lock();
     db::upsert_show(&conn, show)?;
     db::upsert_episodes(&mut conn, eps)?;
-    Ok(())
+    if show.kind == "qiaomu" {
+        return db::reconcile_upstream_episodes(&mut conn, &show.id, eps);
+    }
+    Ok(0)
+}
+
+pub fn store(ctx: &CoreCtx, show: &Show, eps: &[Episode]) -> Result<()> {
+    store_count(ctx, show, eps).map(|_| ())
 }
 
 /// Fetches any subscription's latest state. Curated 精读 channels also cache their Chinese titles.
@@ -126,6 +133,9 @@ pub async fn fetch_any(ctx: &CoreCtx, feed_url: &str, kind: &str) -> Result<(Sho
                 let _ = db::tr_put(&tx, &short_hash(&format!("zh-CN|{orig}"), 24), zh);
             }
             let _ = tx.commit();
+        }
+        for (ep_id, entry_id) in &ch.rss_rewrites {
+            let _ = db::set_blob(&conn, ep_id, "rss-rewrite-id", entry_id);
         }
         return Ok((ch.show, ch.episodes));
     }
@@ -283,6 +293,9 @@ pub async fn preview_show(ctx: &CoreCtx, input: &str) -> Result<Preview> {
 pub fn keep_preview(ctx: &CoreCtx, show: Show, eps: Vec<Episode>) -> Result<Preview> {
     let mut conn = ctx.db.lock();
     db::upsert_episodes(&mut conn, &eps)?;
+    if show.kind == "qiaomu" {
+        let _ = db::reconcile_upstream_episodes(&mut conn, &show.id, &eps);
+    }
     let now = now_ms();
     if let Ok(json) = serde_json::to_string(&show) {
         let _ = db::set_blob(&conn, &show.id, "show-json", &json);
@@ -340,9 +353,9 @@ pub async fn refresh_all(ctx: &CoreCtx) -> Result<Refreshed> {
                 eps.iter().filter(|x| ids.contains(&x.id)).count()
             };
             let fresh = Show { id: s.id.clone(), kind: s.kind.clone(), ..fresh };
-            if store(ctx, &fresh, &eps).is_ok() {
+            if let Ok(reconciled) = store_count(ctx, &fresh, &eps) {
                 ok += 1;
-                fresh_eps += eps.len() - known;
+                fresh_eps += eps.len().saturating_sub(known).saturating_sub(reconciled);
             }
         }
         Ok(Refreshed { shows: ok, new_episodes: fresh_eps, skipped: false })
@@ -570,9 +583,19 @@ pub async fn fetch_official_transcript(ctx: &CoreCtx, episode_id: &str) -> Resul
 }
 
 pub async fn qiaomu_detail(ctx: &CoreCtx, episode_id: &str) -> Result<qiaomu::Detail> {
-    let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
-    let d = if matches!(ep.transcript_type.as_deref(), Some("qiaomu-rss") | Some("podscribe")) {
+    let (ep, rewrite_id) = {
+        let conn = ctx.db.lock();
+        let ep = db::get_episode(&conn, episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+        let rewrite_id = db::get_blob(&conn, &ep.id, "rss-rewrite-id")?;
+        (ep, rewrite_id)
+    };
+    let d = if ep.transcript_type.as_deref() == Some("qiaomu") {
+        let link = ep.link.clone().ok_or_else(|| anyhow!("这集没有网页"))?;
+        qiaomu::detail(&link).await?
+    } else if matches!(ep.transcript_type.as_deref(), Some("qiaomu-rss") | Some("podscribe")) {
         qiaomu::Detail { audio: None, deep_read: qiaomu::rss_rewrite(&ep.guid).await?, transcript: None }
+    } else if let Some(entry_id) = rewrite_id {
+        qiaomu::Detail { audio: None, deep_read: qiaomu::rss_rewrite(&entry_id).await?, transcript: None }
     } else {
         let link = ep.link.clone().ok_or_else(|| anyhow!("这集没有网页"))?;
         qiaomu::detail(&link).await?

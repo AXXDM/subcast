@@ -53,6 +53,7 @@ pub mod shared;
 pub mod speech;
 #[cfg(feature = "desktop")]
 pub mod subexport;
+pub mod sync;
 pub mod transcript;
 pub mod translate;
 #[cfg(feature = "desktop")]

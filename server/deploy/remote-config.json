@@ -5,5 +5,6 @@
     { "name": "IOS", "version": "20.10.3" },
     { "name": "ANDROID_VR", "version": "1.60.19", "sdk": 32 }
   ],
-  "curatedYoutube": {}
+  "curatedYoutube": {},
+  "curatedUpstream": {}
 }

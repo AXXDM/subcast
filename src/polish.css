@@ -911,6 +911,20 @@ body:has(.modal-back) .toast {
   vertical-align: middle;
 }
 
+.ep-deep-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.4;
+  vertical-align: middle;
+}
+
 .align-offset {
   flex: none;
   padding: 2px 7px;
