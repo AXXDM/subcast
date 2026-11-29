@@ -52,24 +52,60 @@ async fn run(args: &[&str]) -> Result<serde_json::Value, String> {
 }
 
 /// Saves the link as one note (getnote transcribes it server-side) and waits for the transcript.
-pub async fn transcribe(link: &str, title: &str, note: Option<String>) -> Result<(String, Vec<Segment>), String> {
-    let note = match note {
-        Some(n) if !n.is_empty() => n,
-        _ => save(link, title).await?,
+pub async fn transcribe(link: &str, title: &str, idempotency: &str, note: Option<String>) -> Result<(String, Vec<Segment>), String> {
+    let (note, created) = match note {
+        Some(n) if !n.is_empty() => (n, false),
+        _ => (save(link, title, idempotency).await?, true),
     };
     let v = run(&["note", "original", &note]).await?;
-    let segments = parse(v["data"]["original"].as_str().unwrap_or_default());
+    let original = v["data"]["original"].as_str().unwrap_or_default();
+    let segments = parse(original);
     if segments.is_empty() {
-        return Err("Get笔记 没有返回带时间戳的逐字稿（这条笔记可能只生成了摘要）。".into());
+        // A link that is only an article leaves a note with no transcript; drop the note we just made.
+        if created {
+            let _ = run(&["note", "delete", &note, "--yes"]).await;
+        }
+        let what = if original.trim().is_empty() {
+            "Get笔记 没有返回这条笔记的正文"
+        } else {
+            "Get笔记 只返回了文章/摘要正文，没有带时间戳的音频转写：这个链接不是音视频页面"
+        };
+        return Err(format!("{what}。换成节目在小宇宙等平台的播放页再试。"));
     }
     Ok((note, segments))
 }
 
-async fn save(link: &str, title: &str) -> Result<String, String> {
+/// `getnote save` answers in two shapes: a finished note (`data.note`) for pages it can read instantly, or a
+/// task (`data.task_id`) it processes in the background (podcast pages).
+fn finished_note(v: &serde_json::Value) -> Option<String> {
+    v["data"]["note"]["id"]
+        .as_str()
+        .or_else(|| v["data"]["note"]["note_id"].as_str())
+        .map(str::to_string)
+}
+
+fn note_from_task(v: &serde_json::Value) -> Option<String> {
+    finished_note(v)
+        .or_else(|| v["data"]["note_id"].as_str().map(str::to_string))
+}
+
+fn task_from_save(v: &serde_json::Value) -> Option<String> {
+    v["data"]["task_id"].as_str().map(str::to_string)
+}
+
+async fn save(link: &str, title: &str, idempotency: &str) -> Result<String, String> {
     let heading = format!("SubCast 转写：{title}");
-    let v = run(&["save", link, "--title", &heading]).await?;
+    let key = format!("subcast-{idempotency}");
+    let v = run(&["save", link, "--title", &heading, "--idempotency-key", &key]).await?;
+    // A podcast save carries both a note id and a task id: only a finished note may skip the wait.
+    if let Some(note) = finished_note(&v) {
+        return Ok(note);
+    }
     let data = &v["data"];
-    let task = data["task_id"].as_str().ok_or_else(|| format!("Get笔记 保存链接失败：{}", tail(&v.to_string(), "")))?.to_string();
+    let task = task_from_save(&v).ok_or_else(|| {
+        let reason = v["error"]["message"].as_str().unwrap_or_else(|| if v["success"].as_bool() == Some(false) { "未知原因" } else { "返回里既没有笔记也没有任务" });
+        format!("Get笔记 保存链接失败：{reason}")
+    })?;
     let mut note = data["note_id"].as_str().map(str::to_string);
     for _ in 0..84 {
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -77,9 +113,7 @@ async fn save(link: &str, title: &str) -> Result<String, String> {
         let d = &t["data"];
         match d["status"].as_str() {
             Some("success") => {
-                if let Some(n) = d["note_id"].as_str() {
-                    note = Some(n.to_string());
-                }
+                note = note_from_task(&t);
                 return note.ok_or_else(|| "Get笔记 转写完成，但没有拿到笔记 id".to_string());
             }
             Some("failed") => return Err(format!("Get笔记 处理失败：{}", d["error_msg"].as_str().unwrap_or("原因未知"))),
@@ -131,5 +165,15 @@ mod tests {
         assert_eq!((s[0].start, s[0].end, s[0].text.as_str()), (11.0, 13.0, "大家好"));
         assert_eq!(s[1].start, 8386.0);
         assert_eq!(s[2].start, 20.0);
+    }
+
+    #[test]
+    fn reads_both_save_shapes() {
+        let finished = serde_json::json!({"success": true, "data": {"note": {"id": "1"}}});
+        assert_eq!(finished_note(&finished).as_deref(), Some("1"));
+        let queued = serde_json::json!({"success": true, "data": {"task_id": "t", "note_id": "2"}});
+        assert_eq!(finished_note(&queued), None);
+        assert_eq!(note_from_task(&queued).as_deref(), Some("2"));
+        assert_eq!(task_from_save(&queued).as_deref(), Some("t"));
     }
 }

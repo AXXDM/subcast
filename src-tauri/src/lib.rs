@@ -233,7 +233,7 @@ async fn getnote_transcribe(state: State<'_, AppState>, episode_id: String, forc
         if !link.starts_with("http") {
             return Err("这一集没有可公开访问的链接，Get笔记 无从转写".into());
         }
-        let (note, segments) = getnote::transcribe(&link, &title, remembered).await?;
+        let (note, segments) = getnote::transcribe(&link, &title, &episode_id, remembered).await?;
         let transcript = Transcript { episode_id: episode_id.clone(), source: "getnote".into(), language: "zh".into(), segments };
         let conn = state.ctx.db.lock();
         db::save_transcript(&conn, &transcript).map_err(e)?;

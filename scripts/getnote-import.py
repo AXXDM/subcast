@@ -74,12 +74,19 @@ def episode(db, key):
     return row
 
 
-def transcribe(link, title):
+def transcribe(link, title, key):
     """Saves the link as a note and returns its id once Get笔记 has finished."""
-    saved = run("save", link, "--title", f"SubCast 转写：{title}")
+    saved = run("save", link, "--title", f"SubCast 转写：{title}", "--idempotency-key", f"subcast-{key}")
     if not saved.get("success"):
         raise SystemExit(f"保存链接失败：{saved.get('error')}")
-    task, note = saved["data"].get("task_id"), saved["data"].get("note_id")
+    data = saved.get("data") or {}
+    note = (data.get("note") or {}).get("id") or data.get("note_id")
+    task = data.get("task_id")
+    if not task:
+        # Pages Get笔记 can read instantly come back as a finished note, with no task to poll.
+        if note:
+            return note
+        raise SystemExit(f"保存链接失败：{data}")
     deadline = time.time() + 420
     while time.time() < deadline:
         t = run("task", task).get("data") or {}
@@ -120,11 +127,11 @@ def main():
     con = sqlite3.connect(a.db)
     note = a.note or remembered_note(con, ep_id)
     con.close()
-    note = note or transcribe(link, title)
+    note = note or transcribe(link, title, ep_id)
     original = run("note", "original", note).get("data") or {}
     segments = parse(original.get("original") or "")
     if not segments:
-        raise SystemExit("这条笔记没有带时间戳的逐字稿（可能是纯摘要），换一集试试")
+        raise SystemExit("这条笔记没有带时间戳的逐字稿：这个链接不是音视频页面（文章页只有正文/摘要），换一集试试")
     covered = segments[-1]["end"]
     print(f"笔记 {note}：{len(segments)} 句，覆盖 {covered/60:.0f} 分钟" + (f" / 全片 {duration/60:.0f} 分钟" if duration else ""))
 
