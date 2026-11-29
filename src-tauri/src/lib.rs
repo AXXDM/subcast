@@ -291,6 +291,45 @@ fn save_text(path: String, text: String) -> Res<()> {
     std::fs::write(path, text).map_err(e)
 }
 
+/// Writes an AI note into the listener's own Markdown library (Obsidian, Logseq, any folder).
+/// Never overwrites: a second note with the same name gets " 2", " 3"… and the saved path is returned.
+#[tauri::command]
+fn save_to_library(folder: String, name: String, markdown: String) -> Res<String> {
+    let dir = std::path::PathBuf::from(folder.trim());
+    if folder.trim().is_empty() {
+        return Err("还没有选择资料库文件夹".into());
+    }
+    if !dir.is_absolute() {
+        return Err("资料库文件夹要是一个绝对路径".into());
+    }
+    std::fs::create_dir_all(&dir).map_err(e)?;
+    let path = write_library_note(&dir, &name, &markdown).map_err(e)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// `<folder>/<name>.md`, or `<name> 2.md` when that exists — a second save never replaces the first.
+fn write_library_note(dir: &std::path::Path, name: &str, markdown: &str) -> std::io::Result<std::path::PathBuf> {
+    let stem: String = name
+        .chars()
+        .filter(|c| !"/\\:*?\"<>|".contains(*c))
+        .collect::<String>()
+        .trim()
+        .trim_end_matches(".md")
+        .chars()
+        .take(80)
+        .collect();
+    let stem = if stem.trim().is_empty() { "SubCast 笔记".to_string() } else { stem };
+    let mut path = dir.join(format!("{stem}.md"));
+    for n in 2..1000 {
+        if !path.exists() {
+            break;
+        }
+        path = dir.join(format!("{stem} {n}.md"));
+    }
+    std::fs::write(&path, markdown)?;
+    Ok(path)
+}
+
 #[tauri::command(async)]
 fn video_clip_env(state: State<'_, AppState>) -> videoclip::FfmpegStatus {
     videoclip::env_status(&state.ctx.data)
@@ -1330,7 +1369,7 @@ pub fn run() {
         .invoke_handler(guard::catch_sync(tauri::generate_handler![
             add_subscription, refresh_show, refresh_all, list_shows, list_episodes, recent_episodes, get_episode, remove_show,
             set_progress, set_watched, mark_show_watched, search_podcasts, search_show, load_transcript, fetch_official_transcript, getnote_transcribe, transcribe, cancel_job, asr_models,
-            download_model, delete_model, get_blob, set_blob, get_settings, set_settings, set_api_key, has_api_key, llm_chat, translate_texts, shared_transcript, shared_exists, shared_guide, share_guide, asr_elsewhere, log_listen, listening_stats, rescan_models, youtube_subscriptions, open_privacy_settings, export_opml, local_agents, probe_agent, agent_models, warm_agent, share_translation, ui_ready, ui_check, refresh_config, youtube_stream, prepare_youtube, youtube_sign_in, youtube_signed_in, youtube_sign_out, network_check, youtube_tracks, use_youtube_track, youtube_channel_feed, qiaomu_detail, preview_show, list_models, tts_speak, cached_show, save_image, learn_clip, save_text, export_anki, set_menu_labels,
+            download_model, delete_model, get_blob, set_blob, get_settings, set_settings, set_api_key, has_api_key, llm_chat, translate_texts, shared_transcript, shared_exists, shared_guide, share_guide, asr_elsewhere, log_listen, listening_stats, rescan_models, youtube_subscriptions, open_privacy_settings, export_opml, local_agents, probe_agent, agent_models, warm_agent, share_translation, ui_ready, ui_check, refresh_config, youtube_stream, prepare_youtube, youtube_sign_in, youtube_signed_in, youtube_sign_out, network_check, youtube_tracks, use_youtube_track, youtube_channel_feed, qiaomu_detail, preview_show, list_models, tts_speak, cached_show, save_image, learn_clip, save_text, save_to_library, export_anki, set_menu_labels,
             app_update_check, app_update_download, app_update_install,
             shadow_start, shadow_stop, shadow_clear, shadow_ready, shadow_hear, open_mic_settings,
             download_episode, list_downloads, delete_download, clear_downloads, align_audio, save_time_map, list_audio_cache, audio_stream, clear_audio_cache, storage_info, open_data_folder, reveal_download, clear_temp, full_notes, tts_synthesize, tts_system_voices, clear_tts_cache, local_tts_status, local_tts_install, local_tts_delete,
@@ -1340,6 +1379,25 @@ pub fn run() {
         ]))
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod library_notes {
+    use super::*;
+
+    #[test]
+    fn writes_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("subcast-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = write_library_note(&dir, "2026-11-29 测试", "one").unwrap();
+        let second = write_library_note(&dir, "2026-11-29 测试", "two").unwrap();
+        assert_eq!(first.file_name().unwrap(), "2026-11-29 测试.md");
+        assert_eq!(second.file_name().unwrap(), "2026-11-29 测试 2.md");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "two");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

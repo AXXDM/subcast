@@ -390,6 +390,26 @@ function ClipExportRow() {
   );
 }
 
+/** Where the answers and guides saved with 「存入资料库」 go: a plain Markdown folder. */
+function LibraryRow() {
+  const { dir, saveSettings } = useStore(useShallow((s) => ({ dir: s.settings.libraryPath ?? "", saveSettings: s.saveSettings })));
+  const pick = async () => {
+    const chosen = await openDialog({ directory: true, multiple: false, defaultPath: dir || undefined });
+    if (typeof chosen === "string" && chosen) void saveSettings({ libraryPath: chosen });
+  };
+  return (
+    <div className="storage-row">
+      <div className="storage-row-text">
+        <p className="storage-row-name">{t("AI 笔记存入")}</p>
+        <p className="muted small clamp1" title={dir || undefined}>{dir || t("选一个 Markdown 文件夹，比如 Obsidian 的一个目录")}</p>
+      </div>
+      <button className="btn sm" onClick={() => void pick()}><FolderOpen size={13} /> {t("选择文件夹")}</button>
+      {dir && <button className="btn ghost sm" onClick={() => void api.revealFile(dir).catch(() => {})}>{t("打开")}</button>}
+      {dir && <button className="btn ghost sm" onClick={() => void saveSettings({ libraryPath: "" })}>{t("清除")}</button>}
+    </div>
+  );
+}
+
 function StorageTotal({ rev }: { rev: number }) {
   const saved = useOffline((s) => s.saved);
   const [total, setTotal] = useState<number | null>(null);
@@ -425,6 +445,7 @@ function Storage({ onAsr, onTts, onChanged }: { onAsr: () => void; onTts: () => 
           {n > 0 && <button className="icon-btn" title={t("全部删除")} onClick={clearAll}><Trash2 size={14} /></button>}
         </div>
         {clipTools && <ClipExportRow />}
+        <LibraryRow />
         <div className="storage-row">
           <div className="storage-row-text">
             <p className="storage-row-name">{t("语音识别模型")}</p>

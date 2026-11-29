@@ -41,6 +41,7 @@
   - 时间映射只在播放器里用（`src/lib/timemap.ts`：`track` 把播放器时钟换成字幕时间，`seek` 反过来）。字幕、译文、生词本跳转、导读时间戳都不用改；进度条按播放器自己的时钟。只在你的音频里有的片段（多半是广告）会提示，可选自动跳过。
 - **翻译**：沿用乔木剪藏的分批策略（≤6 段/3500 字，邻近上下文，JSON 输出 + 块格式兜底）。
 - **问答**：整集带时间戳文稿直接进上下文（主流模型 128k+ 足够一集）；超长时按章节检索。回答要求以 `[mm:ss]` 引用，前端渲染为可点击跳转。
+- **资料库导出**：AI 回答、导读和整段对话可以「存入资料库」写成 Markdown（YAML front matter + 出处链接 + `[mm:ss]`），目标目录在 设置 › 存储 ›「AI 笔记存入」里选，没选之前不写任何地方。同名不覆盖，自动加序号（`save_to_library`，`src/lib/noteLibrary.ts`）。
 
 ## 复用自 qiaomu-clipper（MIT）
 `parseFeed`、`parseCaptions/trackInfos/chooseTrack`、InnerTube 客户端列表、翻译提示词与批处理、Whisper 幻觉过滤、`asr_context` 的提示词拼接、云端 ASR 切块思路。

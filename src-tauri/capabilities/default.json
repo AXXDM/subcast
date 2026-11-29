@@ -85,6 +85,7 @@
     "allow-save-image",
     "allow-learn-clip",
     "allow-save-text",
+    "allow-save-to-library",
     "allow-export-anki",
     "allow-set-menu-labels",
     "allow-download-episode",

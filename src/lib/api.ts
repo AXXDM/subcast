@@ -185,6 +185,8 @@ export const api = {
   /** The local file with one sentence of an episode in the speaker's voice (made once, then reused). */
   learnClip: (episodeId: string, start: number, end: number) => invoke<string>("learn_clip", { episodeId, start, end }),
   saveText: (path: string, text: string) => invoke<void>("save_text", { path, text }),
+  /** Writes a Markdown note into the chosen library folder; returns the path it saved to. */
+  saveToLibrary: (folder: string, name: string, markdown: string) => invoke<string>("save_to_library", { folder, name, markdown }),
   /** Writes an Anki package; resolves to how many notes carry their sentence audio. */
   exportAnki: (path: string, deck: string, model: string, notes: AnkiNote[]) => invoke<number>("export_anki", { path, deck, model, notes }),
   cachedShow: (input: string) => invoke<{ show: Show; episodes: Episode[]; fetchedAt: number } | null>("cached_show", { input }),

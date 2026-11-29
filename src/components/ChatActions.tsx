@@ -1,10 +1,11 @@
 // Actions on Q&A messages (copy three ways, retry, edit, delete) and the conversation history menu.
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Check, ChevronDown, Copy, History, Pencil, RefreshCw, Trash2, Download } from "lucide-react";
+import { BookPlus, Check, ChevronDown, Copy, History, Pencil, RefreshCw, Trash2, Download } from "lucide-react";
 import type { ChatMessage, Episode } from "../lib/api";
 import { date } from "../lib/format";
 import { t } from "../lib/i18n";
 import { showName } from "../lib/picks";
+import { noteTitle, saveToLibrary } from "../lib/noteLibrary";
 import { useStore } from "../store";
 
 export interface ArchivedChat { id: string; at: number; messages: ChatMessage[] }
@@ -74,6 +75,7 @@ export function CopyMenu({ text, ep }: { text: string; ep: Episode }) {
           <button role="menuitem" onClick={() => copy("stamps")}><Copy size={14} /><span>{t("复制，保留时间戳")}</span></button>
           <button role="menuitem" onClick={() => copy("plain")}><Copy size={14} /><span>{t("复制，去掉时间戳")}</span></button>
           <button role="menuitem" onClick={() => copy("markdown")}><Copy size={14} /><span>{ep.videoId ? t("复制为 Markdown，时间戳链到 YouTube") : t("复制为 Markdown，附出处")}</span></button>
+          <button role="menuitem" onClick={() => { setOpen(false); void saveToLibrary(ep, noteTitle(text), copyText(text, "markdown", ep)); }}><BookPlus size={14} /><span>{t("存入资料库")}</span></button>
         </div>
       )}
     </div>
@@ -131,6 +133,7 @@ export function HistoryMenu({ archive, ep, current, onRestore, onDelete }: { arc
             ))}
           </div>
           {current.length > 0 && <button type="button" className="mp-foot" onClick={() => { setOpen(false); void toClipboard(exportChat(current, ep)); }}><Download size={14} /> {t("复制当前对话为 Markdown")}</button>}
+          {current.length > 0 && <button type="button" className="mp-foot" onClick={() => { setOpen(false); void saveToLibrary(ep, ep.title, exportChat(current, ep)); }}><BookPlus size={14} /> {t("整段对话存入资料库")}</button>}
         </div>
       )}
     </div>

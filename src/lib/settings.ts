@@ -116,6 +116,8 @@ export interface Settings {
   homeBannerHidden: boolean;
   /** Where highlight clips are exported (empty: Downloads). */
   clipExportDir?: string;
+  /** Folder for AI notes saved from answers and guides (empty: not set yet). */
+  libraryPath?: string;
   /** List the 乔木精读 shows not yet followed under the sidebar's subscriptions. */
   sideCurated: boolean;
   /** English learning mode (设置 › 学英语). Off by default; everything below only applies when it is on. */

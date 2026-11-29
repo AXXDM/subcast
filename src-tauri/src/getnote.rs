@@ -101,20 +101,17 @@ async fn save(link: &str, title: &str, idempotency: &str) -> Result<String, Stri
     if let Some(note) = finished_note(&v) {
         return Ok(note);
     }
-    let data = &v["data"];
     let task = task_from_save(&v).ok_or_else(|| {
         let reason = v["error"]["message"].as_str().unwrap_or_else(|| if v["success"].as_bool() == Some(false) { "未知原因" } else { "返回里既没有笔记也没有任务" });
         format!("Get笔记 保存链接失败：{reason}")
     })?;
-    let mut note = data["note_id"].as_str().map(str::to_string);
     for _ in 0..84 {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let t = run(&["task", &task]).await?;
         let d = &t["data"];
         match d["status"].as_str() {
             Some("success") => {
-                note = note_from_task(&t);
-                return note.ok_or_else(|| "Get笔记 转写完成，但没有拿到笔记 id".to_string());
+                return note_from_task(&t).ok_or_else(|| "Get笔记 转写完成，但没有拿到笔记 id".to_string());
             }
             Some("failed") => return Err(format!("Get笔记 处理失败：{}", d["error_msg"].as_str().unwrap_or("原因未知"))),
             _ => {}
