@@ -32,6 +32,7 @@
   - 模型优先从 hf-mirror.com 下载，失败回退 huggingface.co。
   - TODO：Qwen3 分支的音频解码目前在主进程（spawn_blocking）里做，应改走 `--asr-worker` 的解码模式，避免坏文件拖垮主程序。
 - **音频解码**：播客 mp3/m4a/aac 用 `symphonia` + 重采样，无需 ffmpeg；YouTube 音频用 yt-dlp 取 m4a（按需下载 yt-dlp 独立程序）。
+- **Get笔记 云端转写（可选，`scripts/getnote-import.py`）**：把单集链接交给 Get笔记（得到大脑）的 `getnote` CLI，它在服务端完成转写；脚本轮询任务完成后读 `getnote note original`（带 `[mm:ss - mm:ss]` 的逐字稿，不是 `note` 返回的智能总结），解析成 segment 写进 `transcripts`（`source='getnote'`）。笔记 id 记在 blob `getnote-note`，重跑复用同一篇笔记，不会重复创建；已有字幕默认拒绝，`--force` 才覆盖。写入后删掉该集的 `summary`/`summary-from`，导读会基于新字幕重新生成。
 - **字幕对齐（align.rs，0.3.0）**：播客常会重新剪辑、换广告，字幕所用的音频和你此刻播放的可能不是同一个文件。正文相同，只是在广告处整段平移。
   - 字幕记下它对应的音频（blob `audio-ref`：字节数、时长、chromaprint 声音指纹，转写时算，随共享字幕上传）。
   - 播放前比对字节数，相同就不做任何事。不同时把当前音频下到 `audio-cache/`（播放也用这份），比对两份指纹得出「两边共有的段」（blob `tmap`），精度约 0.12 秒。
