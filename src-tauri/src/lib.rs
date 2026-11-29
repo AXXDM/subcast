@@ -5,6 +5,7 @@ mod ytlogin;
 mod clipath;
 mod guard;
 mod panic_log;
+mod getnote;
 
 pub use subcast_core::net;
 use serde::Serialize;
@@ -209,6 +210,35 @@ async fn use_youtube_track(state: State<'_, AppState>, episode_id: String, langu
 async fn fetch_official_transcript(state: State<'_, AppState>, episode_id: String) -> Res<Option<Transcript>> {
     guard::guarded(async move {
         ops::fetch_official_transcript(&state.ctx, &episode_id).await.map_err(e)
+    }).await
+}
+
+/// Get笔记 transcribes the episode's link on its servers; the verbatim text comes back as segments.
+#[tauri::command]
+async fn getnote_transcribe(state: State<'_, AppState>, episode_id: String, force: bool) -> Res<Transcript> {
+    guard::guarded(async move {
+        let (link, title, have, remembered) = {
+            let conn = state.ctx.db.lock();
+            let ep = db::get_episode(&conn, &episode_id).map_err(e)?.ok_or("这一集不在库里")?;
+            let have: Option<String> = conn
+                .query_row("SELECT source FROM transcripts WHERE episode_id=?1", [&episode_id], |r| r.get(0))
+                .ok();
+            (ep.link.unwrap_or_default(), ep.title, have, db::get_blob(&conn, &episode_id, "getnote-note").map_err(e)?)
+        };
+        if let Some(source) = have {
+            if !force {
+                return Err(format!("这一集已有字幕（{source}），不需要再用 Get笔记 转写"));
+            }
+        }
+        if !link.starts_with("http") {
+            return Err("这一集没有可公开访问的链接，Get笔记 无从转写".into());
+        }
+        let (note, segments) = getnote::transcribe(&link, &title, remembered).await?;
+        let transcript = Transcript { episode_id: episode_id.clone(), source: "getnote".into(), language: "zh".into(), segments };
+        let conn = state.ctx.db.lock();
+        db::save_transcript(&conn, &transcript).map_err(e)?;
+        db::set_blob(&conn, &episode_id, "getnote-note", &note).map_err(e)?;
+        Ok(transcript)
     }).await
 }
 
@@ -1299,7 +1329,7 @@ pub fn run() {
         })
         .invoke_handler(guard::catch_sync(tauri::generate_handler![
             add_subscription, refresh_show, refresh_all, list_shows, list_episodes, recent_episodes, get_episode, remove_show,
-            set_progress, set_watched, mark_show_watched, search_podcasts, search_show, load_transcript, fetch_official_transcript, transcribe, cancel_job, asr_models,
+            set_progress, set_watched, mark_show_watched, search_podcasts, search_show, load_transcript, fetch_official_transcript, getnote_transcribe, transcribe, cancel_job, asr_models,
             download_model, delete_model, get_blob, set_blob, get_settings, set_settings, set_api_key, has_api_key, llm_chat, translate_texts, shared_transcript, shared_exists, shared_guide, share_guide, asr_elsewhere, log_listen, listening_stats, rescan_models, youtube_subscriptions, open_privacy_settings, export_opml, local_agents, probe_agent, agent_models, warm_agent, share_translation, ui_ready, ui_check, refresh_config, youtube_stream, prepare_youtube, youtube_sign_in, youtube_signed_in, youtube_sign_out, network_check, youtube_tracks, use_youtube_track, youtube_channel_feed, qiaomu_detail, preview_show, list_models, tts_speak, cached_show, save_image, learn_clip, save_text, export_anki, set_menu_labels,
             app_update_check, app_update_download, app_update_install,
             shadow_start, shadow_stop, shadow_clear, shadow_ready, shadow_hear, open_mic_settings,

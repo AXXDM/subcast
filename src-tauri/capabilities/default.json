@@ -25,6 +25,7 @@
     "allow-search-podcasts",
     "allow-load-transcript",
     "allow-fetch-official-transcript",
+    "allow-getnote-transcribe",
     "allow-transcribe",
     "allow-cancel-job",
     "allow-asr-models",

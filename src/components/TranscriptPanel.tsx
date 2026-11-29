@@ -885,6 +885,8 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
   const { models, refresh } = useModels();
   const { downloading, start, cancel } = useModelDownload(refresh);
   const [options, setOptions] = useState(false);
+  // Get笔记 transcribes the episode's link on its servers; the note id is kept by the backend for reuse.
+  const [getnote, setGetnote] = useState<{ running: boolean; since: number; error?: string }>({ running: false, since: 0 });
   const model = models.find((m) => m.id === settings.asrModel) ?? models[0];
   const cloud = settings.asrEngine !== "local" ? settings.cloudAsr[settings.asrEngine] : undefined;
   const [cloudKey, setCloudKey] = useState<boolean | null>(null);
@@ -907,6 +909,20 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
     void generateTranscript(ep, model.id, settings.asrLanguage);
   };
   const retry = () => useJobs.setState((s) => { const a = { ...s.asr }; delete a[ep.id]; return { asr: a }; });
+  const runGetnote = async () => {
+    setGetnote({ running: true, since: Date.now() });
+    try {
+      const t = await api.getnoteTranscribe(ep.id);
+      useJobs.setState((s) => ({
+        transcripts: { ...s.transcripts, [ep.id]: t },
+        translations: { ...s.translations, [ep.id]: { items: [], running: false, failed: 0 } },
+      }));
+      void useStore.getState().reloadShows();
+      setGetnote({ running: false, since: 0 });
+    } catch (e) {
+      setGetnote({ running: false, since: 0, error: rawErrorText(e) });
+    }
+  };
   // Once a way of transcribing is ready (local model downloaded, or a cloud service the listener chose with its
   // key), pressing play on an episode that has no subtitles anywhere (cache, publisher, shared library: all
   // checked by now) starts transcribing by itself. The first time still takes a click (it downloads ~1 GB).
@@ -917,10 +933,10 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
   const [, tick] = useState(0);
   const fetching = asr?.stage === "download" && !asr.progress;
   useEffect(() => {
-    if (!fetching) return;
+    if (!fetching && !getnote.running) return;
     const timer = window.setInterval(() => tick((n) => n + 1), 1000);
     return () => window.clearInterval(timer);
-  }, [fetching]);
+  }, [fetching, getnote.running]);
   useEffect(() => {
     if (playing && ready && official === "none" && !asr && !autoStarted.has(ep.id)) { autoStarted.add(ep.id); void generateTranscript(ep, model!.id, settings.asrLanguage); }
   }, [playing, ready, official, !!asr, ep.id]);
@@ -952,6 +968,13 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
         <div className="gen-progress"><div className="bar live"><div style={{ width: `${Math.max(2, pct * 100)}%` }} /></div><span>{Math.round(pct * 100)}%</span></div>
         {downloading.total ? <p className="gen-size num">{bytes(downloading.received)} / {bytes(downloading.total)}</p> : null}
         <button className="btn ghost sm" onClick={() => cancel(downloading.id)}>{t("取消")}</button>
+      </GenCard>
+    );
+  }
+  if (getnote.running) {
+    return (
+      <GenCard icon={<TrayArt busy />} title={t("Get笔记 正在转写")} note={t("在 Get笔记 的服务器上转写，长的节目大约一两分钟；完成后字幕会自动出现在这里。")}>
+        <p className="gen-size num">{t("已等待 {time}", { time: clock((Date.now() - getnote.since) / 1000) })}</p>
       </GenCard>
     );
   }
@@ -1009,6 +1032,8 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
       note={cloud ? t("用{name}生成，音频会上传到该服务，速度更快。生成后自动翻译成中文。", { name: t(cloud.name) }) : t("用本机模型生成，音频只在这台电脑上处理。生成后自动翻译成中文。")}>
       {official === "error" && officialError && <p className="gen-warn" title={tr(officialError)}><span>{t("节目自带的字幕没读到：{error}", { error: plainError(tr(officialError)) })}</span></p>}
       <button className="btn primary gen-go" onClick={generate} disabled={!model}>{missingKey ? t("先填写 API Key") : t("生成字幕")}</button>
+      <button className="link-btn gen-alt" onClick={() => void runGetnote()}>{t("用 Get笔记 转写（云端）")}</button>
+      {getnote.error && <p className="gen-warn"><span>{t("Get笔记 转写失败：{error}", { error: plainError(getnote.error) })}</span></p>}
       {needsDownload && <p className="gen-size">{t("第一次会先下载识别模型（约 {size}），之后不用再下载", { size })}</p>}
       {needsDownload && (() => {
         // A model this computer already has (ours, or another app's) saves the download.
