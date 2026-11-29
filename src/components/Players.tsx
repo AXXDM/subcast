@@ -319,7 +319,13 @@ function streamOnce(videoId: string, mode: StreamMode, fresh = false) {
   return p;
 }
 /** How long a direct stream may take to show its first frame's details (its length) before it counts as stuck. */
-const STALL_WAIT = 20_000;
+const STALL_WAIT = 12_000;
+/** This install cannot play the direct stream by itself: the playlist loads and no frame ever arrives, so the
+ *  media never reaches the WebView (a host only reachable through the app's network settings does this). Once
+ *  seen, every later video starts on the proxied route instead of stalling again. */
+const DIRECT_BROKEN = "subcast:direct-stream-broken";
+const directBroken = () => { try { return localStorage.getItem(DIRECT_BROKEN) === "1"; } catch { return false; } };
+const rememberDirectBroken = () => { try { localStorage.setItem(DIRECT_BROKEN, "1"); } catch { /* storage denied */ } };
 /** Play loading this long gets a "loading slowly" note with the ways out (audio, YouTube). */
 const SLOW_AFTER = 8_000;
 /** An embedded player asked to play that hasn't started after this long counts as not working here. */
@@ -409,7 +415,7 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
     });
     // HLS where the WebView plays it (macOS); elsewhere, or when the WebView has no route to YouTube, HLS through
     // the app's loopback proxy (hls.js where needed), for HD.
-    const mode: StreamMode = viaApp.current || !nativeHls() ? "proxy-hls" : "native-hls";
+    const mode: StreamMode = viaApp.current || !nativeHls() || directBroken() ? "proxy-hls" : "native-hls";
     // Play was pressed (or it was playing): the direct stream picks up where the embed left off.
     const wanted = () => { const s = useStore.getState(); return s.current?.id === ep.id && (!!s.loadingSince || s.playWhenReady === ep.id || s.playing); };
     try {
@@ -432,9 +438,12 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
   // The stream on screen failed or never started (expired address, no route from the WebView, HLS unsupported):
   // everything through the app's proxy, then the MP4; then the audio, or a clear error.
   const fetching = useRef(false);
-  const failed = () => {
+  const failed = (stalled = false) => {
     // hls.js, the <video> element and the stall check can all report the same failure.
     if (fetching.current) return;
+    // The stream never showed a frame: the direct route doesn't work on this network. Remember it, so other
+    // videos (and the next launch) skip that dead end.
+    if (stalled && playingMode.current === "native-hls") rememberDirectBroken();
     // It played and then failed: the address has probably expired, so the same kind gets a fresh one first.
     if (loadedOnce.current && playingMode.current && !refreshed.current) { plan.current.unshift(playingMode.current); refreshed.current = true; }
     loadedOnce.current = false;
@@ -715,7 +724,7 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError }: { ep: Episode; onF
 }
 
 /** `onFail`: the stream can't be played (stale address, or HLS unsupported here); the caller gets another. */
-function NativeVideo({ ep, src, kind, onFullscreen, onFail, onLoaded }: { ep: Episode; src: string; kind: "hls" | "mp4"; onFullscreen: () => void; onFail?: () => void; onLoaded?: () => void }) {
+function NativeVideo({ ep, src, kind, onFullscreen, onFail, onLoaded }: { ep: Episode; src: string; kind: "hls" | "mp4"; onFullscreen: () => void; onFail?: (stalled?: boolean) => void; onLoaded?: () => void }) {
   const ref = useRef<HTMLVideoElement>(null);
   const rate = useStore((s) => s.settings.playbackRate);
   const [started, setStarted] = useState(false);
@@ -723,14 +732,16 @@ function NativeVideo({ ep, src, kind, onFullscreen, onFail, onLoaded }: { ep: Ep
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    let hls: any, dead = false;
+    let hls: any, dead = false, reported = false;
+    /** One report per source: the stall timer and the watchdog must not each ask for another address. */
+    const fail = (stalled: boolean) => { if (reported || dead) return; reported = true; onFail?.(stalled); };
     setStarted(false);
     if (kind === "mp4" || el.canPlayType("application/vnd.apple.mpegurl")) el.src = src;
     else void import("hls.js").then(({ default: Hls }) => {
       if (dead) return;
-      if (!Hls.isSupported()) { onFail?.(); return; }
+      if (!Hls.isSupported()) { fail(false); return; }
       hls = new Hls();
-      hls.on(Hls.Events.ERROR, (_: unknown, d: { fatal?: boolean }) => { if (d.fatal) { hls.destroy(); hls = null; onFail?.(); } });
+      hls.on(Hls.Events.ERROR, (_: unknown, d: { fatal?: boolean }) => { if (d.fatal) { hls.destroy(); hls = null; fail(false); } });
       hls.loadSource(src);
       hls.attachMedia(el);
     });
@@ -743,11 +754,23 @@ function NativeVideo({ ep, src, kind, onFullscreen, onFail, onLoaded }: { ep: Ep
     };
     offerPlayer(handle);
     const offVolume = followVolume(el);
-    // A stream the WebView can't reach doesn't always fail: it can just never load (length stays "--:--").
-    const stall = window.setTimeout(() => { if (!dead && el.readyState === 0) onFail?.(); }, STALL_WAIT);
+    // A stream the WebView can't reach doesn't always fail: it can never load at all (length stays "--:--").
+    const stall = window.setTimeout(() => { if (el.readyState === 0) fail(true); }, STALL_WAIT);
+    // Asked to play and nothing moves: no frame ever arrives (the playlist loads, the media does not), or
+    // playback started and a segment never came. Either way the caller gets to switch route or address.
+    let lastAt = -1, still = 0;
+    const watch = window.setInterval(() => {
+      if (dead || el.paused) return;
+      const frames = el.readyState >= 2 && el.videoWidth > 0;
+      const moved = el.currentTime !== lastAt;
+      lastAt = el.currentTime;
+      still = frames && moved ? 0 : still + 1;
+      if (still >= 20) fail(true);
+    }, 1000);
     return () => {
       dead = true;
       window.clearTimeout(stall);
+      window.clearInterval(watch);
       offVolume();
       hls?.destroy?.();
       if (el.currentTime > 0) void api.setProgress(ep.id, el.currentTime);
