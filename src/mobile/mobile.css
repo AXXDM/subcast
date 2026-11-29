@@ -6,7 +6,9 @@
   flex-direction: column;
   background: var(--bg);
   color: var(--text);
-  font-family: var(--font);
+  /* Desktop font names don't exist on Android; without a real Android stack, U+2019 falls back to a CJK font
+     with a full-width advance and "don’t" renders as "don’  t". */
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Noto Sans CJK SC", "PingFang SC", sans-serif;
   overscroll-behavior: none;
 }
 
