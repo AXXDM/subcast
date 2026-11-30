@@ -27,6 +27,7 @@ pub mod highlights;
 #[cfg(feature = "desktop")]
 pub mod hlsproxy;
 pub mod import;
+pub mod lang;
 pub mod llm;
 #[cfg(feature = "desktop")]
 pub mod local_tts;

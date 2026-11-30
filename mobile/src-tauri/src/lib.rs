@@ -186,7 +186,7 @@ async fn use_youtube_track(
     auto: bool,
 ) -> Result<Transcript, String> {
     let ctx = state.ctx.clone();
-    guarded(async move { ops::use_youtube_track(&ctx, &episode_id, &language, auto).await }).await
+    guarded(async move { ops::use_youtube_track(&ctx, &episode_id, &language, auto, None).await }).await
 }
 
 #[tauri::command]
@@ -195,7 +195,7 @@ async fn fetch_official_transcript(
     episode_id: String,
 ) -> Result<Option<Transcript>, String> {
     let ctx = state.ctx.clone();
-    guarded(async move { ops::fetch_official_transcript(&ctx, &episode_id).await }).await
+    guarded(async move { ops::fetch_official_transcript(&ctx, &episode_id, None).await }).await
 }
 
 /// The Chinese lines already stored for a transcript, aligned to its segment order.

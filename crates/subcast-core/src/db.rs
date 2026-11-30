@@ -105,6 +105,7 @@ pub fn upsert_episodes(conn: &mut Connection, eps: &[Episode]) -> Result<()> {
 
 struct UpstreamRow {
     id: String,
+    guid: String,
     title: String,
     published: Option<i64>,
     progress: f64,
@@ -116,53 +117,17 @@ struct UpstreamRow {
     notes: Option<String>,
 }
 
-/// Migrates user state from temporary `upstream:*` episodes to canonical curated episodes once the static site catches up.
-pub fn reconcile_upstream_episodes(conn: &mut Connection, show_id: &str, fresh: &[Episode]) -> Result<usize> {
-    let canonical: Vec<&Episode> = fresh.iter().filter(|e| !e.guid.starts_with("upstream:")).collect();
-    if canonical.is_empty() {
-        return Ok(0);
-    }
-    let upstream_rows: Vec<UpstreamRow> = {
-        let mut st = conn.prepare(
-            "SELECT id, title, published, progress, watched_override, audio_url, duration, video_id, cover, notes
-             FROM episodes WHERE show_id = ?1 AND guid LIKE 'upstream:%'",
-        )?;
-        let rows = st.query_map([show_id], |r| {
-            Ok(UpstreamRow {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                published: r.get(2)?,
-                progress: r.get(3)?,
-                watched_override: r.get(4)?,
-                audio_url: r.get(5)?,
-                duration: r.get(6)?,
-                video_id: r.get(7)?,
-                cover: r.get(8)?,
-                notes: r.get(9)?,
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    if upstream_rows.is_empty() {
-        return Ok(0);
-    }
-
-    let mut pairs: Vec<(UpstreamRow, &Episode)> = Vec::new();
-    for old in upstream_rows {
-        if let Some(&new_ep) = canonical
-            .iter()
-            .find(|new_ep| old.id != new_ep.id && crate::qiaomu::same_episode(&old.title, old.published, &new_ep.title, new_ep.published))
-        {
-            pairs.push((old, new_ep));
-        }
-    }
+fn migrate_episode_pairs(
+    conn: &mut Connection,
+    pairs: &[(UpstreamRow, &Episode)],
+    skip_blob_kinds: &[&str],
+) -> Result<usize> {
     if pairs.is_empty() {
         return Ok(0);
     }
-
     let tx = conn.transaction()?;
     let mut remapped: Vec<(String, String)> = Vec::with_capacity(pairs.len());
-    for (old, new_ep) in &pairs {
+    for (old, new_ep) in pairs {
         tx.execute(
             "UPDATE episodes SET
                 progress = MAX(progress, ?2),
@@ -186,10 +151,15 @@ pub fn reconcile_upstream_episodes(conn: &mut Connection, show_id: &str, fresh: 
         )?;
         tx.execute("UPDATE OR IGNORE transcripts SET episode_id = ?1 WHERE episode_id = ?2", params![new_ep.id, old.id])?;
         tx.execute("DELETE FROM transcripts WHERE episode_id = ?1", [&old.id])?;
-        tx.execute("DELETE FROM blobs WHERE episode_id IN (?1, ?2) AND kind = 'rss-rewrite-id'", params![new_ep.id, old.id])?;
+        for kind in skip_blob_kinds {
+            tx.execute("DELETE FROM blobs WHERE episode_id IN (?1, ?2) AND kind = ?3", params![new_ep.id, old.id, kind])?;
+        }
         tx.execute("UPDATE OR IGNORE blobs SET episode_id = ?1 WHERE episode_id = ?2", params![new_ep.id, old.id])?;
         tx.execute("DELETE FROM blobs WHERE episode_id = ?1", [&old.id])?;
-        tx.execute("UPDATE OR IGNORE listens SET episode_id = ?1 WHERE episode_id = ?2", params![new_ep.id, old.id])?;
+        tx.execute(
+            "UPDATE OR IGNORE listens SET episode_id = ?1, show_id = ?3 WHERE episode_id = ?2",
+            params![new_ep.id, old.id, new_ep.show_id],
+        )?;
         tx.execute("DELETE FROM listens WHERE episode_id = ?1", [&old.id])?;
         tx.execute("UPDATE OR IGNORE sync_episodes SET episode_id = ?1 WHERE episode_id = ?2", params![new_ep.id, old.id])?;
         tx.execute("DELETE FROM sync_episodes WHERE episode_id = ?1", [&old.id])?;
@@ -226,6 +196,69 @@ pub fn reconcile_upstream_episodes(conn: &mut Connection, show_id: &str, fresh: 
 
     tx.commit()?;
     Ok(remapped.len())
+}
+
+fn load_migration_rows(conn: &Connection, where_sql: &str, param: &str) -> Result<Vec<UpstreamRow>> {
+    let sql = format!(
+        "SELECT id, guid, title, published, progress, watched_override, audio_url, duration, video_id, cover, notes
+         FROM episodes WHERE {where_sql}"
+    );
+    let mut st = conn.prepare(&sql)?;
+    let rows = st.query_map([param], |r| {
+        Ok(UpstreamRow {
+            id: r.get(0)?,
+            guid: r.get(1)?,
+            title: r.get(2)?,
+            published: r.get(3)?,
+            progress: r.get(4)?,
+            watched_override: r.get(5)?,
+            audio_url: r.get(6)?,
+            duration: r.get(7)?,
+            video_id: r.get(8)?,
+            cover: r.get(9)?,
+            notes: r.get(10)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Migrates user state from temporary `upstream:*` episodes to canonical curated episodes once the static site catches up.
+pub fn reconcile_upstream_episodes(conn: &mut Connection, show_id: &str, fresh: &[Episode]) -> Result<usize> {
+    let canonical: Vec<&Episode> = fresh.iter().filter(|e| !e.guid.starts_with("upstream:")).collect();
+    if canonical.is_empty() {
+        return Ok(0);
+    }
+    let upstream_rows = load_migration_rows(conn, "show_id = ?1 AND guid LIKE 'upstream:%'", show_id)?;
+    let mut pairs: Vec<(UpstreamRow, &Episode)> = Vec::new();
+    for old in upstream_rows {
+        if let Some(&new_ep) = canonical
+            .iter()
+            .find(|new_ep| old.id != new_ep.id && crate::qiaomu::same_episode(&old.title, old.published, &new_ep.title, new_ep.published))
+        {
+            pairs.push((old, new_ep));
+        }
+    }
+    migrate_episode_pairs(conn, &pairs, &["rss-rewrite-id"])
+}
+
+/// Migrates user state from standalone `single` episodes into matching newly-subscribed/refreshed channel episodes.
+pub fn reconcile_single_episodes(conn: &mut Connection, fresh: &[Episode]) -> Result<usize> {
+    let candidates: Vec<&Episode> = fresh.iter().filter(|e| e.show_id != "single").collect();
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let singles = load_migration_rows(conn, "show_id = ?1", "single")?;
+    let mut pairs: Vec<(UpstreamRow, &Episode)> = Vec::new();
+    for old in singles {
+        if let Some(&new_ep) = candidates.iter().find(|new_ep| {
+            old.id != new_ep.id
+                && ((old.video_id.is_some() && old.video_id == new_ep.video_id)
+                    || (!old.guid.is_empty() && old.guid == new_ep.guid))
+        }) {
+            pairs.push((old, new_ep));
+        }
+    }
+    migrate_episode_pairs(conn, &pairs, &["single-author", "single-author-url", "youtube-channel-feed"])
 }
 
 fn show_from(r: &rusqlite::Row) -> rusqlite::Result<Show> {
@@ -286,7 +319,10 @@ pub fn delete_show(conn: &Connection, id: &str, keep_episode_id: Option<&str>) -
 
 const EPISODE_COLS: &str = "e.id,e.show_id,e.guid,e.title,e.published,e.duration,e.audio_url,e.video_id,e.link,e.cover,e.notes,e.transcript_url,e.transcript_type,e.progress,
     EXISTS(SELECT 1 FROM transcripts t WHERE t.episode_id=e.id),
-    CASE WHEN s.kind='single' THEN NULL ELSE COALESCE(s.title, (SELECT json_extract(b.data, '$.title') FROM blobs b WHERE b.episode_id=e.show_id AND b.kind='show-json')) END,
+    CASE WHEN e.show_id='single' OR s.kind='single'
+        THEN (SELECT b.data FROM blobs b WHERE b.episode_id=e.id AND b.kind='single-author')
+        ELSE COALESCE(s.title, (SELECT json_extract(b.data, '$.title') FROM blobs b WHERE b.episode_id=e.show_id AND b.kind='show-json'))
+    END,
     e.deep, e.watched_override";
 
 /// The same columns without show notes, which are large and lists don't show.
@@ -339,6 +375,52 @@ pub fn recent_episodes(conn: &Connection, limit: i64) -> Result<Vec<Episode>> {
 pub fn get_episode(conn: &Connection, id: &str) -> Result<Option<Episode>> {
     let sql = format!("SELECT {EPISODE_COLS} FROM episodes e LEFT JOIN shows s ON s.id=e.show_id WHERE e.id=?1");
     Ok(conn.query_row(&sql, [id], episode_from).optional()?)
+}
+
+pub fn find_subscribed_episode_by_video(conn: &Connection, video_id: &str) -> Result<Option<Episode>> {
+    let sql = format!(
+        "SELECT {EPISODE_COLS} FROM episodes e JOIN shows s ON s.id=e.show_id
+         WHERE e.video_id=?1 AND s.kind != 'single' ORDER BY e.published DESC LIMIT 1"
+    );
+    Ok(conn.query_row(&sql, [video_id], episode_from).optional()?)
+}
+
+pub fn find_subscribed_episode_by_guid(conn: &Connection, guid: &str) -> Result<Option<Episode>> {
+    let sql = format!(
+        "SELECT {EPISODE_COLS} FROM episodes e JOIN shows s ON s.id=e.show_id
+         WHERE e.guid=?1 AND s.kind != 'single' ORDER BY e.published DESC LIMIT 1"
+    );
+    Ok(conn.query_row(&sql, [guid], episode_from).optional()?)
+}
+
+/// Removes a standalone `single` episode and its auxiliary data (keeping `listens` for stats).
+pub fn delete_episode(conn: &Connection, id: &str) -> Result<bool> {
+    let show_id: Option<String> = conn
+        .query_row("SELECT show_id FROM episodes WHERE id=?1", [id], |r| r.get(0))
+        .optional()?;
+    if show_id.as_deref() != Some("single") {
+        return Ok(false);
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM transcripts WHERE episode_id=?1", [id])?;
+    tx.execute("DELETE FROM blobs WHERE episode_id=?1", [id])?;
+    tx.execute("DELETE FROM sync_episodes WHERE episode_id=?1", [id])?;
+    tx.execute("DELETE FROM sync_blobs WHERE episode_id=?1", [id])?;
+    tx.execute("DELETE FROM episodes WHERE id=?1", [id])?;
+    if let Some(raw) = get_blob(&tx, "_app", "favorites")? {
+        if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+            let before = items.len();
+            let filtered: Vec<_> = items
+                .into_iter()
+                .filter(|item| item.get("id").and_then(|v| v.as_str()) != Some(id))
+                .collect();
+            if filtered.len() != before {
+                set_blob(&tx, "_app", "favorites", &serde_json::to_string(&filtered)?)?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(true)
 }
 
 pub fn set_audio_url(conn: &Connection, id: &str, url: &str) -> Result<()> {
@@ -436,8 +518,11 @@ pub fn save_transcript(conn: &Connection, t: &Transcript) -> Result<()> {
         "INSERT OR REPLACE INTO transcripts(episode_id,source,language,segments,created_at) VALUES(?1,?2,?3,?4,?5)",
         params![t.episode_id, t.source, t.language, serde_json::to_string(&t.segments)?, now_ms()],
     )?;
-    // A new transcript invalidates translations and summaries made from the old one.
-    conn.execute("DELETE FROM blobs WHERE episode_id=?1 AND kind NOT IN ('chat', 'chat-archive', 'notes-full', 'ctx', 'getnote-note')", [&t.episode_id])?;
+    // A new transcript invalidates translations and summaries made from the old one, while keeping chat and episode metadata.
+    conn.execute(
+        "DELETE FROM blobs WHERE episode_id=?1 AND kind NOT IN ('chat', 'chat-archive', 'notes-full', 'ctx', 'single-author', 'single-author-url', 'youtube-channel-feed', 'rss-rewrite-id', 'getnote-note')",
+        [&t.episode_id],
+    )?;
     Ok(())
 }
 
@@ -947,5 +1032,131 @@ mod tests {
 
         let favs = get_blob(&conn, "_app", "favorites").unwrap().unwrap();
         assert!(favs.contains("ep_static") && !favs.contains("ep_up"), "{favs}");
+    }
+
+    #[test]
+    fn single_episode_dedup_reconcile_and_delete() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE shows(
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, author TEXT, cover TEXT,
+                feed_url TEXT NOT NULL, link TEXT, description TEXT, updated_at INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE episodes(
+                id TEXT PRIMARY KEY, show_id TEXT NOT NULL, guid TEXT NOT NULL, title TEXT NOT NULL,
+                published INTEGER, duration REAL, audio_url TEXT, video_id TEXT, link TEXT, cover TEXT, notes TEXT,
+                transcript_url TEXT, transcript_type TEXT, progress REAL NOT NULL DEFAULT 0,
+                deep INTEGER NOT NULL DEFAULT 0, watched_override TEXT);
+             CREATE TABLE transcripts(
+                episode_id TEXT PRIMARY KEY, source TEXT NOT NULL, language TEXT NOT NULL, segments TEXT NOT NULL, created_at INTEGER NOT NULL);
+             CREATE TABLE blobs(
+                episode_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(episode_id, kind));
+             CREATE TABLE listens(
+                day TEXT NOT NULL, hour INTEGER NOT NULL, episode_id TEXT NOT NULL, show_id TEXT NOT NULL,
+                seconds REAL NOT NULL, translated INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day, hour, episode_id));
+             CREATE TABLE sync_subs(
+                feed_url TEXT PRIMARY KEY, deleted_at INTEGER, updated_at INTEGER NOT NULL);
+             CREATE TABLE sync_episodes(
+                episode_id TEXT PRIMARY KEY, progress REAL NOT NULL DEFAULT 0, watched_override TEXT, updated_at INTEGER NOT NULL);
+             CREATE TABLE sync_blobs(
+                episode_id TEXT NOT NULL, kind TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(episode_id, kind));",
+        )
+        .unwrap();
+
+        let single_ep = Episode {
+            id: "single_vid1".into(),
+            show_id: "single".into(),
+            guid: "vid1".into(),
+            title: "Standalone Video".into(),
+            video_id: Some("vid1".into()),
+            published: Some(1_795_800_000_000),
+            ..Default::default()
+        };
+        upsert_episodes(&mut conn, std::slice::from_ref(&single_ep)).unwrap();
+        set_blob(&conn, "single_vid1", "single-author", "Creator Name").unwrap();
+        set_blob(&conn, "single_vid1", "youtube-channel-feed", "https://www.youtube.com/feeds/videos.xml?playlist_id=UULF123").unwrap();
+        set_progress(&conn, "single_vid1", 95.0).unwrap();
+        save_transcript(
+            &conn,
+            &Transcript {
+                episode_id: "single_vid1".into(),
+                source: "youtube".into(),
+                language: "en".into(),
+                segments: vec![Segment { start: 0.0, end: 2.0, text: "hi".into() }],
+            },
+        )
+        .unwrap();
+        set_blob(&conn, "single_vid1", "summary", "Single AI summary").unwrap();
+        conn.execute(
+            "INSERT INTO listens(day, hour, episode_id, show_id, seconds) VALUES('2026-11-29', 9, 'single_vid1', 'single', 60.0)",
+            [],
+        )
+        .unwrap();
+        set_blob(&conn, "_app", "favorites", r#"[{"id":"single_vid1","at":1}]"#).unwrap();
+
+        // Single episode exposes single-author blob as show_title and does not match subscribed lookup.
+        let loaded = get_episode(&conn, "single_vid1").unwrap().unwrap();
+        assert_eq!(loaded.show_title.as_deref(), Some("Creator Name"));
+        assert!(find_subscribed_episode_by_video(&conn, "vid1").unwrap().is_none());
+
+        // Subscribe to channel and upsert channel episode with same video_id.
+        let show = Show {
+            id: "yt_ch".into(),
+            kind: "youtube".into(),
+            title: "Creator Channel".into(),
+            feed_url: "https://www.youtube.com/feeds/videos.xml?playlist_id=UULF123".into(),
+            ..Default::default()
+        };
+        upsert_show(&conn, &show).unwrap();
+        let ch_ep = Episode {
+            id: "ch_vid1".into(),
+            show_id: "yt_ch".into(),
+            guid: "yt:video:vid1".into(),
+            title: "Channel Video".into(),
+            video_id: Some("vid1".into()),
+            published: Some(1_795_800_000_000),
+            ..Default::default()
+        };
+        upsert_episodes(&mut conn, std::slice::from_ref(&ch_ep)).unwrap();
+        assert_eq!(reconcile_single_episodes(&mut conn, std::slice::from_ref(&ch_ep)).unwrap(), 1);
+
+        assert!(get_episode(&conn, "single_vid1").unwrap().is_none());
+        let found = find_subscribed_episode_by_video(&conn, "vid1").unwrap().unwrap();
+        assert_eq!(found.id, "ch_vid1");
+        assert_eq!(found.progress, 95.0);
+        assert_eq!(get_blob(&conn, "ch_vid1", "summary").unwrap().as_deref(), Some("Single AI summary"));
+        assert_eq!(get_blob(&conn, "ch_vid1", "single-author").unwrap(), None);
+        assert_eq!(get_blob(&conn, "ch_vid1", "youtube-channel-feed").unwrap(), None);
+        let listen_show: String = conn
+            .query_row("SELECT show_id FROM listens WHERE episode_id='ch_vid1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(listen_show, "yt_ch");
+        assert!(get_blob(&conn, "_app", "favorites").unwrap().unwrap().contains("ch_vid1"));
+
+        // delete_episode refuses non-single episodes, and deletes single episodes while keeping listens.
+        assert!(!delete_episode(&conn, "ch_vid1").unwrap());
+        let s2 = Episode {
+            id: "single_vid2".into(),
+            show_id: "single".into(),
+            guid: "vid2".into(),
+            title: "To Delete".into(),
+            video_id: Some("vid2".into()),
+            ..Default::default()
+        };
+        upsert_episodes(&mut conn, std::slice::from_ref(&s2)).unwrap();
+        set_blob(&conn, "single_vid2", "single-author", "Auth 2").unwrap();
+        set_blob(&conn, "_app", "favorites", r#"[{"id":"ch_vid1","at":1},{"id":"single_vid2","at":2}]"#).unwrap();
+        conn.execute(
+            "INSERT INTO listens(day, hour, episode_id, show_id, seconds) VALUES('2026-11-29', 10, 'single_vid2', 'single', 45.0)",
+            [],
+        )
+        .unwrap();
+        assert!(delete_episode(&conn, "single_vid2").unwrap());
+        assert!(get_episode(&conn, "single_vid2").unwrap().is_none());
+        assert_eq!(get_blob(&conn, "single_vid2", "single-author").unwrap(), None);
+        assert!(!get_blob(&conn, "_app", "favorites").unwrap().unwrap().contains("single_vid2"));
+        let kept_listen: f64 = conn
+            .query_row("SELECT seconds FROM listens WHERE episode_id='single_vid2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept_listen, 45.0);
     }
 }

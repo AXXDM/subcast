@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { api, rawErrorText, type AsrEvent, type Episode, type Provider, type Segment, type Transcript } from "./api";
 import { batches, batchShape, makeEpisodeContext, translateBatch, type Batch, type EpisodeContext } from "./ai";
 import { isChinese } from "./format";
+import { lang, t, targetZh } from "./i18n";
+import { isUntranslated } from "./translationCheck";
 import { providerFor, useStore } from "../store";
 import { subtitleModeFor } from "./settings";
 import { refreshSaved } from "./offline";
@@ -12,7 +14,7 @@ import { refreshSaved } from "./offline";
 export interface AsrJob { stage: "download" | "transcribe" | "done" | "error"; progress: number; message?: string; live: Segment[]; startedAt?: number }
 /** youtube: the publisher's own Chinese subtitles, paired with the original lines by the backend. */
 export type TranslateEngine = "llm" | "google" | "youtube" | "shared";
-export interface TranslationJob { items: (string | null)[]; running: boolean; error?: string; failed: number; engine?: TranslateEngine }
+export interface TranslationJob { items: (string | null)[]; running: boolean; error?: string; failed: number; engine?: TranslateEngine; retrying?: number[] }
 
 interface Jobs {
   transcripts: Record<string, Transcript | null | undefined>;
@@ -47,13 +49,13 @@ export async function loadTranscript(ep: Episode) {
   if (cached && (!stale || (await api.getBlob(ep.id, "track-picked")))) { patch("transcripts", ep.id, cached); return; }
   patch("officialChecked", ep.id, "searching");
   const fromShared = async () => {
-    const sh = await api.sharedTranscript(ep.id).catch(() => null);
+    const sh = await api.sharedTranscript(ep.id, lang()).catch(() => null);
     if (sh) { patch("transcripts", ep.id, sh); patch("officialChecked", ep.id, "found"); return true; }
     return false;
   };
   if (!ep.videoId && !ep.transcriptUrl && ep.transcriptType !== "qiaomu") { if (!(await fromShared())) patch("officialChecked", ep.id, "none"); return; }
   try {
-    const t = await api.fetchOfficialTranscript(ep.id);
+    const t = await api.fetchOfficialTranscript(ep.id, lang());
     if (t) {
       patch("transcripts", ep.id, t); patch("officialChecked", ep.id, "found");
       // Still not Chinese (a Chinese title over an English video): settled, don't check again on every open.
@@ -130,7 +132,7 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((res) => {
  *  terms are kept when it is remade. Null when it can't be made: translation goes on without it. */
 export async function episodeContext(ep: Episode, t: Transcript, provider: Provider, signal?: AbortSignal): Promise<EpisodeContext | null> {
   const notes = useStore.getState().settings.useShowNotes ? ((await api.fullNotes(ep.id).catch(() => null)) ?? ep.notes ?? "") : "";
-  const basis = `${provider.model}|${ep.title}|${notes.length}|${t.segments.length}`;
+  const basis = `${provider.model}|${ep.title}|${notes.length}|${t.segments.length}|${targetZh()}`;
   let old: EpisodeContext | null = null;
   try { const raw = await api.getBlob(ep.id, "ctx"); old = raw ? JSON.parse(raw) : null; } catch { old = null; }
   if (old?.basis === basis) return old;
@@ -145,23 +147,33 @@ export async function episodeContext(ep: Episode, t: Transcript, provider: Provi
   } catch { return old; }
 }
 
-export async function translateEpisode(ep: Episode, t: Transcript, force?: TranslateEngine) {
+export async function translateEpisode(
+  ep: Episode,
+  tr: Transcript,
+  force?: TranslateEngine,
+  options?: { reset?: boolean; ids?: number[] },
+) {
   const { settings } = useStore.getState();
   const provider = providerFor(settings, "translate");
   const engine: TranslateEngine = force ?? ((await llmReady("translate")) ? "llm" : "google");
-  await loadTranslation(ep.id, t.segments.length);
+  await loadTranslation(ep.id, tr.segments.length);
   const job = useJobs.getState().translations[ep.id];
   if (job.running) return;
+  const targeted = options?.ids && options.ids.length > 0 ? new Set(options.ids) : null;
   const controller = new AbortController();
   controllers.set(ep.id, controller);
   const signal = controller.signal;
   // Switching engine retranslates everything so one episode never mixes two translators. The publisher's own
   // Chinese and shared translations are the exception: they stay, and only the gaps are machine-translated.
-  const keep = (job.engine === "youtube" || job.engine === "shared") && force == null;
-  let items = job.engine && job.engine !== engine && !keep ? t.segments.map(() => null) : [...job.items];
-  const label: TranslateEngine = keep ? job.engine! : engine;
-  patch("translations", ep.id, { items, running: true, failed: 0, engine: label });
-  void api.setBlob(ep.id, "zh-engine", label);
+  const keep = !options?.reset && !targeted && (job.engine === "youtube" || job.engine === "shared") && force == null;
+  let items = targeted
+    ? [...job.items]
+    : options?.reset || (job.engine && job.engine !== engine && !keep)
+      ? tr.segments.map(() => null)
+      : [...job.items];
+  const label: TranslateEngine = targeted ? (force ?? job.engine ?? engine) : keep ? job.engine! : engine;
+  patch("translations", ep.id, { items, running: true, failed: 0, engine: label, retrying: [] });
+  if (!targeted || force) void api.setBlob(ep.id, "zh-engine", label);
   const save = () => {
     window.clearTimeout(saveTimers.get(ep.id));
     saveTimers.set(ep.id, window.setTimeout(() => void api.setBlob(ep.id, "zh", JSON.stringify(useJobs.getState().translations[ep.id].items)), 800));
@@ -175,11 +187,14 @@ export async function translateEpisode(ep: Episode, t: Transcript, force?: Trans
 
   // The glossary takes a model call (seconds; more with a local CLI). The lines on screen don't wait for it: the
   // first batch goes at once without it, the rest once it is there.
-  const ctxReady = engine === "llm" && provider ? episodeContext(ep, t, provider, signal) : Promise.resolve(null);
+  const ctxReady = engine === "llm" && provider ? episodeContext(ep, tr, provider, signal) : Promise.resolve(null);
   let ctx: EpisodeContext | null = null, ctxDone = engine !== "llm";
   void ctxReady.then((c) => { ctx = c; ctxDone = true; pumpNow(); });
   const opts = () => ({ title: ep.title, show: ep.showTitle ?? "", ctx, signal, polish: settings.translateQuality === "best" });
-  const queue = batches(t.segments, items, engine === "llm" ? batchShape(provider) : undefined);
+  const doneMask = targeted
+    ? tr.segments.map((_, i) => (targeted.has(i) ? null : ""))
+    : items.map((x, i) => (isUntranslated(tr.segments[i].text, x) ? null : x));
+  const queue = batches(tr.segments, doneMask, engine === "llm" ? batchShape(provider) : undefined);
   const tries = new Map<number, number>();
   // The batch nearest to where the listener is (ahead of the playhead counts double), so the lines on screen
   // come first; a seek changes the order at once.
@@ -188,7 +203,7 @@ export async function translateEpisode(ep: Episode, t: Transcript, force?: Trans
     const now = s.current?.id === ep.id ? s.time : 0;
     let best = -1, bestCost = Infinity;
     queue.forEach((b, i) => {
-      const at = t.segments[b.ids[0]].start, end = t.segments[b.ids[b.ids.length - 1]].end;
+      const at = tr.segments[b.ids[0]].start, end = tr.segments[b.ids[b.ids.length - 1]].end;
       const cost = end < now ? (now - end) * 2 : Math.max(0, at - now);
       if (cost < bestCost) { bestCost = cost; best = i; }
     });
@@ -200,12 +215,41 @@ export async function translateEpisode(ep: Episode, t: Transcript, force?: Trans
   const one = async (b: Batch) => {
     try {
       if (engine === "google") {
-        const out = await api.translateTexts(b.ids.map((i) => t.segments[i].text));
-        merge(new Map(b.ids.map((id, j) => [id, out[j] ?? ""])));
+        const zh = targetZh();
+        const out = await api.translateTexts(b.ids.map((i) => tr.segments[i].text), zh);
+        const valid = new Map<number, string>();
+        const bad: number[] = [];
+        b.ids.forEach((id, j) => {
+          const text = out[j] ?? "";
+          if (!isUntranslated(tr.segments[id].text, text)) valid.set(id, text);
+          else bad.push(id);
+        });
+        if (valid.size) merge(valid);
+        if (bad.length) {
+          if (b.ids.length === 1) {
+            failed += 1;
+          } else {
+            for (const id of bad) {
+              if (signal.aborted) break;
+              try {
+                const single = await api.translateTexts([tr.segments[id].text], zh);
+                const text = single[0] ?? "";
+                if (!isUntranslated(tr.segments[id].text, text)) merge(new Map([[id, text]]));
+                else failed += 1;
+              } catch {
+                failed += 1;
+              }
+            }
+          }
+        }
       } else {
-        const got = await translateBatch(provider!, t.segments, b, opts());
-        merge(got);
-        // Lines that didn't come back go round again on their own; after three tries a line is given up.
+        const raw = await translateBatch(provider!, tr.segments, b, opts());
+        const got = new Map<number, string>();
+        for (const [id, text] of raw) {
+          if (!isUntranslated(tr.segments[id].text, text)) got.set(id, text);
+        }
+        if (got.size) merge(got);
+        // Lines that didn't come back (or echoed the source) go round again on their own; after three tries a line is given up.
         const missing = b.ids.filter((id) => !got.has(id) && (tries.set(id, (tries.get(id) ?? 0) + 1).get(id) ?? 0) < 3);
         for (let i = 0; i < missing.length; i += 6) queue.push({ ids: missing.slice(i, i + 6) });
         failed += b.ids.filter((id) => !got.has(id) && (tries.get(id) ?? 0) >= 3).length;
@@ -253,9 +297,61 @@ export async function translateEpisode(ep: Episode, t: Transcript, force?: Trans
   patch("translations", ep.id, { ...final, running: false, failed, error: failed || signal.aborted ? lastError || undefined : undefined });
   // A finished machine translation goes to the shared library with the transcript (when sharing is on), so the
   // next listener of this episode opens it bilingual at once.
-  if (!signal.aborted && (engine === "llm" || engine === "google") && !keep && final.items.every((x) => x != null)) {
-    void api.shareTranslation(ep.id, engine, engine === "llm" ? provider?.model ?? "" : "").catch(() => {});
+  if (!signal.aborted && (engine === "llm" || engine === "google") && !keep && !targeted && final.items.every((x, i) => !isUntranslated(tr.segments[i].text, x))) {
+    void api.shareTranslation(ep.id, engine, engine === "llm" ? provider?.model ?? "" : "", targetZh()).catch(() => {});
   }
+}
+
+/** Retranslates a single subtitle segment and persists it on success; leaves the existing array intact on failure. */
+export async function retranslateLine(ep: Episode, tr: Transcript, index: number): Promise<boolean> {
+  await loadTranslation(ep.id, tr.segments.length);
+  const seg = tr.segments[index];
+  if (!seg) return false;
+  const cur = useJobs.getState().translations[ep.id];
+  if (!cur || cur.running || cur.retrying?.includes(index)) return false;
+  patch("translations", ep.id, { ...cur, retrying: [...(cur.retrying ?? []), index] });
+
+  const { settings } = useStore.getState();
+  const provider = providerFor(settings, "translate");
+  const engine: TranslateEngine = (await llmReady("translate")) ? "llm" : "google";
+  let result: string | null = null;
+  try {
+    if (engine === "llm" && provider) {
+      let ctx: EpisodeContext | null = null;
+      try { const raw = await api.getBlob(ep.id, "ctx"); ctx = raw ? JSON.parse(raw) : null; } catch { ctx = null; }
+      const polish = settings.translateQuality === "best";
+      const got = await translateBatch(provider, tr.segments, { ids: [index] }, { title: ep.title, show: ep.showTitle ?? "", ctx, polish });
+      let text = got.get(index) ?? null;
+      if ((text == null || isUntranslated(seg.text, text)) && polish) {
+        const retryGot = await translateBatch(provider, tr.segments, { ids: [index] }, { title: ep.title, show: ep.showTitle ?? "", ctx, polish: false });
+        text = retryGot.get(index) ?? null;
+      }
+      if (text != null && !isUntranslated(seg.text, text)) result = text;
+    } else {
+      const out = await api.translateTexts([seg.text], targetZh());
+      const text = out[0] ?? null;
+      if (text != null && !isUntranslated(seg.text, text)) result = text;
+    }
+  } catch {
+    result = null;
+  }
+
+  const latest = useJobs.getState().translations[ep.id];
+  const retrying = (latest?.retrying ?? []).filter((id) => id !== index);
+  if (result != null) {
+    const items = [...(latest?.items ?? [])];
+    items[index] = result;
+    patch("translations", ep.id, { ...latest, items, retrying });
+    await api.setBlob(ep.id, "zh", JSON.stringify(items));
+    return true;
+  }
+  patch("translations", ep.id, { ...latest, retrying });
+  useStore.getState().notify(
+    engine === "google"
+      ? t("谷歌翻译没有返回中文，可以在设置里配模型再试")
+      : t("这句暂时没能译成中文，可以换个模型再试"),
+  );
+  return false;
 }
 
 /** Starts translating a foreign-language episode as soon as its transcript is there, whichever tab is open:
@@ -274,7 +370,7 @@ export function autoTranslate(ep: Episode) {
 /** Shows the video's subtitles in another of its YouTube languages. */
 export async function switchYoutubeTrack(ep: Episode, language: string, auto: boolean) {
   stopTranslation(ep.id);
-  const t = await api.useYoutubeTrack(ep.id, language, auto);
+  const t = await api.useYoutubeTrack(ep.id, language, auto, lang());
   useJobs.setState((s) => { const translations = { ...s.translations }; delete translations[ep.id]; return { translations, transcripts: { ...s.transcripts, [ep.id]: t } }; });
   autoTranslate(ep);
 }

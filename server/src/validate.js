@@ -1,3 +1,5 @@
+import { detectZhScript, normalizeGuideLang, resolveChineseLang } from './lang.js';
+
 export class HttpError extends Error {
   constructor(status, code, detail, headers) {
     super(detail || code);
@@ -88,21 +90,40 @@ export function validateKeys(list) {
 
 const GUIDE_FIELDS = new Set(['keys', 'title', 'show', 'lang', 'model', 'text', 'client']);
 
-// A 导读 (Markdown, Chinese). Line breaks are kept; control characters go.
+// A 导读 (Markdown). Line breaks are kept; control characters go.
 export function validateGuide(body) {
   if (!isPlainObject(body)) throw invalid('body must be a JSON object');
   checkFields(body, GUIDE_FIELDS, '');
   const keys = validateKeys(body.keys);
   const title = optString(body.title, 'title', 300);
   const show = optString(body.show, 'show', 300);
-  if (typeof body.lang !== 'string' || !/^zh(-[A-Za-z]{2,4})?$/.test(body.lang)) throw invalid('lang must be zh or zh-XX');
+  const normLang = normalizeGuideLang(body.lang);
+  if (!normLang) throw invalid('lang must be zh, zh-CN, zh-TW, en, or ja');
   if (typeof body.model !== 'string') throw invalid('model must be a string');
   const model = body.model.replace(CONTROL, '').trim().slice(0, 120);
   if (typeof body.text !== 'string') throw invalid('text must be a string');
   const text = body.text.replace(CONTROL, '').trim();
   if (text.length < 200 || text.length > 60000) throw invalid('text must be 200 to 60000 characters');
-  if ((text.match(/[\u4e00-\u9fff]/g) ?? []).length < 100) throw invalid('text must be mostly Chinese');
-  return { keys, title, show, lang: body.lang, model, text, client: validateClient(body.client) };
+  let lang = normLang;
+  if (normLang === 'zh-CN' || normLang === 'zh-TW') {
+    if ((text.match(/[\u4e00-\u9fff]/g) ?? []).length < 100) throw invalid('text must be mostly Chinese');
+    lang = detectZhScript(text) || normLang;
+  } else if (normLang === 'en') {
+    if ((text.match(/[A-Za-z]/g) ?? []).length < 100) throw invalid('text must be mostly English');
+  } else if (normLang === 'ja') {
+    if ((text.match(/[\u3040-\u30ff\u4e00-\u9fff]/g) ?? []).length < 80) throw invalid('text must be mostly Japanese');
+  }
+  return { keys, title, show, lang, model, text, client: validateClient(body.client) };
+}
+
+export function validateQueryLang(raw) {
+  if (raw === undefined || raw === null) return 'zh-CN';
+  if (typeof raw !== 'string') throw invalid('lang must be zh-CN, zh-TW, en, or ja');
+  const trimmed = raw.trim();
+  if (!trimmed) return 'zh-CN';
+  const norm = normalizeGuideLang(trimmed);
+  if (!norm) throw invalid('lang must be zh-CN, zh-TW, en, or ja');
+  return norm;
 }
 
 export const MAX_EXISTS_KEYS = 400;
@@ -193,7 +214,9 @@ function validateTranslation(t, segCount) {
     if (s) translated++;
   }
   if (!translated) return null;
-  return { lang, engine: t.engine, model, items, ratio: translated / segCount };
+  const trSample = items.filter(Boolean).slice(0, 200).join(' ');
+  const resolvedLang = lang.toLowerCase().startsWith('zh') ? resolveChineseLang(lang, trSample) : lang;
+  return { lang: resolvedLang, engine: t.engine, model, items, ratio: translated / segCount };
 }
 
 const CLIENT_FIELDS = new Set(['app', 'version', 'install']);
@@ -255,8 +278,10 @@ export function validateUpload(body) {
   if (typeof body.model !== 'string') throw invalid('model must be a string');
   const model = clean(body.model);
   if (!model || model.length > 100) throw invalid('model must be 1 to 100 characters');
-  const language = validLang(body.language, 'language', true);
+  const rawLanguage = validLang(body.language, 'language', true);
   const { segments, maxEnd } = validateSegments(body.segments, d);
+  const segSample = segments.slice(0, 200).map((s) => s.text).join(' ');
+  const language = resolveChineseLang(rawLanguage, segSample);
   const translation = validateTranslation(body.translation, segments.length);
   const client = validateClient(body.client);
   const audio = validateAudio(body.audio);

@@ -19,6 +19,7 @@
     "allow-recent-episodes",
     "allow-get-episode",
     "allow-remove-show",
+    "allow-remove-episode",
     "allow-set-progress",
     "allow-set-watched",
     "allow-mark-show-watched",

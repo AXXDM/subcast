@@ -4,23 +4,26 @@ import { Splitter } from "./components/Splitter";
 import { SelectionTools } from "./components/SelectionTools";
 import { VideoClipDialog } from "./components/VideoClipDialog";
 import { SIDEBAR, useLayout } from "./lib/layout";
-import { lazy, memo, Suspense, useEffect } from "react";
+import { lazy, memo, Suspense, useEffect, useState } from "react";
 // Loaded when first opened, not with the app.
 const StatsView = lazy(() => import("./components/StatsView").then((m) => ({ default: m.StatsView })));
 const SettingsView = lazy(() => import("./components/SettingsDialog").then((m) => ({ default: m.SettingsView })));
 const AddDialog = lazy(() => import("./components/AddDialog").then((m) => ({ default: m.AddDialog })));
+const IntroTrailer = lazy(() => import("./components/intro/IntroTrailer").then((m) => ({ default: m.IntroTrailer })));
+const ChangelogModal = lazy(() => import("./components/ChangelogModal").then((m) => ({ default: m.ChangelogModal })));
 import type { View } from "./store";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./lib/api";
 import { startAutoSync } from "./lib/sync";
 import { detectAgents } from "./lib/agents";
 import { stepSubScale, useReadingSettings } from "./lib/reading";
+import { useThemeSetting } from "./lib/theme";
 import { useRevealOnExpand } from "./lib/reveal";
 import { startJobListeners, useJobs } from "./lib/jobs";
 import { useStore } from "./store";
 import { MiniPlayer, Sidebar, Toast, TopBar } from "./components/Chrome";
 import { ManageSubs } from "./components/ManageSubs";
-import { DiscoverView, DownloadsView, LatestView, RecentView, ShowView, ChannelView, firstRunSetup } from "./components/Lists";
+import { DiscoverView, DownloadsView, LatestView, RecentView, ShowView, SinglesView, ChannelView, firstRunSetup } from "./components/Lists";
 import { startOffline } from "./lib/offline";
 import { loadFavorites } from "./lib/library";
 import { startUpdateChecks } from "./lib/updater";
@@ -37,11 +40,26 @@ import { stepVolume, toggleMute } from "./lib/volume";
 import { KeysHelp } from "./components/ShortcutSettings";
 import { IS_MAC, t, useLang } from "./lib/i18n";
 import { EqBars } from "./components/Illustrations";
+import { LaunchTips } from "./components/LaunchTips";
+import { EpisodeCompleteCard } from "./components/EpisodeCompleteCard";
+import { WhatsNewCard } from "./components/WhatsNewCard";
 
 export default function App() {
   useReadingSettings();
+  useThemeSetting();
   useRevealOnExpand();
-  const { ready, view, addOpen, manageOpen, init } = useStore(useShallow((s) => ({ ready: s.ready, view: s.view, addOpen: s.addOpen, manageOpen: s.manageOpen, init: s.init })));
+  const [whatsNewOpen, setWhatsNewOpen] = useState(false);
+  const { ready, view, addOpen, manageOpen, introOpen, changelogOpen, init } = useStore(
+    useShallow((s) => ({
+      ready: s.ready,
+      view: s.view,
+      addOpen: s.addOpen,
+      manageOpen: s.manageOpen,
+      introOpen: s.introOpen,
+      changelogOpen: s.changelogOpen,
+      init: s.init,
+    })),
+  );
 
   useEffect(() => {
     startJobListeners();
@@ -52,11 +70,19 @@ export default function App() {
     const offPlaying = useStore.subscribe((s, prev) => { if (prev.playing && !s.playing && s.current) noteListening(s.current, false); });
     window.addEventListener("beforeunload", () => { const c = useStore.getState().current; if (c) noteListening(c, false); });
     // Local AI agents (Claude Code and the like): found once settings are loaded, put to work if nothing else is set up.
-    void init().then(() => { startAutoSync(); void firstRunSetup(); void detectAgents(); window.setTimeout(() => void remindReview(), 4000); });
+    void init().then(() => {
+      const st = useStore.getState();
+      if (!st.settings.introSeen && !st.settings.onboarded && st.shows.length === 0) st.openIntro();
+      startAutoSync();
+      void firstRunSetup();
+      void detectAgents();
+      window.setTimeout(() => void remindReview(), 4000);
+    });
     // Rendered: tells the app a hot-updated interface works (otherwise it falls back on its own; see ota.rs).
     void api.uiReady().then((info) => useStore.setState({ uiBuild: info.build })).catch(() => {});
     // Shortcuts come from one registry (lib/shortcuts.ts), so Settings › 快捷键 can change them.
     const onKey = (e: KeyboardEvent) => {
+      if (useStore.getState().introOpen) return;
       const typing = (e.target as HTMLElement).closest?.("input, textarea, select, [contenteditable], [role=separator], .shortcut-recorder");
       if (!typing) {
         const mod = IS_MAC ? e.metaKey : e.ctrlKey;
@@ -156,9 +182,14 @@ export default function App() {
       <SelectionTools />
       <VideoClipDialog />
       <UpdateBanner />
+      <EpisodeCompleteCard />
+      <WhatsNewCard onVisibilityChange={setWhatsNewOpen} />
+      <LaunchTips yieldToOther={whatsNewOpen} />
       <AgentConnectOffer />
       <ConfirmHost />
       <Toast />
+      {changelogOpen && <Suspense fallback={null}><ChangelogModal /></Suspense>}
+      {introOpen && <Suspense fallback={null}><IntroTrailer /></Suspense>}
     </div>
   );
 }
@@ -171,6 +202,7 @@ const Main = memo(function Main({ view }: { view: View; lang: string }) {
       {view.kind !== "episode" && <TopBar />}
       {view.kind === "latest" && <LatestView />}
       {view.kind === "recent" && <RecentView />}
+      {view.kind === "singles" && <SinglesView />}
       {view.kind === "stats" && <Suspense fallback={null}><StatsView /></Suspense>}
       {view.kind === "discover" && <DiscoverView />}
       {view.kind === "downloads" && <DownloadsView />}

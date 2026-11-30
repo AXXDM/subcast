@@ -5,7 +5,10 @@ import { promisify } from 'node:util';
 import { Store } from './store.js';
 import { RateLimiter } from './ratelimit.js';
 import { VERSION } from './config.js';
-import { HttpError, validateExistsKeys, validateGuide, validateKeys, validateReport, validateUpload, validateVersionId } from './validate.js';
+import {
+  HttpError, validateExistsKeys, validateGuide, validateKeys, validateQueryLang, validateReport, validateUpload,
+  validateVersionId,
+} from './validate.js';
 
 const gzipAsync = promisify(gzipCb);
 const GZIP_MIN = 1024;
@@ -145,7 +148,8 @@ export function createApp(config) {
   async function lookup(req, res, _match, url) {
     limit(req, 'lookup');
     const keys = validateKeys(url.searchParams.getAll('key'));
-    const hit = store.lookup(keys);
+    const lang = validateQueryLang(url.searchParams.get('lang'));
+    const hit = store.lookup(keys, lang);
     if (!hit) return send(req, res, 404, { error: 'not_found' }, { 'Cache-Control': 'no-store' });
     const headers = { 'Cache-Control': 'public, max-age=300', ETag: hit.etag };
     if (req.headers['if-none-match'] === hit.etag) {
@@ -166,18 +170,20 @@ export function createApp(config) {
     return send(req, res, 200, entry.json, headers);
   }
 
-  // POST { keys: [...] } -> { found: [...] }: which keys already have shared subtitles, so a list of
+  // POST { keys: [...], lang? } -> { found: [...] }: which keys already have shared subtitles, so a list of
   // episodes can be marked without fetching every transcript.
-  async function exists(req, res) {
+  async function exists(req, res, _match, url) {
     limit(req, 'exists');
     const body = await readJson(req, res, 64 * 1024);
     const keys = validateExistsKeys(body?.keys);
-    return send(req, res, 200, { found: store.existing(keys) }, { 'Cache-Control': 'no-store' });
+    const lang = validateQueryLang(body?.lang ?? url.searchParams.get('lang'));
+    return send(req, res, 200, { found: store.existing(keys, lang) }, { 'Cache-Control': 'no-store' });
   }
 
   async function guideLookup(req, res, _match, url) {
     limit(req, 'lookup');
-    const hit = store.guide(validateKeys(url.searchParams.getAll('key')));
+    const lang = validateQueryLang(url.searchParams.get('lang'));
+    const hit = store.guide(validateKeys(url.searchParams.getAll('key')), lang);
     if (!hit) return send(req, res, 404, { error: 'not_found' }, { 'Cache-Control': 'no-store' });
     return send(req, res, 200, hit, { 'Cache-Control': 'public, max-age=300' });
   }
@@ -225,7 +231,6 @@ export function createApp(config) {
     { path: /^\/api\/v1\/transcripts$/, methods: { GET: lookup, POST: upload } },
     { path: /^\/api\/v1\/transcripts\/exists$/, methods: { POST: exists } },
     { path: /^\/api\/v1\/guides$/, methods: { GET: guideLookup, POST: guideUpload } },
-    { path: /^\/api\/v1\/transcripts\/exists$/, methods: { POST: exists } },
     { path: /^\/api\/v1\/transcripts\/([^/]+)\/report$/, methods: { POST: (req, res, m) => report(req, res, m[1]) } },
     { path: /^\/api\/v1\/transcripts\/([^/]+)\/fingerprint$/, methods: { GET: (req, res, m) => fingerprint(req, res, m[1]) } },
     {

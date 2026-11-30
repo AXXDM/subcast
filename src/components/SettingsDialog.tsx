@@ -2,10 +2,10 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { sizeMb } from "../lib/format";
 import { ask } from "../lib/confirm";
 import { useShallow } from "zustand/react/shallow";
-import { useEffect, useState } from "react";
-import { BookOpen, Check, ChevronDown, Cloud, Cpu, ExternalLink, FolderOpen, Github, Loader2, MessageCircle, RefreshCw, Terminal, Trash2, Volume2, X, Captions, HardDrive, Info, Keyboard, SlidersHorizontal, Sparkles, GraduationCap, type LucideIcon } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { BookOpen, Check, ChevronDown, Cloud, Cpu, ExternalLink, FolderOpen, Github, History, Loader2, MessageCircle, Play, RefreshCw, Terminal, Trash2, Volume2, Wrench, X, Captions, HardDrive, Info, Keyboard, SlidersHorizontal, Sparkles, GraduationCap, type LucideIcon } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
-import { ASR_SERVICES, CLOUD_ASR_MAIN } from "../lib/settings";
+import { ASR_SERVICES, CLOUD_ASR_MAIN, type ThemeSetting } from "../lib/settings";
 import { stopSpeaking } from "../lib/tts";
 import logoUrl from "../assets/logo.png";
 import wechatQr from "../assets/about-wechat-qr.jpg";
@@ -23,7 +23,7 @@ import { useModelDownload } from "./TranscriptPanel";
 import { LANGS, systemLang, t, tk, tr, type LangSetting, IS_MAC, kbd, isChineseUi } from "../lib/i18n";
 import { ModelSettings } from "./ModelSettings";
 import { ShortcutSettings } from "./ShortcutSettings";
-import { ReadingSettings } from "./ReadingSettings";
+import { ReadingSettings, Seg } from "./ReadingSettings";
 import { LearnSettings } from "./LearnSettings";
 import { TtsSettings } from "./TtsSettings";
 import { SyncSettings } from "./SyncSettings";
@@ -130,12 +130,40 @@ function ProviderEditor({ p, onChange, onKeyChange }: { p: Provider; onChange: (
   );
 }
 
-/** Settings, a page of its own (it was a dialog): room for five sections, and the player stays usable. */
+function Switch({ checked, disabled, label, onChange }: { checked: boolean; disabled?: boolean; label: string; onChange: (next: boolean) => void }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      className={`switch ${checked ? "on" : ""}`}
+      onClick={() => onChange(!checked)}
+    >
+      <span />
+    </button>
+  );
+}
+
+function SettingRow({ title, note, control, disabled }: { title: string; note?: string; control: ReactNode; disabled?: boolean }) {
+  return (
+    <div className={`ls-row sg-row ${disabled ? "disabled" : ""}`}>
+      <div className="sg-text">
+        <p className="sg-title">{title}</p>
+        {note && <p className="muted small sg-sub">{note}</p>}
+      </div>
+      {control}
+    </div>
+  );
+}
+
+/** Settings, a page of its own (it was a dialog): room for categorized sections, and the player stays usable. */
 export function SettingsView() {
   const { settings, saveSettings, set, notify, settingsSection, settingsNonce } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings, set: s.set, notify: s.notify, settingsSection: s.settingsSection, settingsNonce: s.settingsNonce })));
-  type Section = "subtitles" | "ai" | "tts" | "general" | "learn" | "about";
+  type Section = "subtitles" | "ai" | "tts" | "learn" | "general" | "sync" | "advanced" | "about";
   // Old section names (links from elsewhere in the app) land in their new home.
-  const LEGACY: Record<string, Section> = { overview: "subtitles", reading: "subtitles", asr: "subtitles", model: "ai", tts: "tts", shortcuts: "general", storage: "general", agents: "general", network: "general", sync: "general", general: "general", about: "about", subtitles: "subtitles", ai: "ai", learn: "learn" };
+  const LEGACY: Record<string, Section> = { overview: "subtitles", reading: "subtitles", asr: "subtitles", model: "ai", tts: "tts", learn: "learn", general: "general", shortcuts: "general", storage: "general", sync: "sync", network: "advanced", agents: "advanced", advanced: "advanced", about: "about", subtitles: "subtitles", ai: "ai" };
   const [section, setSection] = useState<Section>(LEGACY[settingsSection ?? "subtitles"] ?? "subtitles");
   // Asked for a section while the page is already open (a "去设置" link): go there.
   useEffect(() => {
@@ -164,10 +192,21 @@ export function SettingsView() {
   const updateWaiting = useUpdate(hasUpdate);
   const [moreLocal, setMoreLocal] = useState(false);
   const [moreCloud, setMoreCloud] = useState(false);
+  const [showPromo, setShowPromo] = useState(false);
   const [showKeys, setShowKeys] = useState(false);
   const [showStorage, setShowStorage] = useState(false);
   const [showCli, setShowCli] = useState(false);
-  const NAV: [Section, string, LucideIcon][] = [["subtitles", tk("字幕"), Captions], ["ai", tk("AI"), Sparkles], ["tts", tk("朗读"), Volume2], ["general", tk("通用"), SlidersHorizontal], ["learn", tk("学英语"), GraduationCap], ["about", tk("关于"), Info]];
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const NAV: [Section, string, LucideIcon, boolean?][] = [
+    ["subtitles", tk("字幕"), Captions],
+    ["ai", tk("AI"), Sparkles],
+    ["tts", tk("朗读"), Volume2],
+    ["learn", tk("学英语"), GraduationCap],
+    ["general", tk("通用"), SlidersHorizontal, true],
+    ["sync", tk("订阅同步"), Cloud],
+    ["advanced", tk("高级功能"), Wrench],
+    ["about", tk("关于"), Info, true],
+  ];
   const modelRow = (m: ModelInfo) => (
     <div key={m.id} className={`model-item ${settings.asrEngine === "local" && settings.asrModel === m.id ? "on" : ""}`}>
       <div role="button" tabIndex={0} className="model-pick" onClick={() => saveSettings({ asrEngine: "local", asrModel: m.id })} onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), saveSettings({ asrEngine: "local", asrModel: m.id }))}>
@@ -189,14 +228,20 @@ export function SettingsView() {
     </div>
   );
 
+  const promoOn = (settings.youtubePromo ? 1 : 0) + (settings.youtubePromo && !settings.homeBannerHidden ? 1 : 0) + (settings.sideCurated ? 1 : 0);
+
   return (
     <div className="page settings-page">
       <h1 className="page-title">{t("设置")}</h1>
       <div className="settings">
         <nav className="settings-nav">
-          {NAV.map(([k, label, Icon]) => <button key={k} className={section === k ? "on" : ""} onClick={() => setSection(k)}><Icon size={15} aria-hidden />{t(label)}{k === "about" && updateWaiting && <span className="update-dot" aria-label={t("有新版本")} />}</button>)}
+          {NAV.map(([k, label, Icon, gap]) => (
+            <button key={k} className={`${section === k ? "on" : ""} ${gap ? "nav-gap" : ""}`} onClick={() => { setSection(k); bodyRef.current?.scrollTo({ top: 0 }); }}>
+              <Icon size={15} aria-hidden />{t(label)}{k === "about" && updateWaiting && <span className="update-dot" aria-label={t("有新版本")} />}
+            </button>
+          ))}
         </nav>
-        <div className="settings-body">
+        <div className="settings-body" ref={bodyRef}>
           {section === "subtitles" && (
             <>
               <ReadingSettings />
@@ -242,65 +287,162 @@ export function SettingsView() {
           {section === "general" && (
             <>
               <section className="setup-block">
-                <p className="setup-title">{t("界面")}</p>
-                <label><span>{t("界面语言")}</span>
-                  <select value={settings.uiLang} onChange={(e) => void saveSettings({ uiLang: e.target.value as LangSetting })}>
-                    <option value="auto">{t("跟随系统（{name}）", { name: LANGS.find((l) => l.id === systemLang())?.name ?? "" })}</option>
-                    {LANGS.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-                  </select>
-                </label>
-                <label className="check"><input type="checkbox" checked={settings.youtubePromo} onChange={(e) => saveSettings({ youtubePromo: e.target.checked })} /> {t("显示节目的 YouTube 订阅按钮")}</label>
-                {settings.youtubePromo && <label className="check"><input type="checkbox" checked={!settings.homeBannerHidden} onChange={(e) => saveSettings({ homeBannerHidden: !e.target.checked })} /> {t("在发现页顶部推荐「词元之外」")}</label>}
-                <ClipToolsToggle />
-                <label className="check"><input type="checkbox" checked={settings.sideCurated} onChange={(e) => saveSettings({ sideCurated: e.target.checked })} /> {t("在侧栏显示「乔木精读」推荐")}</label>
-                {isChineseUi() && (
-                  <>
-                    <label className="check"><input type="checkbox" checked={!settings.translateShowNames} onChange={(e) => saveSettings({ translateShowNames: !e.target.checked })} /> {t("外文节目名不翻译")}</label>
-                    <p className="muted small check-note">{t("侧栏和订阅列表保留原名，如 Lenny's Podcast。自己改过的名字不受影响。")}</p>
-                  </>
-                )}
+                <p className="setup-title">{t("外观与语言")}</p>
+                <div className="ls-group">
+                  <SettingRow
+                    title={t("外观")}
+                    control={
+                      <Seg<ThemeSetting>
+                        value={settings.theme ?? "auto"}
+                        options={[["auto", t("跟随系统")], ["light", t("浅色")], ["dark", t("深色")]]}
+                        onChange={(v) => void saveSettings({ theme: v })}
+                      />
+                    }
+                  />
+                  <SettingRow
+                    title={t("界面语言")}
+                    control={
+                      <select className="sg-select" aria-label={t("界面语言")} value={settings.uiLang} onChange={(e) => void saveSettings({ uiLang: e.target.value as LangSetting })}>
+                        <option value="auto">{t("跟随系统（{name}）", { name: LANGS.find((l) => l.id === systemLang())?.name ?? "" })}</option>
+                        {LANGS.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+                      </select>
+                    }
+                  />
+                  {isChineseUi() && (
+                    <SettingRow
+                      title={t("外文节目名")}
+                      note={t("侧栏和订阅列表保留原名，如 Lenny's Podcast。自己改过的名字不受影响。")}
+                      control={
+                        <Seg<"orig" | "zh">
+                          value={settings.translateShowNames ? "zh" : "orig"}
+                          options={[["orig", t("保留原名")], ["zh", t("译为中文")]]}
+                          onChange={(v) => void saveSettings({ translateShowNames: v === "zh" })}
+                        />
+                      }
+                    />
+                  )}
+                </div>
               </section>
               <section className="setup-block">
-                <p className="setup-title">{t("订阅")}</p>
-                <div className="row-actions">
-                  <button className="btn sm" onClick={() => { set({ addOpen: true, addTab: "import" }); }}>{t("导入订阅…")}</button>
-                  <button className="btn sm" onClick={async () => { try { const path = await api.exportOpml(); notify(t("已导出到「下载」：{name}", { name: path.split(/[\\/]/).pop() ?? "" })); void revealItemInDir(path).catch(() => {}); } catch (e) { notify(errorText(e)); } }}>{t("导出 OPML")}</button>
+                <p className="setup-title">{t("功能与显示")}</p>
+                <div className="ls-group">
+                  <ClipToolsRow />
+                  <button type="button" className="sg-fold-btn" aria-expanded={showPromo} onClick={() => setShowPromo(!showPromo)}>
+                    <span>{t("推荐内容与订阅入口")}</span>
+                    <span className="muted small">{t("已开启 {on}/{total}", { on: promoOn, total: 3 })}</span>
+                    <ChevronDown size={14} className={showPromo ? "flip" : ""} />
+                  </button>
+                  {showPromo && (
+                    <div className="sg-subrows">
+                      <SettingRow
+                        title={t("显示节目的 YouTube 订阅按钮")}
+                        control={<Switch checked={settings.youtubePromo} label={t("显示节目的 YouTube 订阅按钮")} onChange={(v) => void saveSettings({ youtubePromo: v })} />}
+                      />
+                      <SettingRow
+                        title={t("在发现页顶部推荐「词元之外」")}
+                        disabled={!settings.youtubePromo}
+                        control={<Switch checked={settings.youtubePromo && !settings.homeBannerHidden} disabled={!settings.youtubePromo} label={t("在发现页顶部推荐「词元之外」")} onChange={(v) => void saveSettings({ homeBannerHidden: !v })} />}
+                      />
+                      <SettingRow
+                        title={t("在侧栏显示「乔木精读」推荐")}
+                        control={<Switch checked={settings.sideCurated} label={t("在侧栏显示「乔木精读」推荐")} onChange={(v) => void saveSettings({ sideCurated: v })} />}
+                      />
+                    </div>
+                  )}
                 </div>
+              </section>
+              <section className="setup-block">
+                <p className="setup-title">{t("使用习惯与存储")}</p>
+                <div className="ls-group">
+                  <SettingRow
+                    title={t("匿名分享我生成的字幕、译文和导读")}
+                    note={t("只分享文字，帮别人省去等待。关掉后照样能用别人分享的。")}
+                    control={<Switch checked={settings.shareTranscripts} label={t("匿名分享我生成的字幕、译文和导读")} onChange={(v) => void saveSettings({ shareTranscripts: v })} />}
+                  />
+                  <button id="shortcuts-section" type="button" className="sg-fold-btn" aria-expanded={showKeys} onClick={() => setShowKeys(!showKeys)}>
+                    <Keyboard size={15} />
+                    <span>{t("快捷键")}</span>
+                    <span className="muted small">{t("{key} 随时查看", { key: kbd("⌘/") })}</span>
+                    <ChevronDown size={14} className={showKeys ? "flip" : ""} />
+                  </button>
+                  {showKeys && <div className="sg-fold-body"><ShortcutSettings /></div>}
+                  <button id="storage-section" type="button" className="sg-fold-btn" aria-expanded={showStorage} onClick={() => setShowStorage(!showStorage)}>
+                    <HardDrive size={15} />
+                    <span>{t("存储空间")}</span>
+                    <StorageTotal rev={storageRev} />
+                    <ChevronDown size={14} className={showStorage ? "flip" : ""} />
+                  </button>
+                  {showStorage && <div className="sg-fold-body"><Storage onAsr={() => setSection("subtitles")} onTts={() => setSection("tts")} onChanged={() => setStorageRev((n) => n + 1)} /></div>}
+                </div>
+              </section>
+            </>
+          )}
+          {section === "sync" && (
+            <>
+              <section className="setup-block">
+                <p className="setup-title">{t("订阅迁移")}</p>
+                <div className="ls-group">
+                  <SettingRow
+                    title={t("导入与导出订阅")}
+                    note={t("从其他播客客户端导入，或导出为 OPML 备份。")}
+                    control={
+                      <div className="row-actions">
+                        <button className="btn sm" onClick={() => { set({ addOpen: true, addTab: "import" }); }}>{t("导入订阅…")}</button>
+                        <button className="btn sm" onClick={async () => { try { const path = await api.exportOpml(); notify(t("已导出到「下载」：{name}", { name: path.split(/[\\/]/).pop() ?? "" })); void revealItemInDir(path).catch(() => {}); } catch (e) { notify(errorText(e)); } }}>{t("导出 OPML")}</button>
+                      </div>
+                    }
+                  />
+                </div>
+              </section>
+              <section className="setup-block sync-standalone">
                 <SyncSettings />
               </section>
+            </>
+          )}
+          {section === "advanced" && (
+            <>
               <section className="setup-block">
-                <p className="setup-title">{t("网络")}</p>
-                <label><span>{t("代理")}</span>
-                  <div className="key-row">
-                    <input {...NO_AUTO} value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder={t("留空就用系统代理")} />
-                    <button className="btn sm" onClick={async () => { try { const changed = proxy.trim() !== (settings.proxy ?? "").trim(); await saveSettings({ proxy }); notify(changed ? t("代理已保存。视频播放器重启 SubCast 后使用新代理") : t("代理已保存")); } catch (e) { notify(errorText(e)); } }}>{t("保存")}</button>
-                  </div>
-                </label>
-                <NetworkCheck />
-                <YouTubeAccount />
-                <label><span>{t("YouTube 要求验证时")}</span>
-                  <select value={settings.ytCookiesBrowser ?? ""} onChange={(e) => void saveSettings({ ytCookiesBrowser: e.target.value })}>
-                    <option value="">{t("用 SubCast 里登录的账号，没登录就问我")}</option>
-                    {(IS_MAC ? ["chrome", "safari", "edge", "firefox", "brave"] : ["chrome", "edge", "firefox", "brave"]).map((b) => <option key={b} value={b}>{t("借用 {name} 的 YouTube 登录", { name: b[0].toUpperCase() + b.slice(1) })}</option>)}
-                  </select>
-                </label>
+                <p className="setup-title">{t("网络与代理")}</p>
+                <div className="ls-group">
+                  <SettingRow
+                    title={t("代理")}
+                    control={
+                      <div className="key-row sg-proxy">
+                        <input {...NO_AUTO} aria-label={t("代理")} value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder={t("留空就用系统代理")} />
+                        <button className="btn sm" onClick={async () => { try { const changed = proxy.trim() !== (settings.proxy ?? "").trim(); await saveSettings({ proxy }); notify(changed ? t("代理已保存。视频播放器重启 SubCast 后使用新代理") : t("代理已保存")); } catch (e) { notify(errorText(e)); } }}>{t("保存")}</button>
+                      </div>
+                    }
+                  />
+                  <div className="ls-row sg-block-row"><NetworkCheck /></div>
+                </div>
+              </section>
+              <section className="setup-block">
+                <p className="setup-title">{t("YouTube 账号与验证")}</p>
+                <div className="ls-group">
+                  <div className="ls-row sg-block-row"><YouTubeAccount /></div>
+                  <SettingRow
+                    title={t("YouTube 要求验证时")}
+                    control={
+                      <select className="sg-select sg-select-wide" aria-label={t("YouTube 要求验证时")} value={settings.ytCookiesBrowser ?? ""} onChange={(e) => void saveSettings({ ytCookiesBrowser: e.target.value })}>
+                        <option value="">{t("用 SubCast 里登录的账号，没登录就问我")}</option>
+                        {(IS_MAC ? ["chrome", "safari", "edge", "firefox", "brave"] : ["chrome", "edge", "firefox", "brave"]).map((b) => <option key={b} value={b}>{t("借用 {name} 的 YouTube 登录", { name: b[0].toUpperCase() + b.slice(1) })}</option>)}
+                      </select>
+                    }
+                  />
+                </div>
               </section>
               <section className="setup-block" id="agent-connect">
                 <p className="setup-title">{t("让 AI 助手调用 SubCast")}</p>
-                <AgentConnectSettings />
-              </section>
-              <section className="setup-block">
-                <p className="setup-title">{t("共享")}</p>
-                <label className="check"><input type="checkbox" checked={settings.shareTranscripts} onChange={(e) => saveSettings({ shareTranscripts: e.target.checked })} /> {t("匿名分享我生成的字幕、译文和导读")}</label>
-                <p className="muted small">{t("只分享文字，帮别人省去等待。关掉后照样能用别人分享的。")}</p>
-              </section>
-              <section className="setup-block">
-                <button id="shortcuts-section" className="setting-row" aria-expanded={showKeys} onClick={() => setShowKeys(!showKeys)}><Keyboard size={15} /> <span>{t("快捷键")}</span><span className="muted small">{t("{key} 随时查看", { key: kbd("⌘/") })}</span><ChevronDown size={14} className={showKeys ? "flip" : ""} /></button>
-                {showKeys && <ShortcutSettings />}
-                <button id="storage-section" className="setting-row" aria-expanded={showStorage} onClick={() => setShowStorage(!showStorage)}><HardDrive size={15} /> <span>{t("存储")}</span><StorageTotal rev={storageRev} /><ChevronDown size={14} className={showStorage ? "flip" : ""} /></button>
-                {showStorage && <Storage onAsr={() => setSection("subtitles")} onTts={() => setSection("tts")} onChanged={() => setStorageRev((n) => n + 1)} />}
-                <button className="setting-row" aria-expanded={showCli} onClick={() => setShowCli(!showCli)}><Terminal size={15} /> <span>{t("命令行工具（CLI）")}</span><span className="muted small">subcast</span><ChevronDown size={14} className={showCli ? "flip" : ""} /></button>
-                {showCli && <CliSettings />}
+                <div className="ls-group sg-pad"><AgentConnectSettings /></div>
+                <div className="ls-group">
+                  <button type="button" className="sg-fold-btn" aria-expanded={showCli} onClick={() => setShowCli(!showCli)}>
+                    <Terminal size={15} />
+                    <span>{t("命令行工具（CLI）")}</span>
+                    <span className="muted small">subcast</span>
+                    <ChevronDown size={14} className={showCli ? "flip" : ""} />
+                  </button>
+                  {showCli && <div className="sg-fold-body"><CliSettings /></div>}
+                </div>
               </section>
             </>
           )}
@@ -343,8 +485,8 @@ function UpdateStatus() {
   const { phase, version, progress, error } = useUpdate();
   const { settings, saveSettings } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings })));
   const line = phase === "latest" ? <p className="ok-text small">{t("已经是最新版本")}</p>
-    : phase === "available" ? <p className="small">{t("SubCast {version} 可以更新了", { version: version ?? "" })}</p>
-    : phase === "ready" ? <p className="small">{t("SubCast {version} 已下载好，重启即可完成更新", { version: version ?? "" })}</p>
+    : phase === "available" ? <p className="small">{t("SubCast {version} 可以更新了", { version: version ?? "" })} <button type="button" className="link-btn" onClick={() => useStore.getState().openChangelog()}>{t("看看新版改了什么")}</button></p>
+    : phase === "ready" ? <p className="small">{t("SubCast {version} 已下载好，重启即可完成更新", { version: version ?? "" })} <button type="button" className="link-btn" onClick={() => useStore.getState().openChangelog()}>{t("看看新版改了什么")}</button></p>
     : phase === "downloading" ? <p className="muted small">{progress == null ? t("正在下载新版本…") : t("正在下载新版本 {pct}%", { pct: Math.round(progress * 100) })}</p>
     : phase === "error" ? <p className="error-text small">{t("检查更新失败：{error}", { error: error ?? "" })} <button className="link-btn" onClick={() => void openUrl(DOWNLOAD_PAGE)}>{t("去官网下载")}</button></p>
     : null;
@@ -359,14 +501,15 @@ function UpdateStatus() {
 const REPO = "https://github.com/joeseesun/subcast";
 /** "占用 1.9 GB" for the 通用 page's storage row. */
 /** Highlights and clip-making: on for people who make clips, out of the way for the rest. */
-function ClipToolsToggle() {
+function ClipToolsRow() {
   const on = useClipTools();
   const saveSettings = useStore((s) => s.saveSettings);
   return (
-    <>
-      <label className="check"><input type="checkbox" checked={on} onChange={(e) => void saveSettings({ clipTools: e.target.checked })} /> {t("显示高光与剪视频功能")}</label>
-      <p className="muted small check-note">{t("字幕旁的「高光」、进度条上的高光标记、选中文字和 AI 回答里的「剪视频」。")}</p>
-    </>
+    <SettingRow
+      title={t("显示高光与剪视频功能")}
+      note={t("字幕旁的「高光」、进度条上的高光标记、选中文字和 AI 回答里的「剪视频」。")}
+      control={<Switch checked={on} label={t("显示高光与剪视频功能")} onChange={(v) => void saveSettings({ clipTools: v })} />}
+    />
   );
 }
 
@@ -572,13 +715,15 @@ function About() {
       <div className="about-top">
         <img src={logoUrl} alt="" />
         <div className="about-meta">
-          <p className="about-name">SubCast <span className="about-ver">{t("版本 {version}", { version })}{uiBuild ? ` · ${t("界面更新 {n}", { n: uiBuild })}` : ""}</span></p>
+          <p className="about-name">SubCast <button type="button" className="about-ver about-ver-btn" title={t("查看更新日志")} onClick={() => useStore.getState().openChangelog()}>{t("版本 {version}", { version })}{uiBuild ? ` · ${t("界面更新 {n}", { n: uiBuild })}` : ""}</button></p>
           <p className="muted small">{t("海外好播客，配上中文字幕、精读与 AI 问答。")}</p>
           <UpdateStatus />
         </div>
       </div>
       <div className="row-actions">
         <UpdateButton />
+        <button className="btn sm" onClick={() => useStore.getState().openChangelog()}><History size={13} /> {t("更新日志")}</button>
+        <button className="btn sm" onClick={() => useStore.getState().openIntro()}><Play size={13} /> {t("重看介绍")}</button>
         <button className="btn sm" onClick={() => openUrl(`${REPO}/issues/new`)}><MessageCircle size={13} /> {t("反馈问题")}</button>
         <button className="btn sm" onClick={() => openUrl(`${REPO}#readme`)}><BookOpen size={13} /> {t("使用说明")}</button>
         <button className="btn sm" onClick={() => openUrl(REPO)}><Github size={13} /> {t("源代码")}</button>

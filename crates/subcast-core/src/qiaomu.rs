@@ -73,7 +73,7 @@ pub fn set_upstream_overrides(v: &serde_json::Value) {
     *UPSTREAM_OVERRIDES.write().unwrap() = map;
 }
 
-/// Official upstream feed/show URL for each static `*.qiaomu.ai` site so new episodes appear immediately.
+/// Official upstream feed/show URL for each curated site so new episodes appear immediately.
 fn builtin_upstream(id: &str) -> Option<&'static str> {
     Some(match id {
         "lex" => "https://lexfridman.com/feed/podcast/",
@@ -90,15 +90,26 @@ fn builtin_upstream(id: &str) -> Option<&'static str> {
         "35huan" => "https://www.xiaoyuzhoufm.com/podcast/5e280fab418a84a0461faa3c",
         "zhixing" => "https://www.xiaoyuzhoufm.com/podcast/6013f9f58e2f7ee375cf4216",
         "mianji" => "https://www.xiaoyuzhoufm.com/podcast/6388760f22567e8ea6ad070f",
+        "nexttoken" => "https://www.xiaoyuzhoufm.com/podcast/6a9956fafbb9512fc83ddbb5",
+        "bannatie" => "https://www.xiaoyuzhoufm.com/podcast/62382c1103bea1ebfffa1c00",
+        "latentspace" => "https://podcast.latent.space/feed.xml",
         _ => return None,
     })
+}
+
+fn upstream_disabled(id: &str) -> bool {
+    UPSTREAM_OVERRIDES
+        .read()
+        .unwrap()
+        .get(id)
+        .is_some_and(|o| o.is_empty() || o.eq_ignore_ascii_case("none"))
 }
 
 fn upstream_for(id: &str) -> Option<String> {
     if let Some(o) = UPSTREAM_OVERRIDES.read().unwrap().get(id) {
         return (!o.is_empty() && !o.eq_ignore_ascii_case("none")).then(|| o.clone());
     }
-    builtin_upstream(id).map(String::from)
+    builtin_upstream(id).or_else(|| original_feed(id)).map(String::from)
 }
 
 /// Static sites that also have a live mirror on `rss.qiaomu.ai` (which may finish its AI rewrite earlier).
@@ -408,7 +419,12 @@ pub async fn channel(id: &str) -> Result<Channel> {
     }).collect();
     let rss_rewrites = merge_upstream(&show_id, &mut episodes, upstream_eps, &rss_hints, &mut zh_titles);
     // Episodes the site has no video for (the Chinese shows, mostly) get one from the show's YouTube channel.
-    let videos_checked = crate::curated_video::fill(id, &show.title, &mut episodes).await;
+    let videos_checked = tokio::time::timeout(
+        Duration::from_secs(12),
+        crate::curated_video::fill(id, &show.title, &mut episodes),
+    )
+    .await
+    .unwrap_or(false);
     Ok(Channel { show, episodes, zh_titles, videos_checked, rss_rewrites })
 }
 
@@ -536,6 +552,28 @@ pub fn find_audio<'a>(pool: &'a [Borrowable], title: &str, published: Option<i64
     best(pool.iter().collect()).filter(|(s, _)| *s >= 0.8).map(|(_, b)| b)
 }
 
+async fn fetch_feed_borrow_and_eps(feed: &str) -> (Vec<Borrowable>, Vec<Episode>) {
+    let Ok(Ok(xml)) = tokio::time::timeout(Duration::from_secs(12), net::get_text(feed)).await else {
+        return (vec![], vec![]);
+    };
+    let Ok((_, eps)) = crate::feeds::parse_feed_limit(&xml, feed, usize::MAX) else {
+        return (vec![], vec![]);
+    };
+    let borrow = eps
+        .iter()
+        .filter_map(|e| {
+            Some(Borrowable {
+                audio: e.audio_url.clone()?,
+                title: e.title.clone(),
+                published: e.published,
+                duration: e.duration,
+            })
+        })
+        .collect();
+    let recent = eps.into_iter().take(crate::feeds::MAX_EPISODES).collect();
+    (borrow, recent)
+}
+
 /// Podscribe episodes have transcripts but no audio: borrow it from the show's own feed, its whole archive included.
 pub async fn borrowable(id: &str, show_name: &str) -> Vec<Borrowable> {
     let feed = match original_feed(id) {
@@ -574,7 +612,10 @@ fn dedupe_episodes(eps: Vec<Episode>) -> Vec<Episode> {
 
 pub async fn rss_channel(id: &str) -> Result<Channel> {
     let podscribe = id.starts_with("podscribe-");
-    // Everything independent runs at once: the channel list, the entry pages, the original feed (podscribe audio)
+    let configured_upstream = upstream_for(id);
+    let orig_feed = original_feed(id);
+    let same_podscribe_feed = podscribe && orig_feed.is_some() && configured_upstream.as_deref() == orig_feed;
+    // Everything independent runs at once: the channel list, the entry pages, the original feed / upstream feed,
     // and the YouTube uploads. Sequentially this took 5–10 s on the larger channels.
     let meta_f = async {
         let sources = net::get_json(&format!("{RSS}/api/sources")).await?;
@@ -593,13 +634,31 @@ pub async fn rss_channel(id: &str) -> Result<Channel> {
         }
         Ok::<_, anyhow::Error>(entries)
     };
-    let borrow_f = async { if podscribe && original_feed(id).is_some() { borrowable(id, "").await } else { vec![] } };
+    let borrow_and_up_f = async {
+        if same_podscribe_feed {
+            fetch_feed_borrow_and_eps(orig_feed.unwrap()).await
+        } else {
+            let b_f = async { if podscribe && orig_feed.is_some() { borrowable(id, "").await } else { vec![] } };
+            let u_f = async {
+                match &configured_upstream {
+                    Some(u) => fetch_upstream_episodes(u).await,
+                    None => vec![],
+                }
+            };
+            tokio::join!(b_f, u_f)
+        }
+    };
     let yt_f = async { match youtube_channel(id) { Some(ch) => youtube_videos(ch).await, None => vec![] } };
-    let (meta, entries, mut borrowed, yt) = tokio::join!(meta_f, pages_f, borrow_f, yt_f);
+    let (meta, entries, (mut borrowed, mut upstream_eps), yt) = tokio::join!(meta_f, pages_f, borrow_and_up_f, yt_f);
     let (meta, entries) = (meta?, entries?);
+    if configured_upstream.is_none() && !upstream_disabled(id) {
+        if let Some(site_url) = meta["siteUrl"].as_str().filter(|u| u.contains("xiaoyuzhoufm.com/podcast/")) {
+            upstream_eps = fetch_upstream_episodes(site_url).await;
+        }
+    }
     let name = meta["name"].as_str().unwrap_or(id).replace(" · 文稿", "");
-    if entries.is_empty() { return Err(anyhow!("这个频道还没有节目")); }
-    if podscribe && original_feed(id).is_none() { borrowed = borrowable(id, &name).await; }
+    if entries.is_empty() && upstream_eps.is_empty() { return Err(anyhow!("这个频道还没有节目")); }
+    if podscribe && orig_feed.is_none() { borrowed = borrowable(id, &name).await; }
     let feed = rss_feed_url(id);
     let show_id = short_hash(&feed, 16);
     let mut zh_titles = vec![];
@@ -634,6 +693,21 @@ pub async fn rss_channel(id: &str) -> Result<Channel> {
         })
     }).collect();
     let mut episodes = dedupe_episodes(episodes);
+    if !upstream_eps.is_empty() {
+        let _ = merge_upstream(&show_id, &mut episodes, upstream_eps, &[], &mut zh_titles);
+        for ep in &mut episodes {
+            if ep.video_id.is_none() {
+                ep.video_id = episode_num(&ep.title)
+                    .and_then(|n| yt.iter().find(|v| v.num == Some(n)))
+                    .map(|v| v.id.clone());
+                if ep.cover.is_none() {
+                    if let Some(v) = &ep.video_id {
+                        ep.cover = Some(format!("https://i.ytimg.com/vi/{v}/hqdefault.jpg"));
+                    }
+                }
+            }
+        }
+    }
     let show = Show {
         id: show_id,
         kind: "qiaomu".into(),
@@ -646,7 +720,12 @@ pub async fn rss_channel(id: &str) -> Result<Channel> {
         updated_at: now_ms(),
         unplayed: 0,
     };
-    let videos_checked = crate::curated_video::fill(id, &show.title, &mut episodes).await;
+    let videos_checked = tokio::time::timeout(
+        Duration::from_secs(12),
+        crate::curated_video::fill(id, &show.title, &mut episodes),
+    )
+    .await
+    .unwrap_or(false);
     Ok(Channel { show, episodes, zh_titles, videos_checked, rss_rewrites: vec![] })
 }
 
@@ -929,6 +1008,75 @@ mod tests {
         assert_eq!(out[0].id, "b");
         assert!(out[0].deep);
         assert_eq!(out[0].audio_url.as_deref(), Some("https://cdn.example/190.mp3"));
+    }
+
+    #[test]
+    fn upstream_for_rss_sources_and_overrides() {
+        assert_eq!(
+            upstream_for("nexttoken").as_deref(),
+            Some("https://www.xiaoyuzhoufm.com/podcast/6a9956fafbb9512fc83ddbb5")
+        );
+        assert_eq!(
+            upstream_for("bannatie").as_deref(),
+            Some("https://www.xiaoyuzhoufm.com/podcast/62382c1103bea1ebfffa1c00")
+        );
+        assert_eq!(
+            upstream_for("latentspace").as_deref(),
+            Some("https://podcast.latent.space/feed.xml")
+        );
+        assert_eq!(
+            upstream_for("podscribe-acquired").as_deref(),
+            Some("https://feeds.transistor.fm/acquired")
+        );
+        set_upstream_overrides(&serde_json::json!({ "nexttoken": "none" }));
+        assert_eq!(upstream_for("nexttoken"), None);
+        assert!(upstream_disabled("nexttoken"));
+        set_upstream_overrides(&serde_json::json!({}));
+    }
+
+    #[test]
+    fn merge_upstream_for_rss_channel_prepends_new_and_backfills_duration() {
+        let mut rss_eps = vec![Episode {
+            id: "rss-11".into(),
+            show_id: "sh-nt".into(),
+            guid: "entry-11".into(),
+            title: "#011 Gemini 4 王者归来".into(),
+            published: Some(100 * D),
+            audio_url: Some("https://cdn.example/11.m4a".into()),
+            transcript_type: Some("qiaomu-rss".into()),
+            deep: true,
+            ..Default::default()
+        }];
+        let upstream_eps = vec![
+            Episode {
+                id: "xyz-12".into(),
+                show_id: "sh-nt".into(),
+                guid: "6b0c596e".into(),
+                title: "#012 黎曼猜想与文明升维".into(),
+                published: Some(107 * D),
+                audio_url: Some("https://cdn.example/12.m4a".into()),
+                duration: Some(5400.0),
+                ..Default::default()
+            },
+            Episode {
+                id: "xyz-11".into(),
+                show_id: "sh-nt".into(),
+                guid: "6b00a07b".into(),
+                title: "#011 Gemini 4 王者归来".into(),
+                published: Some(100 * D),
+                audio_url: Some("https://cdn.example/11.m4a".into()),
+                duration: Some(4800.0),
+                ..Default::default()
+            },
+        ];
+        let mut zh_titles = vec![];
+        merge_upstream("sh-nt", &mut rss_eps, upstream_eps, &[], &mut zh_titles);
+        assert_eq!(rss_eps.len(), 2);
+        assert_eq!(rss_eps[0].guid, "upstream:6b0c596e");
+        assert!(!rss_eps[0].deep);
+        assert_eq!(rss_eps[0].duration, Some(5400.0));
+        assert_eq!(rss_eps[1].guid, "entry-11");
+        assert_eq!(rss_eps[1].duration, Some(4800.0));
     }
 
     #[tokio::test]

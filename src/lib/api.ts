@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { tr } from "./i18n";
+import { lang as uiLang, tr } from "./i18n";
 import type { Aligned, TimeMap } from "./timemap";
 
 /** A match inside one show: which part of the episode matched, a few words around it, and for subtitles the time. */
@@ -145,6 +145,7 @@ export const api = {
   recentEpisodes: () => invoke<Episode[]>("recent_episodes"),
   getEpisode: (id: string) => invoke<Episode | null>("get_episode", { id }),
   removeShow: (id: string, keepEpisodeId?: string) => invoke<void>("remove_show", { id, keepEpisodeId }),
+  removeEpisode: (id: string) => invoke<boolean>("remove_episode", { id }),
   setProgress: (id: string, seconds: number) => invoke<void>("set_progress", { id, seconds }),
   setWatched: (id: string, watched: "done" | "unseen" | null) => invoke<void>("set_watched", { id, watched }),
   markShowWatched: (showId: string) => invoke<number>("mark_show_watched", { showId }),
@@ -152,7 +153,7 @@ export const api = {
   searchPodcasts: (term: string, country?: string) => invoke<SearchResult[]>("search_podcasts", { term, country }),
   youtubeChannelFeed: (videoId: string) => invoke<string>("youtube_channel_feed", { videoId }),
   loadTranscript: (episodeId: string) => invoke<Transcript | null>("load_transcript", { episodeId }),
-  fetchOfficialTranscript: (episodeId: string) => invoke<Transcript | null>("fetch_official_transcript", { episodeId }),
+  fetchOfficialTranscript: (episodeId: string, lang = uiLang()) => invoke<Transcript | null>("fetch_official_transcript", { episodeId, lang }),
   transcribe: (episodeId: string, model: string, language: string, cloud?: CloudAsr) => invoke<Transcript>("transcribe", { episodeId, model, language, cloud: cloud ?? null }),
   /** Transcribes the episode's link on Get笔记's servers (needs the `getnote` CLI installed and logged in). */
   getnoteTranscribe: (episodeId: string, force = false) => invoke<Transcript>("getnote_transcribe", { episodeId, force }),
@@ -160,12 +161,12 @@ export const api = {
   asrModels: () => invoke<ModelInfo[]>("asr_models"),
   logListen: (episodeId: string, showId: string, seconds: number, translated: boolean) => invoke<void>("log_listen", { episodeId, showId, seconds, translated }),
   listeningStats: (since: string) => invoke<ListenRow[]>("listening_stats", { since }),
-  sharedTranscript: (episodeId: string) => invoke<Transcript | null>("shared_transcript", { episodeId }),
+  sharedTranscript: (episodeId: string, lang = uiLang()) => invoke<Transcript | null>("shared_transcript", { episodeId, lang }),
   /** The ids (of these) the shared library has subtitles for. */
-  sharedExists: (episodeIds: string[]) => invoke<string[]>("shared_exists", { episodeIds }),
+  sharedExists: (episodeIds: string[], lang = uiLang()) => invoke<string[]>("shared_exists", { episodeIds, lang }),
   /** A 导读 someone shared (saved as this episode's own when found). */
-  sharedGuide: (episodeId: string) => invoke<string | null>("shared_guide", { episodeId }),
-  shareGuide: (episodeId: string, text: string, model: string) => invoke<string>("share_guide", { episodeId, text, model }),
+  sharedGuide: (episodeId: string, lang = uiLang()) => invoke<string | null>("shared_guide", { episodeId, lang }),
+  shareGuide: (episodeId: string, text: string, model: string, lang = uiLang()) => invoke<string>("share_guide", { episodeId, text, model, lang }),
   asrElsewhere: () => invoke<{ app: string; format: string }[]>("asr_elsewhere"),
   rescanModels: () => invoke<void>("rescan_models"),
   downloadModel: (id: string, mirrorFirst: boolean) => invoke<void>("download_model", { id, mirrorFirst }),
@@ -202,7 +203,7 @@ export const api = {
   networkCheck: () => invoke<{ checks: NetCheck[]; webviewProxy: string }>("network_check"),
   youtubeStream: (videoId: string, mode: "native-hls" | "proxy-hls" | "mp4", fresh = false) => invoke<{ url: string; kind: "hls" | "mp4"; duration?: number | null }>("youtube_stream", { videoId, mode, fresh }),
   uiReady: () => invoke<{ shell: string; build: number | null }>("ui_ready"),
-  shareTranslation: (episodeId: string, engine: string, model: string) => invoke<string>("share_translation", { episodeId, engine, model }),
+  shareTranslation: (episodeId: string, engine: string, model: string, lang = uiLang()) => invoke<string>("share_translation", { episodeId, engine, model, lang }),
   exportOpml: () => invoke<string>("export_opml"),
   uiCheck: () => invoke<string>("ui_check"),
   refreshConfig: () => invoke<void>("refresh_config"),
@@ -219,7 +220,7 @@ export const api = {
   shadowHear: (model: string, language: string) => invoke<string>("shadow_hear", { model, language }),
   openMicSettings: () => invoke<void>("open_mic_settings"),
   youtubeTracks: (episodeId: string) => invoke<{ language: string; auto: boolean }[]>("youtube_tracks", { episodeId }),
-  useYoutubeTrack: (episodeId: string, language: string, auto: boolean) => invoke<Transcript>("use_youtube_track", { episodeId, language, auto }),
+  useYoutubeTrack: (episodeId: string, language: string, auto: boolean, lang = uiLang()) => invoke<Transcript>("use_youtube_track", { episodeId, language, auto, lang }),
   translateTexts: (texts: string[], target = "zh-CN") => invoke<string[]>("translate_texts", { texts, target }),
   downloadEpisode: (episodeId: string) => invoke<Saved>("download_episode", { episodeId }),
   listDownloads: () => invoke<Saved[]>("list_downloads"),

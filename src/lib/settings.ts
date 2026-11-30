@@ -2,6 +2,15 @@ import { api, type CloudAsr, type Provider, type TtsRequest } from "./api";
 import { t, tk, type LangSetting } from "./i18n";
 
 export type TtsProtocol = TtsRequest["protocol"];
+export type ThemeSetting = "auto" | "light" | "dark";
+export type SubtitleOrder = "zh-first" | "orig-first";
+export type LaunchTipFeature = "searchSubscribe" | "bilingualSub" | "aiQa" | "saveWord" | "exportClip";
+export interface LaunchTipsState {
+  index: number;
+  used: LaunchTipFeature[];
+  dismissed: number;
+  lastIntroDay?: string;
+}
 export interface SyncSettings {
   icloudEnabled: boolean;
   icloudDir: string;
@@ -54,6 +63,8 @@ export interface Settings {
   ytCookiesBrowser?: string;
   /** Shortcuts the listener changed (Settings › 快捷键); the rest use the defaults in lib/shortcuts.ts. */
   /** Reading: subtitle size step, font, video subtitle look, Q&A text size, the next line on audio, skips, auto-next. */
+  theme?: ThemeSetting;
+  subtitleOrder?: SubtitleOrder;
   subtitleSize?: "s" | "m" | "l" | "xl";
   subtitleFont?: "system" | "serif" | "kai" | "sans";
   subtitleLook?: "box" | "outline";
@@ -144,6 +155,12 @@ export interface Settings {
   shareTranscripts: boolean;
   /** Cross-device sync via iCloud Drive and/or WebDAV. */
   sync: SyncSettings;
+  /** First-install intro trailer viewed or skipped (existing onboarded users default to true). */
+  introSeen?: boolean;
+  /** Last opened app version, used to trigger one-time post-upgrade changelog card. */
+  lastSeenVersion?: string;
+  /** Rotation and usage state for per-launch micro-tips. */
+  launchTips?: LaunchTipsState;
 }
 
 export type LearnLevel = "cet4" | "cet6" | "ky" | "ielts";
@@ -441,6 +458,8 @@ export const DEFAULTS: Settings = {
   autoTranslate: true,
   translateQuality: "fast",
   useShowNotes: true,
+  theme: "auto",
+  subtitleOrder: "zh-first",
   subtitleMode: "bilingual",
   playbackRate: 1,
   asrEngine: "local",
@@ -473,6 +492,8 @@ export const DEFAULTS: Settings = {
   learnAsked: false,
   shareTranscripts: true,
   sync: { ...DEFAULT_SYNC },
+  introSeen: false,
+  launchTips: { index: 0, used: [], dismissed: 0 },
 };
 
 export async function loadSettings(): Promise<Settings> {
@@ -507,7 +528,14 @@ export async function loadSettings(): Promise<Settings> {
   }
   if (!ttsServices[ttsEngine]) ttsEngine = "system";
   const sync: SyncSettings = { ...DEFAULT_SYNC, ...(raw.sync ?? {}) };
-  return migrate({ ...DEFAULTS, ...raw, providers, cloudAsr, ttsEngine, ttsServices, sync });
+  const launchTips: LaunchTipsState = {
+    index: raw.launchTips?.index ?? 0,
+    used: Array.isArray(raw.launchTips?.used) ? raw.launchTips.used : [],
+    dismissed: raw.launchTips?.dismissed ?? 0,
+    ...(raw.launchTips?.lastIntroDay ? { lastIntroDay: raw.launchTips.lastIntroDay } : {}),
+  };
+  const introSeen = raw.introSeen ?? (raw.onboarded === true);
+  return migrate({ ...DEFAULTS, ...raw, providers, cloudAsr, ttsEngine, ttsServices, sync, launchTips, introSeen });
 }
 
 export type SubtitleMode = "bilingual" | "original" | "translation" | "off";

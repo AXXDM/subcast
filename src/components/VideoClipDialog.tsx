@@ -9,6 +9,7 @@ import { api, errorText, rawErrorText, type Episode, type RenderVideoClipResult,
 import { ask } from "../lib/confirm";
 import { clock } from "../lib/format";
 import { buildPlatformPost, polishClipCopy, saveClipCopy, type HighlightClip, type PostPlatform } from "../lib/highlights";
+import { recordFeatureUsed } from "../lib/launchTips";
 import { kbd, t, tk, tr, tx, useLang } from "../lib/i18n";
 import { llmReady, useJobs } from "../lib/jobs";
 import { showName } from "../lib/picks";
@@ -153,6 +154,7 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
   const zhTarget = uiLang === "zh-TW" ? "zh-TW" : "zh-CN";
   const { ep, segments, zh, clip } = target;
   const { notify, openSettings } = useStore(useShallow((s) => ({ notify: s.notify, openSettings: s.openSettings })));
+  const subOrder = useStore((s) => s.settings.subtitleOrder ?? "zh-first");
   const liveZh = useJobs((s) => s.translations[ep.id]?.items);
   const initialForeign = useMemo(() => {
     const s = Math.max(0, Math.min(segments.length - 1, clip.startIdx));
@@ -431,7 +433,8 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
     watermark,
     liftForBurnedSub: liftBurned,
     subScale,
-  }), [geo, cardBg, subStyle, subLang, showTitle, title, showSource, showDisplay, ep.title, brandText, watermark, liftBurned, subScale]);
+    subOrder,
+  }), [geo, cardBg, subStyle, subLang, showTitle, title, showSource, showDisplay, ep.title, brandText, watermark, liftBurned, subScale, subOrder]);
 
   const staticOverlayUrl = useMemo(() => {
     const c = renderStaticOverlay(visualConfig);
@@ -817,6 +820,7 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
       });
       const elapsedSec = Math.max(0.1, (performance.now() - startedAt) / 1000);
       setExported({ ...result, elapsedSec });
+      recordFeatureUsed("exportClip");
       noteExport({
         path: result.videoPath, episodeId: ep.id, episodeTitle: ep.title,
         title: title.trim() || (segments[startIdx]?.text ?? "").slice(0, 40),
@@ -1637,15 +1641,15 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
               <FolderOpen size={13} /> {t("在文件夹中显示")}
             </button>
             <button type="button" className="btn ghost sm" onClick={() => void copyCurrentPost()}>
-              {copiedFlag === "post" ? <><Check size={13} /> {t("已复制")}</> : <><Copy size={13} /> {t("复制文案")}</>}
+              {copiedFlag === "post" ? <><Check size={13} className="copy-check-svg" /> {t("已复制")}</> : <><Copy size={13} /> {t("复制文案")}</>}
             </button>
             <button type="button" className="btn ghost sm" onClick={() => void copyCoverImage()}>
-              {copiedFlag === "cover" ? <><Check size={13} /> {t("已复制")}</> : <><ImageIcon size={13} /> {t("复制封面")}</>}
+              {copiedFlag === "cover" ? <><Check size={13} className="copy-check-svg" /> {t("已复制")}</> : <><ImageIcon size={13} /> {t("复制封面")}</>}
             </button>
           </div>
         ) : (
           <button type="button" className="btn ghost" onClick={() => void copyCurrentPost()}>
-            {copiedFlag === "post" ? <><Check size={14} /> {t("已复制")}</> : <><Copy size={14} /> {t("复制发布文案")}</>}
+            {copiedFlag === "post" ? <><Check size={14} className="copy-check-svg" /> {t("已复制")}</> : <><Copy size={14} /> {t("复制发布文案")}</>}
           </button>
         )}
         <span className="spacer" />

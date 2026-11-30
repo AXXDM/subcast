@@ -4,7 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, ChevronDown, Loader2, RefreshCw, Settings2, Square, SquarePen } from "lucide-react";
 import { api, errorText, rawErrorText, type ChatMessage, type Episode } from "../lib/api";
 import { askEpisode, summaryPrompt, transcriptForModel } from "../lib/ai";
-import { t, tk } from "../lib/i18n";
+import { recordFeatureUsed } from "../lib/launchTips";
+import { t, tk, useLang } from "../lib/i18n";
 import { quickPrompts } from "../lib/settings";
 import { ChatPrefsDialog, ModelPicker, PromptMenu, promptIcon, shortModel } from "./ChatTools";
 import { llmReady, useJobs } from "../lib/jobs";
@@ -170,6 +171,7 @@ export function ChatPanel({ ep }: { ep: Episode }) {
 
   const ask = async (history: ChatMessage[]) => {
     try { await check(); } catch (e) { setSetupError(errorText(e)); return; }
+    recordFeatureUsed("aiQa");
     setSetupError(null);
     const model = `${t(provider!.name)} · ${shortModel(provider!.model)}`;
     save(history);
@@ -343,20 +345,38 @@ export function SummaryPanel({ ep }: { ep: Episode }) {
   const error = job?.error ?? null;
   const needsSetup = !!job?.needsSetup;
   const checking = !!job?.checking;
+  const uiLang = useLang((s) => s.lang);
 
   useEffect(() => {
     if (useGuides.getState()[ep.id]?.streaming != null) return;
     void (async () => {
-      const [v, from, model] = await Promise.all([api.getBlob(ep.id, "summary"), api.getBlob(ep.id, "summary-from"), api.getBlob(ep.id, "summary-model")]);
+      const [v, from, model, savedLang] = await Promise.all([
+        api.getBlob(ep.id, "summary"),
+        api.getBlob(ep.id, "summary-from"),
+        api.getBlob(ep.id, "summary-model"),
+        api.getBlob(ep.id, "summary-lang"),
+      ]);
       if (useGuides.getState()[ep.id]?.streaming != null) return;
-      if (v) { putGuide(ep.id, { summary: v, shared: from === "shared", model: model || undefined }); return; }
+      const TC_HINT = /[這為們會時說對學機產經實現點從進過還邊開關體業動問題應該與並將讓給]/g; // i18n-ignore
+      const SC_HINT = /[这为们会时说对学机产经实现点从进过还边开关体业动问题应该与并将让给]/g; // i18n-ignore
+      const legacyWrongScript = (() => {
+        if (savedLang || from !== "shared" || !v) return false;
+        const tc = v.match(TC_HINT)?.length ?? 0;
+        const sc = v.match(SC_HINT)?.length ?? 0;
+        return (uiLang === "zh-CN" && tc >= 5 && tc >= sc * 2) || (uiLang === "zh-TW" && sc >= 5 && sc >= tc * 2);
+      })();
+      const langMatches = savedLang ? savedLang === uiLang : !legacyWrongScript;
+      if (v && (from !== "shared" || langMatches)) {
+        putGuide(ep.id, { summary: v, shared: from === "shared", model: model || undefined });
+        return;
+      }
       // Someone may have shared one: checked before offering to generate (and pay for) it.
       putGuide(ep.id, { summary: null, checking: true });
-      const hit = await api.sharedGuide(ep.id).catch(() => null);
+      const hit = await api.sharedGuide(ep.id, uiLang).catch(() => null);
       if (useGuides.getState()[ep.id]?.streaming != null) return;
       putGuide(ep.id, { checking: false, ...(hit ? { summary: hit, shared: true } : {}) });
     })();
-  }, [ep.id, transcript]);
+  }, [ep.id, transcript, uiLang]);
 
   const run = async () => {
     if (useGuides.getState()[ep.id]?.streaming != null) return;
@@ -375,7 +395,8 @@ export function SummaryPanel({ ep }: { ep: Episode }) {
       await api.setBlob(ep.id, "summary", out);
       if (modelLabel) void api.setBlob(ep.id, "summary-model", modelLabel);
       void api.setBlob(ep.id, "summary-from", "local");
-      void api.shareGuide(ep.id, out, `${provider!.name} · ${provider!.model}`).catch(() => {});
+      void api.setBlob(ep.id, "summary-lang", uiLang);
+      void api.shareGuide(ep.id, out, `${provider!.name} · ${provider!.model}`, uiLang).catch(() => {});
     } catch (e) {
       if (!ctl.signal.aborted) {
         putGuide(ep.id, { error: errorText(e), needsSetup: Boolean((e as { setup?: boolean })?.setup) || /设置|API Key/.test(rawErrorText(e)) });

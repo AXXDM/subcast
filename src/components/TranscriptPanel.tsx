@@ -15,7 +15,8 @@ import { CassetteArt, FlatLineArt, NightNote, TrayArt, WaveToTextArt } from "./I
 import { bytes } from "../lib/offline";
 import { api, errorText, rawErrorText, type Episode, type ModelInfo, type Segment } from "../lib/api";
 import { clock, sizeMb } from "../lib/format";
-import { generateTranscript, llmReady, loadTranslation, needsTranslation, stopTranslation, switchYoutubeTrack, translateEpisode, useJobs } from "../lib/jobs";
+import { generateTranscript, llmReady, loadTranslation, needsTranslation, retranslateLine, stopTranslation, switchYoutubeTrack, translateEpisode, useJobs } from "../lib/jobs";
+import { untranslatedIndices } from "../lib/translationCheck";
 import { providerFor, useStore } from "../store";
 import { useClipTools } from "../lib/clipTools";
 import { ASR_SERVICES, CLOUD_ASR_MAIN, subtitleModeFor, subtitleModePatch, type Settings } from "../lib/settings";
@@ -26,6 +27,7 @@ import { ShadowBar, useShadowing } from "./Shadowing";
 import { loadHighlights, previewEpisodeRange, useHighlights, type HighlightClip } from "../lib/highlights";
 import { HighlightsPanel, useClipWarm } from "./HighlightViews";
 import { openVideoClipDialog } from "./VideoClipDialog";
+import { recordFeatureUsed } from "../lib/launchTips";
 
 const SOURCE_LABEL: Record<string, string> = { youtube: tk("YouTube 字幕"), "youtube-auto": tk("YouTube 自动字幕"), rss: tk("节目方文字稿"), whisper: tk("本机识别"), cloud: tk("云端识别"), qiaomu: tk("精读站原文 · 时间为估算"), podscribe: tk("Podscribe 文字稿") };
 
@@ -92,8 +94,8 @@ function onLineClick(e: React.MouseEvent, seek: () => void) {
   lineClick = window.setTimeout(() => { if (!window.getSelection()?.toString().trim()) seek(); }, 260);
 }
 
-const Row = memo(function Row({ seg, i, k, zh, active, playingActive, mode, pending, onSeek, query, current, marks, reading, hlClass, hl, isVideo, onHlPreview, onHlClip, registerRow }: {
-  seg: Segment; i: number; k: number; zh?: string | null; active: boolean; playingActive: boolean; mode: string; pending: boolean;
+const Row = memo(function Row({ seg, i, k, zh, active, playingActive, firstGlow, mode, origFirst, bad, retrying, onRetry, pending, onSeek, query, current, marks, reading, hlClass, hl, isVideo, onHlPreview, onHlClip, registerRow }: {
+  seg: Segment; i: number; k: number; zh?: string | null; active: boolean; playingActive: boolean; firstGlow?: boolean; mode: string; origFirst?: boolean; bad?: boolean; retrying?: boolean; onRetry?: (i: number) => void; pending: boolean;
   onSeek: (t: number, i: number) => void; query: string; current: boolean; marks: LearnMarks | null; reading?: boolean;
   /** Highlight span styling, and the clip that starts at this line (its heading is drawn above it). */
   hlClass?: string; hl?: HighlightClip; isVideo?: boolean; onHlPreview?: (c: HighlightClip) => void; onHlClip?: (c: HighlightClip) => void;
@@ -101,12 +103,15 @@ const Row = memo(function Row({ seg, i, k, zh, active, playingActive, mode, pend
 }) {
   const showZh = mode !== "original";
   // "中文" means Chinese only, learning mode or not; a line not translated yet shows its original meanwhile.
-  const showOrig = mode !== "translation" || (!zh && !pending);
+  const validZh = zh && !bad ? zh : null;
+  const showOrig = mode !== "translation" || (!validZh && !pending);
+  const zhEl = showZh ? (validZh ? <p key="zh" className="zh">{highlight(validZh, query)}</p> : pending ? <span key="skel" className="skeleton" /> : null) : null;
+  const origEl = showOrig ? <p key="orig" className="orig">{marks && !query ? <LearnText text={seg.text} marks={marks} /> : highlight(seg.text, query)}</p> : null;
   const setRef = useCallback((el: HTMLDivElement | null) => { registerRow?.(k, el); }, [registerRow, k]);
   const line = (
     <div
       ref={registerRow && !hl ? setRef : undefined}
-      className={`line ${active ? "active" : ""} ${current ? "hit" : ""} ${reading ? "zh-reading" : ""} ${hlClass ?? ""}`}
+      className={`line ${active ? "active" : ""} ${firstGlow ? "tx-first-glow" : ""} ${current ? "hit" : ""} ${reading ? "zh-reading" : ""} ${hlClass ?? ""}`}
       data-i={i}
       data-active={active || undefined}
       data-reading={reading || undefined}
@@ -127,9 +132,34 @@ const Row = memo(function Row({ seg, i, k, zh, active, playingActive, mode, pend
         {clock(seg.start)}
       </span>
       <div className="line-text">
-        {showZh && (zh ? <p className="zh">{highlight(zh, query)}</p> : pending ? <span className="skeleton" /> : null)}
-        {showOrig && <p className="orig">{marks && !query ? <LearnText text={seg.text} marks={marks} /> : highlight(seg.text, query)}</p>}
+        {origFirst ? [origEl, zhEl] : [zhEl, origEl]}
       </div>
+      {retrying ? (
+        <span className="line-retry busy" aria-label={t("正在重新翻译")}><Loader2 size={12} className="spin" /></span>
+      ) : onRetry && bad ? (
+        <button
+          type="button"
+          className="line-retry bad"
+          title={t("重新翻译这句")}
+          aria-label={t("重新翻译这句")}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => { e.stopPropagation(); onRetry(i); }}
+        >
+          <RefreshCw size={11} />
+          <span>{t("重译")}</span>
+        </button>
+      ) : onRetry ? (
+        <button
+          type="button"
+          className="line-retry"
+          title={t("重新翻译这句")}
+          aria-label={t("重新翻译这句")}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => { e.stopPropagation(); onRetry(i); }}
+        >
+          <RefreshCw size={12} />
+        </button>
+      ) : null}
     </div>
   );
   if (!hl) return line;
@@ -182,10 +212,19 @@ export function useModelDownload(onDone: () => void) {
   return { downloading, start, cancel: (id: string) => api.cancelJob(`model:${id}`) };
 }
 
-/** The one line under the tabs that says how this episode's subtitles stand, with the one action that applies. */
-function StatusLine({ left, text, spin, progress, action, right, title }: { left?: React.ReactNode; text: React.ReactNode; spin?: boolean; progress?: number; action?: React.ReactNode; right?: React.ReactNode; title?: string }) {
+/** Subtitle status and its action, below the tabs. */
+function StatusLine({ left, text, spin, progress, action, right, title, wrapText }: {
+  left?: React.ReactNode;
+  text: React.ReactNode;
+  spin?: boolean;
+  progress?: number;
+  action?: React.ReactNode;
+  right?: React.ReactNode;
+  title?: string;
+  wrapText?: boolean;
+}) {
   return (
-    <div className="status-line" data-source={title}>
+    <div className={wrapText ? "status-line wrap-text" : "status-line"} data-source={title}>
       {left}
       <span className="status-text" key={typeof text === "string" ? text : undefined}>{spin && <Loader2 size={13} className="spin" />}{text}</span>
       {progress != null && <div className="bar slim"><div style={{ width: `${Math.max(2, progress * 100)}%` }} /></div>}
@@ -198,6 +237,21 @@ function StatusLine({ left, text, spin, progress, action, right, title }: { left
 
 export function TranscriptPanel({ ep }: { ep: Episode }) {
   const transcript = useJobs((s) => s.transcripts[ep.id]);
+  const asrStage = useJobs((s) => s.asr[ep.id]?.stage);
+  const wasTranscribing = useRef(false);
+  const [justTranscribed, setJustTranscribed] = useState(false);
+  useEffect(() => {
+    if (asrStage === "download" || asrStage === "transcribe") {
+      wasTranscribing.current = true;
+      return;
+    }
+    if (wasTranscribing.current && transcript?.segments.length) {
+      wasTranscribing.current = false;
+      setJustTranscribed(true);
+      const timer = window.setTimeout(() => setJustTranscribed(false), 1400);
+      return () => window.clearTimeout(timer);
+    }
+  }, [asrStage, transcript]);
   const official = useJobs((s) => s.officialChecked[ep.id]);
   const officialError = useJobs((s) => s.officialError[ep.id]);
   const translation = useJobs((s) => s.translations[ep.id]);
@@ -438,7 +492,7 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
       if (changed) scheduleSync();
     });
     return () => cancelAnimationFrame(raf);
-  }, [virtual, rows.length, ep.id, lineMode, query, settings.subtitleSize, settings.subtitleFont, scheduleSync]);
+  }, [virtual, rows.length, ep.id, lineMode, query, settings.subtitleSize, settings.subtitleFont, settings.subtitleOrder, scheduleSync]);
 
   useEffect(() => {
     if (!virtual) return;
@@ -559,16 +613,34 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
     scrollToPos(activePos, "smooth");
   };
 
-  if (!transcript) return <NoTranscript ep={ep} official={official} officialError={officialError} />;
+  const badSet = useMemo(() => (wantsZh && translation ? new Set(untranslatedIndices(segments, translation.items)) : new Set<number>()), [wantsZh, segments, translation]);
+  const badIds = useMemo(() => [...badSet], [badSet]);
+  const retryingSet = useMemo(() => new Set(translation?.retrying ?? []), [translation?.retrying]);
+  const onRetryLine = useCallback((idx: number) => { void retranslateLine(ep, transcript!, idx); }, [ep, transcript]);
 
   const total = segments.length;
-  const done = Math.min(total, translation?.items.slice(0, total).filter((x) => x != null).length ?? 0);
+  const done = wantsZh ? Math.max(0, total - badIds.length) : 0;
+  useEffect(() => {
+    if (wantsZh && done > 0 && mode === "bilingual") recordFeatureUsed("bilingualSub");
+  }, [wantsZh, done, mode]);
+
+  if (!transcript) return <NoTranscript ep={ep} official={official} officialError={officialError} />;
+
   const running = !!translation?.running;
   const providerName = providerFor(settings, "translate")?.name;
   const engineName = translation?.engine === "shared" ? t("共享译文") : translation?.engine === "youtube" ? t("节目方中文字幕") : translation?.engine === "google" ? t("谷歌翻译") : t("{name}翻译", { name: providerName ? t(providerName) : t("模型") });
   const error = startError ?? translation?.error;
-  const pending = wantsZh && (running || (!error && done < total));
-  const start = (force?: "llm" | "google") => { setStartError(null); translateEpisode(ep, transcript, force).catch((e) => setStartError(rawErrorText(e))); };
+  const retryableStatus = error?.match(/翻译服务返回 (429|5\d{2})\b/)?.[1];
+  const pending = wantsZh && running;
+  const start = (force?: "llm" | "google", reset = false) => {
+    setStartError(null);
+    translateEpisode(ep, transcript, force, reset ? { reset: true } : undefined).catch((e) => setStartError(rawErrorText(e)));
+  };
+  const retryMissing = () => {
+    if (!badIds.length) return;
+    setStartError(null);
+    translateEpisode(ep, transcript, undefined, { ids: badIds }).catch((e) => setStartError(rawErrorText(e)));
+  };
 
   const modeOptions = wantsZh
     ? (["bilingual", "translation", "original", "off"] as const)
@@ -608,17 +680,51 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
       </button>
     )}
     <button className="icon-btn" title={t("搜索文稿（⌘F）")} onClick={() => { setShowHighlights(false); setSearching(true); setTimeout(() => searchInput.current?.focus(), 0); }}><Search size={15} /></button>
-    {total > 0 && <PanelMenu ep={ep} segments={segments} zh={translation?.items} onRetranslate={wantsZh && canUpgrade ? () => start("llm") : undefined} learn={learning ? { segments, zh: translation?.items, shadow, setShadow, canShadow: isCurrent } : undefined} onAlign={canAlign ? openAlign : undefined} />}
+    {total > 0 && (
+      <PanelMenu
+        ep={ep}
+        segments={segments}
+        zh={translation?.items}
+        onRetranslate={wantsZh && !running ? () => start(canUpgrade ? "llm" : undefined, true) : undefined}
+        canGlossary={wantsZh && canUpgrade}
+        badCount={!running ? badIds.length : 0}
+        onRetryMissing={!running && badIds.length ? retryMissing : undefined}
+        learn={learning ? { segments, zh: translation?.items, shadow, setShadow, canShadow: isCurrent } : undefined}
+        onAlign={canAlign ? openAlign : undefined}
+      />
+    )}
   </>;
   const source = SOURCE_LABEL[transcript.source] ? t(SOURCE_LABEL[transcript.source]) : transcript.source;
 
   let status: React.ReactNode;
   if (!wantsZh) status = <StatusLine left={<span className="source-tag">{source}</span>} text="" right={searchBtn} />;
   else if (running) status = <StatusLine left={modeControl} text={t("{engine} · 正在翻译 {done}/{total}", { engine: engineName, done, total })} spin progress={done / total} action={<button className="btn ghost sm" onClick={() => stopTranslation(ep.id)}>{t("停止")}</button>} right={searchBtn} />;
-  else if (error && /设置|API Key|模型/.test(error)) status = <StatusLine left={modeControl} text={tr(error)} action={<button className="btn primary sm" onClick={() => openSettings("model")}>{t("去设置")}</button>} right={searchBtn} />;
-  else if (done < total && (error || translation?.failed)) status = <StatusLine left={modeControl} text={`${t("已翻译 {done}/{total}", { done, total })}${error ? ` · ${tr(error).slice(0, 40)}` : ""}`} action={<button className="btn primary sm" onClick={() => start()}>{t("重试")}</button>} right={searchBtn} />;
-  else if (done < total) status = <StatusLine left={modeControl} text={done ? t("已翻译 {done}/{total}", { done, total }) : source} action={<button className="btn primary sm" onClick={() => start()}>{done ? t("继续翻译") : t("翻译成中文")}</button>} right={searchBtn} />;
-  else status = <StatusLine left={modeControl} text="" title={`${source} · ${engineName}`} action={translation?.engine === "google" && canUpgrade ? <button className="btn ghost sm" onClick={() => start("llm")}>{t("用模型重译")}</button> : undefined} right={searchBtn} />;
+  else if (retryableStatus) {
+    const message = retryableStatus === "429"
+      ? t("翻译服务请求过多，请稍后重试（HTTP 429）")
+      : t("翻译服务暂时出错（HTTP {status}）", { status: retryableStatus });
+    status = (
+      <StatusLine left={modeControl} text={message} wrapText
+        action={<button className="btn primary sm" onClick={done > 0 ? retryMissing : () => start()}>{t("重试")}</button>} right={searchBtn} />
+    );
+  }
+  else if (error && /设置|API Key|模型/.test(error)) status = (
+    <StatusLine left={modeControl} text={tr(error)} wrapText
+      action={<button className="btn primary sm" onClick={() => openSettings("model")}>{t("去设置")}</button>} right={searchBtn} />
+  );
+  else if (badIds.length > 0 && done > 0) status = (
+    <StatusLine left={modeControl} text={`${t("{n} 句未译成功", { n: badIds.length })}${error ? ` · ${tr(error)}` : ""}`} wrapText={!!error}
+      action={<button className="btn primary sm" onClick={retryMissing}>{t("重译未成功")}</button>} right={searchBtn} />
+  );
+  else if (badIds.length > 0 && (error || translation?.failed)) {
+    const progressText = t("已翻译 {done}/{total}", { done, total });
+    status = (
+      <StatusLine left={modeControl} text={error ? `${progressText} · ${tr(error)}` : progressText} wrapText={!!error}
+        action={<button className="btn primary sm" onClick={() => start()}>{t("重试")}</button>} right={searchBtn} />
+    );
+  }
+  else if (badIds.length > 0) status = <StatusLine left={modeControl} text={source} action={<button className="btn primary sm" onClick={() => start()}>{t("翻译成中文")}</button>} right={searchBtn} />;
+  else status = <StatusLine left={modeControl} text="" title={`${source} · ${engineName}`} action={translation?.engine === "google" && canUpgrade ? <button className="btn ghost sm" onClick={() => start("llm", true)}>{t("用模型重译")}</button> : undefined} right={searchBtn} />;
 
   const visibleStart = virtual ? win.start : 0;
   const visibleEnd = virtual ? win.end : rows.length;
@@ -667,7 +773,7 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
         />
       ) : (
       <div
-        className={`lines${marks && settings.learnCard ? " learning" : ""}${hasHours ? " has-hours" : ""}`}
+        className={`lines${marks && settings.learnCard ? " learning" : ""}${hasHours ? " has-hours" : ""}${justTranscribed ? " tx-just-done" : ""}`}
         ref={list}
         onWheel={() => (userScrolled.current = Date.now())}
         onTouchStart={() => (userScrolled.current = Date.now())}
@@ -691,7 +797,12 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
               zh={translation?.items[i]}
               active={i === active}
               playingActive={i === active && isPlaying}
+              firstGlow={justTranscribed && i === 0}
               mode={lineMode}
+              origFirst={settings.subtitleOrder === "orig-first"}
+              bad={badSet.has(i)}
+              retrying={retryingSet.has(i)}
+              onRetry={wantsZh && !running && mode !== "original" ? onRetryLine : undefined}
               pending={pending}
               onSeek={aligning && canAlign ? anchorHere : (readingHere || (mode === "translation" && done > 0)) ? readAt : seek}
               query={query}
@@ -730,7 +841,7 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
 /** "…" on the subtitle bar: the rarer tools (本集术语表, retranslating with the model, exporting). */
 interface LearnMenu { segments: Segment[]; zh: (string | null | undefined)[] | undefined; shadow: boolean; setShadow: (v: boolean) => void; canShadow: boolean }
 
-function PanelMenu({ ep, segments, zh, onRetranslate, learn, onAlign }: { ep: Episode; segments: Segment[]; zh: (string | null | undefined)[] | undefined; onRetranslate?: () => void; learn?: LearnMenu; onAlign?: () => void }) {
+function PanelMenu({ ep, segments, zh, onRetranslate, canGlossary, badCount, onRetryMissing, learn, onAlign }: { ep: Episode; segments: Segment[]; zh: (string | null | undefined)[] | undefined; onRetranslate?: () => void; canGlossary?: boolean; badCount?: number; onRetryMissing?: () => void; learn?: LearnMenu; onAlign?: () => void }) {
   const [menu, setMenu] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [gloss, setGloss] = useState(false);
@@ -751,19 +862,22 @@ function PanelMenu({ ep, segments, zh, onRetranslate, learn, onAlign }: { ep: Ep
             <button role="menuitem" onClick={() => { setMenu(false); setWords(true); }}><ListChecks size={14} /> {t("本期生词…")}</button>
             <button role="menuitemcheckbox" aria-checked={learn.shadow} disabled={!learn.canShadow} title={learn.canShadow ? undefined : t("先播放这一集")} onClick={() => { setMenu(false); learn.setShadow(!learn.shadow); }}><Mic size={14} /> {learn.shadow ? t("退出跟读模式") : t("跟读模式")}</button>
           </>}
-          {learn && onRetranslate && <div className="menu-sep" role="separator" />}
+          {learn && (onRetranslate || onRetryMissing) && <div className="menu-sep" role="separator" />}
+          {badCount && badCount > 0 && onRetryMissing ? (
+            <button role="menuitem" onClick={() => { setMenu(false); onRetryMissing(); }}><RefreshCw size={14} /> {t("重译未成功的 {n} 句", { n: badCount })}</button>
+          ) : null}
           {onRetranslate && <>
-            <button role="menuitem" onClick={() => { setMenu(false); setGloss(true); }}><BookA size={14} /> {t("本集术语表…")}</button>
-            <button role="menuitem" onClick={() => { setMenu(false); onRetranslate(); }}><RefreshCw size={14} /> {t("用模型重新翻译")}</button>
+            {canGlossary && <button role="menuitem" onClick={() => { setMenu(false); setGloss(true); }}><BookA size={14} /> {t("本集术语表…")}</button>}
+            <button role="menuitem" onClick={() => { setMenu(false); onRetranslate(); }}><RefreshCw size={14} /> {canGlossary ? t("用模型重新翻译") : t("全部重新翻译")}</button>
           </>}
-          {onAlign && (learn || onRetranslate) && <div className="menu-sep" role="separator" />}
+          {onAlign && (learn || onRetranslate || onRetryMissing) && <div className="menu-sep" role="separator" />}
           {onAlign && <button role="menuitem" onClick={() => { setMenu(false); onAlign(); }}><AudioLines size={14} /> {t("字幕和声音对不上…")}</button>}
-          {(learn || onRetranslate || onAlign) && <div className="menu-sep" role="separator" />}
+          {(learn || onRetranslate || onRetryMissing || onAlign) && <div className="menu-sep" role="separator" />}
           <button role="menuitem" onClick={() => { setMenu(false); setExporting(true); }}><Download size={14} /> {t("导出字幕…")}</button>
         </div>
       )}
       {exporting && <SubtitleExport ep={ep} segments={segments} zh={zh} onClose={() => setExporting(false)} />}
-      {gloss && onRetranslate && <Glossary ep={ep} onRetranslate={onRetranslate} onClose={() => setGloss(false)} />}
+      {gloss && canGlossary && onRetranslate && <Glossary ep={ep} onRetranslate={onRetranslate} onClose={() => setGloss(false)} />}
       {words && learn && <EpisodeWords ep={ep} segments={learn.segments} zh={learn.zh} onClose={() => setWords(false)} />}
     </div>
   );

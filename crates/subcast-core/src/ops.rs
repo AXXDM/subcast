@@ -103,10 +103,14 @@ fn store_count(ctx: &CoreCtx, show: &Show, eps: &[Episode]) -> Result<usize> {
     let mut conn = ctx.db.lock();
     db::upsert_show(&conn, show)?;
     db::upsert_episodes(&mut conn, eps)?;
-    if show.kind == "qiaomu" {
-        return db::reconcile_upstream_episodes(&mut conn, &show.id, eps);
+    let mut reconciled = 0usize;
+    if show.kind != "single" {
+        reconciled += db::reconcile_single_episodes(&mut conn, eps)?;
     }
-    Ok(0)
+    if show.kind == "qiaomu" {
+        reconciled += db::reconcile_upstream_episodes(&mut conn, &show.id, eps)?;
+    }
+    Ok(reconciled)
 }
 
 pub fn store(ctx: &CoreCtx, show: &Show, eps: &[Episode]) -> Result<()> {
@@ -142,22 +146,81 @@ pub async fn fetch_any(ctx: &CoreCtx, feed_url: &str, kind: &str) -> Result<(Sho
     feeds::fetch_show(feed_url, kind).await
 }
 
+async fn youtube_info_with_fallback(ctx: &CoreCtx, video_id: &str, need_tracks: bool) -> Result<youtube::VideoInfo> {
+    let primary = youtube::video_info(video_id).await;
+    match primary {
+        Ok(info) if !need_tracks || !info.tracks.is_empty() => Ok(info),
+        // yt-dlp is a desktop tool; the phone keeps the plain InnerTube result.
+        #[cfg(feature = "desktop")]
+        Ok(info) => {
+            if let Some(ytdlp) = asr::find_ytdlp(&ctx.data) {
+                if let Ok(yt_info) = asr::youtube_video_info(&ytdlp, video_id).await {
+                    if !yt_info.tracks.is_empty() || (info.channel_id.is_none() && yt_info.channel_id.is_some()) {
+                        return Ok(yt_info);
+                    }
+                }
+            }
+            Ok(info)
+        }
+        #[cfg(not(feature = "desktop"))]
+        Ok(info) => Ok(info),
+        #[cfg(feature = "desktop")]
+        Err(err) => {
+            if let Some(ytdlp) = asr::find_ytdlp(&ctx.data) {
+                if let Ok(yt_info) = asr::youtube_video_info(&ytdlp, video_id).await {
+                    return Ok(yt_info);
+                }
+            }
+            Err(err)
+        }
+        #[cfg(not(feature = "desktop"))]
+        Err(err) => Err(err),
+    }
+}
+
+async fn resolve_channel_feed_from_url(url: &str) -> Option<String> {
+    match feeds::resolve(url).await {
+        Ok(feeds::Source::Feed(feed)) => Some(feed),
+        _ => None,
+    }
+}
+
 pub async fn youtube_channel_feed(ctx: &CoreCtx, video_id: &str) -> Result<String> {
     let ep_id = short_hash(&format!("single:{video_id}"), 20);
-    if let Some(feed) = db::get_blob(&ctx.db.lock(), &ep_id, "youtube-channel-feed")? {
-        return Ok(feed);
+    let cached_author_url = {
+        let conn = ctx.db.lock();
+        if let Some(feed) = db::get_blob(&conn, &ep_id, "youtube-channel-feed")? {
+            return Ok(feed);
+        }
+        db::get_blob(&conn, &ep_id, "single-author-url")?
+    };
+    if let Some(url) = cached_author_url {
+        if let Some(feed) = resolve_channel_feed_from_url(&url).await {
+            let _ = db::set_blob(&ctx.db.lock(), &ep_id, "youtube-channel-feed", &feed);
+            return Ok(feed);
+        }
     }
-    let info = tokio::time::timeout(std::time::Duration::from_secs(8), youtube::video_info(video_id))
+    let info = tokio::time::timeout(std::time::Duration::from_secs(15), youtube_info_with_fallback(ctx, video_id, false))
         .await
         .map_err(|_| anyhow!("没有在这个页面找到 YouTube 频道"))??;
-    let id = info.channel_id.ok_or_else(|| anyhow!("没有在这个页面找到 YouTube 频道"))?;
-    let feed = feeds::channel_feed(&id);
+    let feed = if let Some(id) = info.channel_id {
+        feeds::channel_feed(&id)
+    } else if let Some(url) = info.author_url {
+        resolve_channel_feed_from_url(&url)
+            .await
+            .ok_or_else(|| anyhow!("没有在这个页面找到 YouTube 频道"))?
+    } else {
+        return Err(anyhow!("没有在这个页面找到 YouTube 频道"));
+    };
     db::set_blob(&ctx.db.lock(), &ep_id, "youtube-channel-feed", &feed)?;
     Ok(feed)
 }
 
 pub async fn single_youtube(ctx: &CoreCtx, video_id: &str) -> Result<Episode> {
-    let info = youtube::video_info(video_id).await?;
+    if let Some(existing) = db::find_subscribed_episode_by_video(&ctx.db.lock(), video_id)? {
+        return Ok(existing);
+    }
+    let info = youtube_info_with_fallback(ctx, video_id, false).await?;
     let ep = Episode {
         id: short_hash(&format!("single:{video_id}"), 20),
         show_id: "single".into(),
@@ -175,6 +238,12 @@ pub async fn single_youtube(ctx: &CoreCtx, video_id: &str) -> Result<Episode> {
     db::upsert_episodes(&mut conn, std::slice::from_ref(&ep))?;
     if let Some(id) = info.channel_id {
         let _ = db::set_blob(&conn, &ep.id, "youtube-channel-feed", &feeds::channel_feed(&id));
+    }
+    if !info.author.trim().is_empty() {
+        let _ = db::set_blob(&conn, &ep.id, "single-author", info.author.trim());
+    }
+    if let Some(author_url) = info.author_url.filter(|u| !u.trim().is_empty()) {
+        let _ = db::set_blob(&conn, &ep.id, "single-author-url", author_url.trim());
     }
     Ok(db::get_episode(&conn, &ep.id)?.unwrap_or(ep))
 }
@@ -202,9 +271,16 @@ pub async fn fetch_input(ctx: &CoreCtx, input: &str) -> Result<Fetched> {
         feeds::Source::YouTubeVideo(id) => return Ok(Fetched::Single(single_youtube(ctx, &id).await?)),
         feeds::Source::XiaoyuzhouEpisode(url) => {
             let mut ep = feeds::xiaoyuzhou_episode(&url).await?;
+            if let Some(existing) = db::find_subscribed_episode_by_guid(&ctx.db.lock(), &ep.guid)? {
+                return Ok(Fetched::Single(existing));
+            }
             ep.id = short_hash(&format!("single:{}", ep.guid), 20);
+            let author = ep.show_title.clone();
             let mut conn = ctx.db.lock();
             db::upsert_episodes(&mut conn, std::slice::from_ref(&ep))?;
+            if let Some(a) = author.filter(|s| !s.trim().is_empty()) {
+                let _ = db::set_blob(&conn, &ep.id, "single-author", a.trim());
+            }
             let ep = db::get_episode(&conn, &ep.id)?.unwrap_or(ep);
             return Ok(Fetched::Single(ep));
         }
@@ -457,11 +533,34 @@ fn snippet(text: &str, word: &str) -> String {
     )
 }
 
+pub fn preferred_ui_lang(ctx: &CoreCtx, override_lang: Option<&str>) -> String {
+    if let Some(l) = override_lang.map(str::trim).filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto")) {
+        return crate::lang::normalize_ui_lang(l);
+    }
+    let conn = ctx.db.lock();
+    let raw = db::get_setting(&conn, "app")
+        .ok()
+        .flatten()
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .and_then(|s| s["uiLang"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    crate::lang::normalize_ui_lang(&raw)
+}
+
+pub fn preferred_zh_lang(ui_lang: &str) -> &'static str {
+    if crate::lang::normalize_zh_lang(ui_lang) == Some("zh-TW") {
+        "zh-TW"
+    } else {
+        "zh-CN"
+    }
+}
+
 pub async fn youtube_transcript(
     ctx: &CoreCtx,
     ep: &Episode,
     info: &youtube::VideoInfo,
     track: &youtube::Track,
+    want_zh: &str,
 ) -> Result<Transcript> {
     let segs = transcript::resegment(transcript::clean(youtube::fetch_track(track).await?));
     let t = Transcript {
@@ -474,7 +573,7 @@ pub async fn youtube_transcript(
         return Ok(t);
     }
     db::save_transcript(&ctx.db.lock(), &t)?;
-    if let Some(zh) = youtube::official_chinese(&info.tracks, &track.language) {
+    if let Some(zh) = youtube::official_chinese(&info.tracks, &track.language, want_zh) {
         if let Ok(lines) = youtube::fetch_track(zh).await {
             let items = youtube::align(&t.segments, &transcript::clean(lines));
             if items.iter().filter(|x| x.is_some()).count() * 10 >= items.len() * 6 {
@@ -490,7 +589,7 @@ pub async fn youtube_transcript(
 pub async fn youtube_tracks(ctx: &CoreCtx, episode_id: &str) -> Result<Vec<TrackChoice>> {
     let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let Some(vid) = &ep.video_id else { return Ok(vec![]) };
-    let info = youtube::video_info(vid).await?;
+    let info = youtube_info_with_fallback(ctx, vid, true).await?;
     let mut out: Vec<TrackChoice> = Vec::new();
     for t in info.tracks.iter().filter(|t| !t.auto).chain(info.tracks.iter().filter(|t| t.auto)) {
         if !out.iter().any(|c| c.language == t.language) {
@@ -500,17 +599,24 @@ pub async fn youtube_tracks(ctx: &CoreCtx, episode_id: &str) -> Result<Vec<Track
     Ok(out)
 }
 
-pub async fn use_youtube_track(ctx: &CoreCtx, episode_id: &str, language: &str, auto: bool) -> Result<Transcript> {
+pub async fn use_youtube_track(
+    ctx: &CoreCtx,
+    episode_id: &str,
+    language: &str,
+    auto: bool,
+    lang: Option<&str>,
+) -> Result<Transcript> {
     let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let vid = ep.video_id.clone().ok_or_else(|| anyhow!("不是视频节目"))?;
-    let info = youtube::video_info(&vid).await?;
+    let info = youtube_info_with_fallback(ctx, &vid, true).await?;
     let track = info
         .tracks
         .iter()
         .find(|t| t.language == language && t.auto == auto)
         .ok_or_else(|| anyhow!("没有这个语言的字幕"))?
         .clone();
-    let t = youtube_transcript(ctx, &ep, &info, &track).await?;
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, lang));
+    let t = youtube_transcript(ctx, &ep, &info, &track, want_zh).await?;
     if t.segments.is_empty() {
         return Err(anyhow!("这条字幕是空的"));
     }
@@ -518,14 +624,15 @@ pub async fn use_youtube_track(ctx: &CoreCtx, episode_id: &str, language: &str, 
     Ok(t)
 }
 
-pub async fn fetch_official_transcript(ctx: &CoreCtx, episode_id: &str) -> Result<Option<Transcript>> {
+pub async fn fetch_official_transcript(ctx: &CoreCtx, episode_id: &str, lang: Option<&str>) -> Result<Option<Transcript>> {
     let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, lang));
     let t = if let Some(vid) = &ep.video_id {
-        let info = youtube::video_info(vid).await?;
+        let info = youtube_info_with_fallback(ctx, vid, true).await?;
         let hint = youtube::script_hint(&info.title).or_else(|| youtube::script_hint(&ep.title));
-        match youtube::choose(&info.tracks, info.original_language.as_deref(), hint) {
+        match youtube::choose(&info.tracks, info.original_language.as_deref(), hint, want_zh) {
             Some(track) => {
-                let t = youtube_transcript(ctx, &ep, &info, track).await?;
+                let t = youtube_transcript(ctx, &ep, &info, track, want_zh).await?;
                 return Ok((!t.segments.is_empty()).then_some(t));
             }
             None => None,
@@ -859,8 +966,18 @@ pub fn clear_temp(ctx: &CoreCtx) -> Result<()> {
 }
 
 #[cfg(feature = "desktop")]
-pub async fn take_shared(ctx: &CoreCtx, ep: &Episode) -> Option<Transcript> {
-    let mut hit = shared::lookup(&shared::keys(ep)).await?;
+pub async fn take_shared(ctx: &CoreCtx, ep: &Episode, lang: Option<&str>) -> Option<Transcript> {
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, lang));
+    let mut hit = shared::lookup(&shared::keys(ep), want_zh).await?;
+    let is_zh = hit.language.to_ascii_lowercase().starts_with("zh")
+        || shared::detect_zh_script_segments(&hit.segments).is_some();
+    if is_zh {
+        if let Some(actual) = shared::detect_zh_script_segments(&hit.segments) {
+            if actual != want_zh {
+                return None;
+            }
+        }
+    }
     let translation = hit.translation.take();
     let audio_ref = hit.audio.take().map(|a| align::AudioRef {
         bytes: a.bytes,
@@ -880,7 +997,18 @@ pub async fn take_shared(ctx: &CoreCtx, ep: &Episode) -> Option<Transcript> {
             &serde_json::to_string(&r).unwrap_or_default(),
         );
     }
-    if let Some(tr) = translation.filter(|tr| tr.items.len() == t.segments.len() && tr.lang.starts_with("zh")) {
+    if let Some(tr) = translation.filter(|tr| {
+        if tr.items.len() != t.segments.len() {
+            return false;
+        }
+        if crate::lang::normalize_zh_lang(&tr.lang) != Some(want_zh) {
+            return false;
+        }
+        match shared::detect_zh_script_items(&tr.items) {
+            Some(actual) => actual == want_zh,
+            None => true,
+        }
+    }) {
         let conn = ctx.db.lock();
         let _ = db::set_blob(&conn, &ep.id, "zh", &serde_json::to_string(&tr.items).unwrap_or_default());
         let _ = db::set_blob(&conn, &ep.id, "zh-engine", "shared");
@@ -1075,19 +1203,20 @@ async fn listen_probes(
 }
 
 #[cfg(feature = "desktop")]
-pub async fn shared_transcript(ctx: &CoreCtx, episode_id: &str) -> Result<Option<Transcript>> {
+pub async fn shared_transcript(ctx: &CoreCtx, episode_id: &str, lang: Option<&str>) -> Result<Option<Transcript>> {
     let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
-    Ok(take_shared(ctx, &ep).await)
+    Ok(take_shared(ctx, &ep, lang).await)
 }
 
 #[cfg(feature = "desktop")]
-pub async fn shared_exists(ctx: &CoreCtx, episode_ids: &[String]) -> Result<Vec<String>> {
+pub async fn shared_exists(ctx: &CoreCtx, episode_ids: &[String], lang: Option<&str>) -> Result<Vec<String>> {
     let eps: Vec<Episode> = {
         let conn = ctx.db.lock();
         episode_ids.iter().take(200).filter_map(|id| db::get_episode(&conn, id).ok().flatten()).collect()
     };
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, lang));
     let lists: Vec<Vec<String>> = eps.iter().map(shared::keys).collect();
-    let hits = shared::existing(&lists).await;
+    let hits = shared::existing(&lists, want_zh).await;
     Ok(eps.into_iter().zip(hits).filter(|(_, h)| *h).map(|(ep, _)| ep.id).collect())
 }
 
@@ -1277,7 +1406,7 @@ pub async fn transcribe(
     let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let share_keys = shared::keys(&ep);
     if !skip_shared && (cloud.is_none() || !share_keys.is_empty()) {
-        if let Some(t) = take_shared(ctx, &ep).await {
+        if let Some(t) = take_shared(ctx, &ep, None).await {
             emit_asr(sink.as_ref(), episode_id, "done", 1.0, None, None);
             return Ok(t);
         }
@@ -1367,15 +1496,21 @@ pub async fn transcribe(
                 };
                 if share_on {
                     let last_end = t.segments.last().map(|s| s.end).unwrap_or(0.0);
+                    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, None));
+                    let upload_lang = if t.language.eq_ignore_ascii_case("zh") || t.language == "auto" {
+                        shared::detect_zh_script_segments(&t.segments).unwrap_or(&t.language).to_string()
+                    } else {
+                        t.language.clone()
+                    };
                     let translation = {
                         let conn = ctx.db.lock();
                         let items: Vec<Option<String>> = t
                             .segments
                             .iter()
-                            .map(|s| db::tr_get(&conn, &short_hash(&format!("zh-CN|{}", s.text), 24)).ok().flatten())
+                            .map(|s| db::tr_get(&conn, &short_hash(&format!("{want_zh}|{}", s.text), 24)).ok().flatten())
                             .collect();
                         let filled = items.iter().filter(|i| i.is_some()).count();
-                        (filled * 5 >= items.len() * 3).then(|| ("zh-CN".to_string(), items))
+                        (filled * 5 >= items.len() * 3).then(|| (want_zh.to_string(), items))
                     };
                     let meta = shared::UploadMeta {
                         title: ep.title.clone(),
@@ -1383,7 +1518,7 @@ pub async fn transcribe(
                         duration: ep.duration.unwrap_or(0.0).max(last_end).max(1.0),
                         source: engine_label.into(),
                         model: model_name,
-                        language: t.language.clone(),
+                        language: upload_lang,
                         install,
                         translation,
                         audio: audio_ref(ctx, &ep.id),
@@ -1481,7 +1616,8 @@ pub async fn transcribe_local_file(
 }
 
 #[cfg(feature = "desktop")]
-pub async fn share_translation(ctx: &CoreCtx, episode_id: &str, engine: &str, model: &str) -> Result<String> {
+pub async fn share_translation(ctx: &CoreCtx, episode_id: &str, engine: &str, model: &str, lang: Option<&str>) -> Result<String> {
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, lang));
     let (ep, t, items, made_by, share_on, install) = {
         let conn = ctx.db.lock();
         let ep = db::get_episode(&conn, episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
@@ -1523,32 +1659,53 @@ pub async fn share_translation(ctx: &CoreCtx, episode_id: &str, engine: &str, mo
     if keys.is_empty() {
         return Ok("skipped".into());
     }
+    let tr_lang = shared::detect_zh_script_items(&items).unwrap_or(want_zh);
+    let upload_lang = if t.language.eq_ignore_ascii_case("zh") || t.language == "auto" {
+        shared::detect_zh_script_segments(&t.segments).unwrap_or(&t.language).to_string()
+    } else {
+        t.language.clone()
+    };
     let meta = shared::UploadMeta {
         title: ep.title.clone(),
         show: ep.show_title.clone().unwrap_or_default(),
         duration: ep.duration.unwrap_or(0.0).max(t.segments.last().map(|s| s.end).unwrap_or(0.0)).max(1.0),
         source,
         model: asr_model,
-        language: t.language.clone(),
+        language: upload_lang,
         install,
-        translation: Some(("zh-CN".to_string(), items)),
+        translation: Some((tr_lang.to_string(), items)),
         audio: audio_ref(ctx, episode_id),
     };
     shared::upload_with(&keys, meta, &t.segments, engine, model).await
 }
 
 #[cfg(feature = "desktop")]
-pub async fn shared_guide(ctx: &CoreCtx, episode_id: &str) -> Result<Option<String>> {
+pub async fn shared_guide(ctx: &CoreCtx, episode_id: &str, lang: Option<&str>) -> Result<Option<String>> {
+    let ui_lang = preferred_ui_lang(ctx, lang);
     let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
-    let Some(text) = shared::lookup_guide(&shared::keys(&ep)).await else { return Ok(None) };
+    let Some(text) = shared::lookup_guide(&shared::keys(&ep), &ui_lang).await else { return Ok(None) };
+    if matches!(ui_lang.as_str(), "zh-CN" | "zh-TW") {
+        if let Some(actual) = shared::detect_zh_script(&text) {
+            if actual != ui_lang {
+                return Ok(None);
+            }
+        }
+    }
     let conn = ctx.db.lock();
     let _ = db::set_blob(&conn, episode_id, "summary", &text);
     let _ = db::set_blob(&conn, episode_id, "summary-from", "shared");
+    let _ = db::set_blob(&conn, episode_id, "summary-lang", &ui_lang);
     Ok(Some(text))
 }
 
 #[cfg(feature = "desktop")]
-pub async fn share_guide(ctx: &CoreCtx, episode_id: &str, text: &str, model: &str) -> Result<String> {
+pub async fn share_guide(ctx: &CoreCtx, episode_id: &str, text: &str, model: &str, lang: Option<&str>) -> Result<String> {
+    let ui_lang = preferred_ui_lang(ctx, lang);
+    let guide_lang = if matches!(ui_lang.as_str(), "zh-CN" | "zh-TW") {
+        shared::detect_zh_script(text).unwrap_or(&ui_lang).to_string()
+    } else {
+        ui_lang
+    };
     let (ep, on, install) = {
         let conn = ctx.db.lock();
         let ep = db::get_episode(&conn, episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
@@ -1565,7 +1722,7 @@ pub async fn share_guide(ctx: &CoreCtx, episode_id: &str, text: &str, model: &st
     if !on || keys.is_empty() {
         return Ok("skipped".into());
     }
-    shared::upload_guide(&keys, &ep.title, ep.show_title.as_deref().unwrap_or(""), model, text, install).await
+    shared::upload_guide(&keys, &ep.title, ep.show_title.as_deref().unwrap_or(""), &guide_lang, model, text, install).await
 }
 
 pub fn install_id(conn: &Connection) -> String {

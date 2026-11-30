@@ -1,0 +1,72 @@
+import { tk } from "./i18n";
+
+export type ChangelogItemKind = "new" | "improve" | "fix";
+
+export interface ChangelogItem {
+  kind: ChangelogItemKind;
+  text: string;
+}
+
+export interface ChangelogEntry {
+  version: string;
+  date: string;
+  items: ChangelogItem[];
+}
+
+export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: "0.3.16",
+    date: "2026-11-29",
+    items: [
+      { kind: "fix", text: tk("「词元之外」等精选频道实时合并上游新集，订阅更新后自动刷新列表") },
+      { kind: "fix", text: tk("共享导读、共享字幕与官方字幕按简体/繁体等语言严格隔离") },
+      { kind: "improve", text: tk("优化精选频道拉取超时控制，并自动修复旧缓存的错语种导读") },
+    ],
+  },
+  {
+    version: "0.3.15",
+    date: "2026-11-29",
+    items: [
+      { kind: "new", text: tk("深色模式与字幕排序自定义") },
+      { kind: "new", text: tk("未译成功字幕单独/批量重译") },
+      { kind: "new", text: tk("全新动效、首次预告与启动技巧") },
+      { kind: "improve", text: tk("设置页面重新分组并消除切换菜单抖动") },
+      { kind: "improve", text: tk("方形播客封面搭配柔和环境模糊背景") },
+    ],
+  },
+  {
+    version: "0.3.14",
+    date: "2026-11-28",
+    items: [
+      { kind: "new", text: tk("支持单条 YouTube 链接直接添加并新增「我的单集」") },
+      { kind: "improve", text: tk("全面适配大屏、超宽屏和窄窗多分辨率布局") },
+      { kind: "fix", text: tk("增强 YouTube 视频在受限环境下的回退播放链路") },
+    ],
+  },
+  {
+    version: "0.3.13",
+    date: "2026-11-26",
+    items: [
+      { kind: "improve", text: tk("「乔木精读」频道上线后实时同步上游最新内容") },
+      { kind: "fix", text: tk("修复音频与跨节点时间戳映射的细微偏差") },
+    ],
+  },
+  {
+    version: "0.3.12",
+    date: "2026-11-24",
+    items: [
+      { kind: "new", text: tk("支持通过 iCloud 云盘与 WebDAV 跨设备同步订阅、进度和精读") },
+      { kind: "improve", text: tk("高光金句剪辑支持智能断句、双语对齐与横竖屏一并导出") },
+    ],
+  },
+  {
+    version: "0.3.11",
+    date: "2026-11-20",
+    items: [
+      { kind: "improve", text: tk("优化节目页左栏滚动条显示，消除切换集数时的横向跳动") },
+      { kind: "fix", text: tk("当镜像落后于上游时自动改用 GitHub 最新 yt-dlp 组件") },
+    ],
+  },
+];
+
+export const RECENT_HIGHLIGHTS: string[] = CHANGELOG[0].items.slice(0, 3).map((x) => x.text);

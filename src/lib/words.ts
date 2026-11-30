@@ -6,6 +6,7 @@ import { useShallow } from "zustand/react/shallow";
 import { createEmptyCard, fsrs, Rating, State, type Card, type Grade } from "ts-fsrs";
 import { api } from "./api";
 import { t } from "./i18n";
+import { recordFeatureUsed } from "./launchTips";
 import { useStore } from "../store";
 
 export interface SavedCard { due: number; stability: number; difficulty: number; scheduled_days: number; learning_steps: number; reps: number; lapses: number; state: State; last_review?: number }
@@ -42,6 +43,12 @@ const scheduler = fsrs({ enable_fuzz: true });
 /** Reviewed at an interval this long or longer: counted as mastered. */
 const MASTERED_DAYS = 21;
 
+const hasOwn = Object.prototype.hasOwnProperty;
+/** Reads an own entry from a word-keyed Record so Object.prototype keys like "constructor" never match. */
+export const own = <T>(rec: Record<string, T>, key: string): T | undefined => (hasOwn.call(rec, key) ? rec[key] : undefined);
+const validWord = (w: unknown): w is Word =>
+  !!w && typeof w === "object" && typeof (w as Word).id === "string" && !!(w as Word).card && typeof (w as Word).card === "object";
+
 const toSaved = (c: Card): SavedCard => ({ due: +c.due, stability: c.stability, difficulty: c.difficulty, scheduled_days: c.scheduled_days, learning_steps: c.learning_steps, reps: c.reps, lapses: c.lapses, state: c.state, last_review: c.last_review ? +c.last_review : undefined });
 const toCard = (s: SavedCard): Card => ({ ...s, due: new Date(s.due), last_review: s.last_review ? new Date(s.last_review) : undefined });
 const today = () => new Date().toLocaleDateString("sv");
@@ -76,7 +83,7 @@ window.addEventListener("beforeunload", () => { if (saveTimer) { window.clearTim
 function backfill(words: Record<string, Word>): Record<string, DayLog> {
   const log: Record<string, DayLog> = {};
   for (const w of Object.values(words)) {
-    if (!w.card.last_review) continue;
+    if (!w.card?.last_review) continue;
     const d = (log[dayOf(w.card.last_review)] ??= { r: 0, a: 0, ids: [] });
     d.r++; d.ids.push(w.id);
   }
@@ -90,14 +97,15 @@ export const useWords = create<WordsState>((set, get) => ({
     try {
       const raw = await api.getBlob(BLOB[0], BLOB[1]);
       const b = raw ? (JSON.parse(raw) as Book) : null;
-      const words = b?.words ?? {};
+      const words = Object.fromEntries(Object.entries(b?.words ?? {}).filter(([, v]) => validWord(v)));
       set({ loaded: true, words, day: b?.day ?? today(), newToday: b?.newToday ?? 0, log: b?.log ?? backfill(words), known: b?.known ?? {} });
     } catch { set({ loaded: true }); }
   },
   add(w) {
-    if (get().words[w.id]) return;
+    if (own(get().words, w.id)) return;
     set((s) => ({ words: { ...s.words, [w.id]: { ...w, added: Date.now(), card: toSaved(createEmptyCard(new Date())) } } }));
     persist();
+    recordFeatureUsed("saveWord");
   },
   know(ids) {
     if (!ids.length) return;
@@ -112,7 +120,7 @@ export const useWords = create<WordsState>((set, get) => ({
   },
   clearKnown() { set({ known: {} }); persist(); },
   update(id, patch) {
-    const w = get().words[id];
+    const w = own(get().words, id);
     if (!w) return;
     set((s) => ({ words: { ...s.words, [id]: { ...w, ...patch } } }));
     persist();
@@ -123,7 +131,7 @@ export const useWords = create<WordsState>((set, get) => ({
     persist();
   },
   rate(id, grade) {
-    const w = get().words[id];
+    const w = own(get().words, id);
     if (!w) return;
     const wasNew = w.card.state === State.New;
     let next: Card;
@@ -145,15 +153,15 @@ export const useWords = create<WordsState>((set, get) => ({
   },
 }));
 
-export const isMastered = (w: Word) => w.card.state === State.Review && w.card.scheduled_days >= MASTERED_DAYS;
-export const isDue = (w: Word, now = Date.now()) => w.card.state !== State.New && w.card.due <= now;
+export const isMastered = (w: Word) => w.card?.state === State.Review && w.card.scheduled_days >= MASTERED_DAYS;
+export const isDue = (w: Word, now = Date.now()) => w.card != null && w.card.state !== State.New && w.card.due <= now;
 
 /** Today's review: words due now, then new ones up to the daily limit (oldest saved first). */
 export function reviewQueue(book: Pick<Book, "words" | "day" | "newToday">, dailyNew: number, now = Date.now()): Word[] {
   const all = Object.values(book.words);
   const due = all.filter((w) => isDue(w, now)).sort((a, b) => a.card.due - b.card.due);
   const left = Math.max(0, dailyNew - (book.day === today() ? book.newToday : 0));
-  const fresh = all.filter((w) => w.card.state === State.New).sort((a, b) => a.added - b.added).slice(0, left);
+  const fresh = all.filter((w) => w.card?.state === State.New).sort((a, b) => a.added - b.added).slice(0, left);
   return [...due, ...fresh];
 }
 

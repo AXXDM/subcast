@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { api, type Episode, type Show } from "./lib/api";
-import { invalidateEpisodes } from "./lib/cache";
+import { invalidateEpisodes, setShowEpisodes } from "./lib/cache";
 import { DEFAULTS, loadSettings, type Settings } from "./lib/settings";
 import { setLang, setTranslateNames, t } from "./lib/i18n";
 import type { Aligned, AlignStatus } from "./lib/timemap";
@@ -8,6 +8,7 @@ import type { Aligned, AlignStatus } from "./lib/timemap";
 export type View =
   | { kind: "latest" }
   | { kind: "recent" }
+  | { kind: "singles" }
   | { kind: "stats" }
   | { kind: "discover" }
   | { kind: "downloads" }
@@ -31,7 +32,7 @@ export interface PlayerHandle {
   episodeId?: string;
 }
 
-export type SettingsSection = "subtitles" | "ai" | "general" | "learn" | "about" | "model" | "asr" | "reading" | "tts" | "shortcuts" | "storage" | "agents" | "network" | "sync";
+export type SettingsSection = "subtitles" | "ai" | "general" | "sync" | "advanced" | "learn" | "about" | "model" | "asr" | "reading" | "tts" | "shortcuts" | "storage" | "agents" | "network";
 
 interface State {
   speaking: boolean;
@@ -40,6 +41,7 @@ interface State {
   uiBuild?: number | null;
   settings: Settings;
   shows: Show[];
+  singleCount: number;
   view: View;
   history: View[];
   future: View[];
@@ -79,11 +81,20 @@ interface State {
   addOpen: boolean;
   /** The bulk "manage subscriptions" dialog is open. */
   manageOpen: boolean;
+  /** Full-screen first-install / About replay intro trailer overlay. */
+  introOpen: boolean;
+  /** In-app Changelog modal open state. */
+  changelogOpen: boolean;
+  /** Recently subscribed show ID for sidebar entry motion. */
+  justSubscribedId: string | null;
+  /** One-time celebratory completion toast for natural episode end. */
+  finishedCard: { id: string; title: string; prevCount: number; count: number; nonce: number } | null;
   init(): Promise<void>;
   go(view: View): void;
   back(): void;
   forward(): void;
   reloadShows(): Promise<void>;
+  reloadSingles(): Promise<void>;
   /** `lazy`: for text being typed. The change shows at once; the disk write waits until typing pauses. */
   saveSettings(patch: Partial<Settings>, lazy?: boolean): Promise<void>;
   openEpisode(ep: Episode): void;
@@ -92,6 +103,11 @@ interface State {
   /** A short message at the bottom; `action` adds a button (kept on screen longer). */
   notify(text: string, action?: { label: string; run: () => void }): void;
   openSettings(section?: SettingsSection): void;
+  openIntro(): void;
+  closeIntro(markSeen?: boolean): void;
+  openChangelog(): void;
+  closeChangelog(): void;
+  markJustSubscribed(showId: string): void;
   /** Checks every subscription for new episodes; tells the user when there are some. */
   checkUpdates(): Promise<void>;
   lastChecked: number;
@@ -101,6 +117,7 @@ interface State {
 const CHECK_EVERY = 30 * 60_000;
 
 let toastTimer: number | undefined;
+let subMotionTimer: number | undefined;
 let lastDbVersion = 0;
 
 function sameView(a: View, b: View): boolean {
@@ -116,6 +133,7 @@ export const useStore = create<State>((set, get) => ({
   speaking: false,
   settings: DEFAULTS,
   shows: [],
+  singleCount: 0,
   view: { kind: "latest" },
   history: [],
   future: [],
@@ -129,12 +147,21 @@ export const useStore = create<State>((set, get) => ({
   settingsOpen: false,
   addOpen: false,
   manageOpen: false,
+  introOpen: false,
+  changelogOpen: false,
+  justSubscribedId: null,
+  finishedCard: null,
   async init() {
-    const [settings, shows] = await Promise.all([loadSettings(), api.listShows()]);
+    const [settings, shows, singles] = await Promise.all([
+      loadSettings(),
+      api.listShows(),
+      api.listEpisodes("single", 300).catch(() => [] as Episode[]),
+    ]);
     setLang(settings.uiLang);
     setTranslateNames(settings.translateShowNames);
     void api.setMenuLabels([t("设置…")]).catch(() => {});
-    set({ settings, shows, ready: true });
+    setShowEpisodes("single", singles);
+    set({ settings, shows, singleCount: singles.length, ready: true });
     void api.dbDataVersion().then((v) => { lastDbVersion = v; }).catch(() => {});
     void get().checkUpdates();
     // Periodically, and when the window comes back after a while (the app may sit in the background for hours).
@@ -190,6 +217,13 @@ export const useStore = create<State>((set, get) => ({
       invalidateEpisodes();
       set({ shows });
     }
+    void get().reloadSingles();
+  },
+  async reloadSingles() {
+    const singles = await api.listEpisodes("single", 300).catch(() => null);
+    if (!singles) return;
+    setShowEpisodes("single", singles);
+    if (singles.length !== get().singleCount) set({ singleCount: singles.length });
   },
   async saveSettings(patch, lazy) {
     const settings = { ...get().settings, ...patch };
@@ -218,6 +252,29 @@ export const useStore = create<State>((set, get) => ({
   openSettings(section) {
     set((s) => ({ settingsSection: section, settingsNonce: (s.settingsNonce ?? 0) + 1 }));
     get().go({ kind: "settings" });
+  },
+  openIntro() {
+    set({ introOpen: true });
+  },
+  closeIntro(markSeen = true) {
+    set({ introOpen: false });
+    if (!markSeen) return;
+    const prev = get().settings.launchTips ?? { index: 0, used: [], dismissed: 0 };
+    const today = new Date().toLocaleDateString("sv");
+    void get().saveSettings({ introSeen: true, launchTips: { ...prev, lastIntroDay: today } });
+  },
+  openChangelog() {
+    set({ changelogOpen: true });
+  },
+  closeChangelog() {
+    set({ changelogOpen: false });
+  },
+  markJustSubscribed(showId) {
+    set({ justSubscribedId: showId });
+    window.clearTimeout(subMotionTimer);
+    subMotionTimer = window.setTimeout(() => {
+      if (get().justSubscribedId === showId) set({ justSubscribedId: null });
+    }, 1800);
   },
   set: (patch) => set(patch),
 }));

@@ -10,7 +10,8 @@ import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { WORD_RE, isNew, loadDict, looksEnglish, lookup, tagLabel, useDict, type Entry } from "../lib/dict";
 import { clipKey, playClip, prefetchClip, prepareClip, speak, stopClip, toggleClip, useClipState } from "../lib/clip";
-import { Rating, intervals, isMastered, remindReview, reviewQueue, toCsv, useDueCount, useWords, type Grade, type Word } from "../lib/words";
+import { flyWordToNav } from "../lib/motion";
+import { Rating, intervals, isMastered, own, remindReview, reviewQueue, toCsv, useDueCount, useWords, type Grade, type Word } from "../lib/words";
 import { llmReady, useJobs } from "../lib/jobs";
 import { providerFor, seekSoon, useStore } from "../store";
 import { clock } from "../lib/format";
@@ -44,7 +45,7 @@ const fmtWait = (ms: number) => {
 };
 
 const dueLabel = (w: Word, now: number) => {
-  if (w.card.state === 0) return { text: t("新词"), now: false };
+  if (!w.card || w.card.state === 0) return { text: t("新词"), now: false };
   if (w.card.due <= now) return { text: t("今天"), now: true };
   return { text: t("{wait}后", { wait: fmtWait(w.card.due - now) }), now: false };
 };
@@ -103,10 +104,10 @@ export const LearnText = memo(function LearnText({ text, marks }: { text: string
       {parts.map((part, idx) => {
         if (typeof part === "string") return part;
         // In the word book: learning (tinted) or mastered (just coloured); otherwise new for this level, unless known.
-        const w = part.lemma ? marks.saved[part.lemma] : undefined;
+        const w = part.lemma ? own(marks.saved, part.lemma) : undefined;
         const cls = w
           ? (isMastered(w) ? " got" : " saved")
-          : part.lemma && marks.mark && part.isNewBase && !marks.known[part.lemma]
+          : part.lemma && marks.mark && part.isNewBase && !own(marks.known, part.lemma)
             ? " new"
             : "";
         return <span key={idx} className={`lw${cls}`}>{part.raw}</span>;
@@ -123,8 +124,8 @@ export function WordCard({ target, ep, onClose, className }: { target: CardTarge
   const data = useDict((s) => s.data);
   const entry = useMemo(() => (data ? lookup(data, target.token) : null), [data, target.token]);
   const id = entry?.lemma ?? target.token.toLowerCase();
-  const saved = useWords((s) => s.words[id]);
-  const known = useWords((s) => !!s.known[id]);
+  const saved = useWords((s) => own(s.words, id));
+  const known = useWords((s) => !!own(s.known, id));
   const aiOn = useStore((s) => s.settings.learnAi);
   const [ctx, setCtx] = useState<string | null>(saved?.ctx ?? null);
   const [ctxState, setCtxState] = useState<"idle" | "loading" | "none" | "error">("idle");
@@ -193,18 +194,20 @@ export function WordCard({ target, ep, onClose, className }: { target: CardTarge
         if (!live) return;
         const text = r.trim().replace(/^["“]|["”]$/g, "").slice(0, 120);
         setCtx(text); setCtxState("idle");
-        if (useWords.getState().words[id]) useWords.getState().update(id, { ctx: text });
+        if (own(useWords.getState().words, id)) useWords.getState().update(id, { ctx: text });
       } catch { if (live) setCtxState("error"); }
     })();
     return () => { live = false; };
   }, [aiOn, target.token, target.seg.text, ctxTry]);
 
   const add = () => {
+    const alreadySaved = !!own(useWords.getState().words, id);
     useWords.getState().add({
       id, word: target.token, ipa: entry?.ipa ?? "", meaning: entry?.meaning ?? ctx ?? "", ctx: ctx ?? undefined,
       tag: entry ? tagLabel(entry.tags) : "", sentence: target.seg.text, sentenceZh: target.zh ?? undefined,
       episodeId: ep.id, episodeTitle: ep.title, showTitle: ep.showTitle, start: target.seg.start, end: target.seg.end,
     });
+    if (!alreadySaved) flyWordToNav(target.el, target.token);
     useStore.getState().notify(t("已加入生词本：{word}", { word: entry?.lemma ?? target.token }));
     // The sentence's own audio, cut now, so review plays it at once.
     prefetchClip(ep.id, target.seg.start, target.seg.end);
@@ -326,7 +329,7 @@ function episodeWords(segments: Segment[], data: LearnMarks["data"], level: Lear
   segments.forEach((seg, idx) => {
     for (const m of seg.text.matchAll(WORD_RE)) {
       const e = lookup(data, m[0]);
-      if (!e || known[e.lemma] || !isNew(e, level)) continue;
+      if (!e || own(known, e.lemma) || !isNew(e, level)) continue;
       const i = m.index ?? 0;
       if (/^[A-Z]/.test(m[0]) && (i > 0 || !e.tags)) continue;
       const f = found.get(e.lemma);
@@ -345,7 +348,7 @@ export function EpisodeWords({ ep, segments, zh, onClose }: { ep: Episode; segme
   // Known words as of opening: marking the rest known shouldn't empty the list under you.
   const [known] = useState(() => useWords.getState().known);
   const list = useMemo(() => (data ? episodeWords(segments, data, level, known) : []), [data, segments, level, known]);
-  const fresh = list.filter((f) => !words[f.entry.lemma]);
+  const fresh = list.filter((f) => !own(words, f.entry.lemma));
   const [picked, setPicked] = useState<Set<string>>(() => new Set());
   const [saying, setSaying] = useState<string | null>(null);
   useEffect(() => { setPicked(new Set(fresh.slice(0, 15).map((f) => f.entry.lemma))); }, [list.length]);
@@ -380,7 +383,7 @@ export function EpisodeWords({ ep, segments, zh, onClose }: { ep: Episode; segme
         <p className="muted small ew-note">{t("按难度从高到低排列，默认勾选前 15 个还没收藏的词。认识的词可以取消勾选，再标为认识。")}</p>
         <div className="ew-list">
           {list.map((f) => {
-            const have = !!words[f.entry.lemma];
+            const have = !!own(words, f.entry.lemma);
             return (
               <label key={f.entry.lemma} className={`ew-item${have ? " have" : ""}`}>
                 <input type="checkbox" checked={have || picked.has(f.entry.lemma)} disabled={have} onChange={() => toggle(f.entry.lemma)} />
@@ -404,7 +407,7 @@ export function EpisodeWords({ ep, segments, zh, onClose }: { ep: Episode; segme
         <div className="modal-foot">
           <button className="btn ghost ew-know" disabled={!rest.length} onClick={knowRest} title={t("没勾选的词以后不再标成生词，可以在 设置 › 学英语 里清空")}>{picked.size ? t("加入，其余 {n} 个标为认识", { n: rest.length }) : t("{n} 个都标为认识", { n: rest.length })}</button>
           <span className="spacer" />
-          <button className="btn" onClick={onClose}>{t("取消")}</button><button className="btn primary" disabled={!picked.size} onClick={addPicked}>{t("加入 {n} 个词", { n: [...picked].filter((id) => !words[id]).length })}</button></div>
+          <button className="btn" onClick={onClose}>{t("取消")}</button><button className="btn primary" disabled={!picked.size} onClick={addPicked}>{t("加入 {n} 个词", { n: [...picked].filter((id) => !own(words, id)).length })}</button></div>
       </>}
     </Modal>
   );
@@ -617,7 +620,7 @@ function WordRow({ w, now }: { w: Word; now: number }) {
 /** A saved word in full: meanings, its sentence in the speaker's voice, where it came from, how review is going. */
 function WordDetail({ id, list, onClose }: { id: string; list: Word[]; onClose: () => void }) {
   useLang((s) => s.lang);
-  const w = useWords((s) => s.words[id]);
+  const w = useWords((s) => own(s.words, id));
   const idx = list.findIndex((x) => x.id === id);
   const step = useCallback((d: number) => { const n = list[idx + d]; if (n) { stopClip(); useWordDetail.setState({ id: n.id }); } }, [list, idx]);
   useEffect(() => {
@@ -872,7 +875,7 @@ function Review({ queue, onDone }: { queue: Word[]; onDone: () => void }) {
   // The answer Enter takes: a spelling result decides it; otherwise 记得.
   const suggest: Grade = spelled ? (spelled.ok ? (spelled.hints ? Rating.Hard : Rating.Good) : Rating.Again) : Rating.Good;
   const w = list[i];
-  const gaps = useMemo(() => (w ? intervals(useWords.getState().words[w.id] ?? w) : null), [w, flipped]);
+  const gaps = useMemo(() => (w ? intervals(own(useWords.getState().words, w.id) ?? w) : null), [w, flipped]);
   useEffect(() => {
     if (w) void playWord(w);
     for (const n of list.slice(i + 1, i + 4)) prefetchClip(n.episodeId, n.start, n.end);

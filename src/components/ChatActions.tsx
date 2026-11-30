@@ -68,7 +68,7 @@ export function CopyMenu({ text, ep }: { text: string; ep: Episode }) {
   const copy = (kind: CopyKind) => { setOpen(false); void toClipboard(copyText(text, kind, ep)); setDone(true); window.setTimeout(() => setDone(false), 1400); };
   return (
     <div className="msg-copy" ref={ref}>
-      <button type="button" className="msg-act" title={t("复制（带时间戳）")} aria-label={t("复制（带时间戳）")} onClick={() => copy("stamps")}>{done ? <Check size={14} /> : <Copy size={14} />}</button>
+      <button type="button" className="msg-act" title={t("复制（带时间戳）")} aria-label={t("复制（带时间戳）")} onClick={() => copy("stamps")}>{done ? <Check size={14} className="copy-check-svg" /> : <Copy size={14} />}</button>
       <button type="button" className="msg-act caret" title={t("更多复制方式")} aria-label={t("更多复制方式")} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}><ChevronDown size={12} /></button>
       {open && (
         <div className="menu msg-menu" role="menu">

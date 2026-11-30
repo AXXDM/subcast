@@ -5,7 +5,7 @@ import { useJobs } from "../lib/jobs";
 import { t, useLang } from "../lib/i18n";
 import { CHAT_MAX, CHAT_MIN, SCALE_MAX, SCALE_MIN, SUB_FONTS, chatScaleOf, origScale, setOrigScale, setSubScale, subScale } from "../lib/reading";
 import { POSTER_FONTS } from "../lib/poster";
-import type { Settings } from "../lib/settings";
+import type { Settings, SubtitleOrder } from "../lib/settings";
 import { useLayout } from "../lib/layout";
 
 export function Seg<T extends string | number>({ value, options, onChange }: { value: T; options: [T, string][]; onChange: (v: T) => void }) {
@@ -19,11 +19,10 @@ export function Seg<T extends string | number>({ value, options, onChange }: { v
 /** Two sliders, one per subtitle line; shared by Settings and the video's "Aa". */
 export function SubSizeSliders() {
   useLang((s) => s.lang);
-  const s = useStore(useShallow((x) => ({ subtitleScale: x.settings.subtitleScale, subtitleSize: x.settings.subtitleSize, subtitleOrigScale: x.settings.subtitleOrigScale })));
-  const rows: [string, number, (v: number) => void][] = [
-    [t("中文"), subScale(s), setSubScale],
-    [t("原文"), origScale(s), setOrigScale],
-  ];
+  const s = useStore(useShallow((x) => ({ subtitleScale: x.settings.subtitleScale, subtitleSize: x.settings.subtitleSize, subtitleOrigScale: x.settings.subtitleOrigScale, subtitleOrder: x.settings.subtitleOrder })));
+  const zhRow: [string, number, (v: number) => void] = [t("中文"), subScale(s), setSubScale];
+  const origRow: [string, number, (v: number) => void] = [t("原文"), origScale(s), setOrigScale];
+  const rows = s.subtitleOrder === "orig-first" ? [origRow, zhRow] : [zhRow, origRow];
   return (
     <>
       {rows.map(([label, v, set]) => (
@@ -49,6 +48,9 @@ export function ReadingSettings() {
   const orig = k >= 0 ? tr!.segments[k].text : "The most important thing is to keep learning faster than the world changes.";
   const zh = k >= 0 ? items![k]! : t("最重要的是，学习的速度要比世界变化的速度更快。");
   const fontName = (id: keyof typeof SUB_FONTS) => id === "system" ? t("系统字体") : t(POSTER_FONTS.find((f) => f.id === SUB_FONTS[id])?.name ?? "");
+  const origFirst = settings.subtitleOrder === "orig-first";
+  const zhEl = settings.subtitleMode !== "original" ? <p key="zh" className="sub-zh">{zh}</p> : null;
+  const origEl = settings.subtitleMode !== "translation" ? <p key="orig" className="sub-orig">{orig}</p> : null;
 
   return (
     <div className="reading">
@@ -58,8 +60,7 @@ export function ReadingSettings() {
             <p className="muted small">{t("画面不显示字幕")}</p>
           ) : (
             <div className="sub-box">
-              {settings.subtitleMode !== "original" && <p className="sub-zh">{zh}</p>}
-              {settings.subtitleMode !== "translation" && <p className="sub-orig">{orig}</p>}
+              {origFirst ? [origEl, zhEl] : [zhEl, origEl]}
             </div>
           )}
         </div>
@@ -70,6 +71,9 @@ export function ReadingSettings() {
         {/* Same choice as the video's "Aa" and the C key: the preview above follows it. */}
         <div className="reading-row"><span>{t("显示")}</span>
           <Seg value={settings.subtitleMode} options={[["bilingual", t("双语")], ["translation", t("中文")], ["original", t("原文")], ["off", t("关闭")]]} onChange={(v) => save({ subtitleMode: v })} />
+        </div>
+        <div className="reading-row"><span>{t("双语顺序")}</span>
+          <Seg<SubtitleOrder> value={settings.subtitleOrder ?? "zh-first"} options={[["zh-first", t("中文在上")], ["orig-first", t("原文在上")]]} onChange={(v) => save({ subtitleOrder: v })} />
         </div>
         <div className="reading-row"><span>{t("字号")}</span>
           <div className="reading-sizes"><SubSizeSliders /></div>

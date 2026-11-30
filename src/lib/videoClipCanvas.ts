@@ -1,6 +1,7 @@
 // WYSIWYG canvas renderer for exported clips: the static layer (title, show, brand, watermark) and timed
 // subtitle bands, placed by one geometry that the export (videoclip.rs `Frame`) uses as well.
 import type { Segment } from "./api";
+import type { SubtitleOrder } from "./settings";
 import { type Cue, type SubContent } from "./subexport";
 import { isCjk, sameChars, shortLines, splitInto, type PairLines } from "./clipLines";
 import { pairBySentence, tidyLine } from "./subtitleText";
@@ -44,6 +45,8 @@ export interface ClipVisualConfig {
   liftForBurnedSub: boolean;
   /** Subtitle size, relative to the default (0.7–1.5). */
   subScale?: number;
+  /** Bilingual subtitle order; when "orig-first", the original sits on top at primary size. */
+  subOrder?: SubtitleOrder;
 }
 
 export interface RenderedCueBand {
@@ -376,17 +379,22 @@ export function renderCueBand(cue: Pick<Cue, "orig" | "zh">, config: ClipVisualC
   const unit = Math.min(W, H) / 1080;
   const card = geo.fit === "card";
   const scale = (W > H ? 1.12 : 1) * (config.subScale ?? 1);
-  const zhSize = Math.round((card ? 54 : 60) * unit * scale);
-  const origSize = Math.round((card ? 34 : 38) * unit * scale);
-  const zhLH = Math.round(zhSize * 1.3);
-  const origLH = Math.round(origSize * 1.34);
+  const origFirst = config.subOrder === "orig-first";
+  const primarySize = Math.round((card ? 54 : 60) * unit * scale);
+  const secondarySize = Math.round((card ? 34 : 38) * unit * scale);
+  const zhSize = origFirst ? secondarySize : primarySize;
+  const origSize = origFirst ? primarySize : secondarySize;
+  const zhWeight = origFirst ? 500 : 700;
+  const origWeight = origFirst ? 700 : 500;
+  const zhLH = Math.round(zhSize * (origFirst ? 1.34 : 1.3));
+  const origLH = Math.round(origSize * (origFirst ? 1.3 : 1.34));
   const padX = Math.round(60 * unit);
   const maxTextW = W - padX * 2;
 
   const probe = getProbeCtx();
-  probe.font = `700 ${zhSize}px ${SANS}`;
+  probe.font = `${zhWeight} ${zhSize}px ${SANS}`;
   const zhLines = config.subLang !== "original" && cue.zh ? wrapText(probe, cue.zh, maxTextW, 2) : [];
-  probe.font = `500 ${origSize}px ${SANS}`;
+  probe.font = `${origWeight} ${origSize}px ${SANS}`;
   const origLines = (config.subLang !== "translation" || !zhLines.length) && cue.orig ? wrapText(probe, cue.orig, maxTextW, 2) : [];
 
   const lineGap = Math.round(8 * unit);
@@ -408,9 +416,9 @@ export function renderCueBand(cue: Pick<Cue, "orig" | "zh">, config: ClipVisualC
   const g = c.getContext("2d")!;
   g.textBaseline = "alphabetic";
   let maxLineW = 0;
-  g.font = `700 ${zhSize}px ${SANS}`;
+  g.font = `${zhWeight} ${zhSize}px ${SANS}`;
   for (const ln of zhLines) maxLineW = Math.max(maxLineW, g.measureText(ln).width);
-  g.font = `500 ${origSize}px ${SANS}`;
+  g.font = `${origWeight} ${origSize}px ${SANS}`;
   for (const ln of origLines) maxLineW = Math.max(maxLineW, g.measureText(ln).width);
 
   const paper = card && config.cardBg === "paper";
@@ -425,8 +433,10 @@ export function renderCueBand(cue: Pick<Cue, "orig" | "zh">, config: ClipVisualC
     roundRectPath(g, (W - pw) / 2, boxTop - py, pw, textH + py * 2, Math.round(18 * unit));
     g.fill();
   }
-  const zhColor = paper ? (config.subStyle === "amber" ? "#b45309" : "#141416") : config.subStyle === "amber" ? "#ffd84d" : "#ffffff";
-  const origColor = paper ? "#52525b" : config.subStyle === "amber" ? "#ffffff" : "#ececef";
+  const primaryColor = paper ? (config.subStyle === "amber" ? "#b45309" : "#141416") : config.subStyle === "amber" ? "#ffd84d" : "#ffffff";
+  const secondaryColor = paper ? "#52525b" : config.subStyle === "amber" ? "#ffffff" : "#ececef";
+  const zhColor = origFirst ? secondaryColor : primaryColor;
+  const origColor = origFirst ? primaryColor : secondaryColor;
   const outline = config.subStyle !== "pill" && !paper;
   let curY = boxTop;
   const line = (ln: string, size: number, weight: number, color: string, width: number, lh: number) => {
@@ -438,9 +448,17 @@ export function renderCueBand(cue: Pick<Cue, "orig" | "zh">, config: ClipVisualC
     g.fillText(ln, x, base);
     curY += lh;
   };
-  for (const ln of zhLines) line(ln, zhSize, 700, zhColor, 8, zhLH);
-  curY += gap;
-  for (const ln of origLines) line(ln, origSize, 500, origColor, 6, origLH);
+  const zhStroke = origFirst ? 6 : 8;
+  const origStroke = origFirst ? 8 : 6;
+  if (origFirst) {
+    for (const ln of origLines) line(ln, origSize, origWeight, origColor, origStroke, origLH);
+    curY += gap;
+    for (const ln of zhLines) line(ln, zhSize, zhWeight, zhColor, zhStroke, zhLH);
+  } else {
+    for (const ln of zhLines) line(ln, zhSize, zhWeight, zhColor, zhStroke, zhLH);
+    curY += gap;
+    for (const ln of origLines) line(ln, origSize, origWeight, origColor, origStroke, origLH);
+  }
 
   // Card: under the picture. Filled: above the platform's bottom bar (or above burned-in subtitles).
   let y: number;

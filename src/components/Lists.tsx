@@ -21,6 +21,7 @@ import { MonthFilter, useMonthFilter } from "./MonthFilter";
 import { clearQueue, playAll, useLibrary } from "../lib/library";
 import { recommend, type Recommendation } from "../lib/recommend";
 import { isInProgress, isWatched, markShowAllWatched, markWatched, useEpisodeWatch, useWatched } from "../lib/watched";
+import { recordFeatureUsed } from "../lib/launchTips";
 import {
   getEpisodesCached,
   getHomeEpisodes,
@@ -97,7 +98,7 @@ function ProgressRing({ pct }: { pct: number }) {
 }
 
 // Memoised, and watching only whether this row is the one playing and its own watch patch: a show page can list hundreds.
-const EpisodeRow = memo(function EpisodeRow({ ep, showShow, hit, query }: { ep: Episode; showShow: boolean; hit?: ShowHit; query?: string }) {
+const EpisodeRow = memo(function EpisodeRow({ ep, showShow, hit, query, onRemove }: { ep: Episode; showShow: boolean; hit?: ShowHit; query?: string; onRemove?: (ep: Episode) => void }) {
   const openEpisode = useStore((s) => s.openEpisode);
   const open = () => (hit?.time != null ? openAt(ep, hit.time) : openEpisode(ep));
   const isPlaying = useStore((s) => s.current?.id === ep.id);
@@ -115,9 +116,15 @@ const EpisodeRow = memo(function EpisodeRow({ ep, showShow, hit, query }: { ep: 
   return (
     <div className={`ep-item ${isPlaying ? "playing" : ""} state-${status} ${status === "watched" ? "played" : ""}`} role="button" tabIndex={0} onClick={open} onKeyDown={(e) => e.key === "Enter" && open()}>
       <div className={`ep-thumb ${ep.videoId ? "video" : "square"}`}>
+        {!ep.videoId && ep.cover && <img className="thumb-bg" src={ep.cover} alt="" aria-hidden="true" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.display = "none"; }} />}
         {ep.cover ? <img className="thumb-img" src={ep.cover} alt="" loading="lazy" decoding="async" onError={(e) => {
           const i = e.currentTarget;
-          if (ep.videoId && !i.dataset.f) { i.dataset.f = "1"; i.src = `https://i.ytimg.com/vi/${ep.videoId}/mqdefault.jpg`; } else i.style.visibility = "hidden";
+          if (ep.videoId && !i.dataset.f) { i.dataset.f = "1"; i.src = `https://i.ytimg.com/vi/${ep.videoId}/mqdefault.jpg`; }
+          else {
+            i.style.visibility = "hidden";
+            const bg = i.parentElement?.querySelector<HTMLElement>(".thumb-bg");
+            if (bg) bg.style.display = "none";
+          }
         }} /> : <div className="cover-fallback" />}
         {(ep.audioUrl || ep.videoId) && (
           <button
@@ -145,7 +152,7 @@ const EpisodeRow = memo(function EpisodeRow({ ep, showShow, hit, query }: { ep: 
                 : t("看到 {at}", { at: clockShort(progress) })}
             </span>
           )}
-          {showShow && ep.showId !== "single" && <ShowName title={ep.showTitle} showId={ep.showId} />}
+          {showShow && ep.showTitle && (ep.showId !== "single" ? <ShowName title={ep.showTitle} showId={ep.showId} /> : <span>{ep.showTitle}</span>)}
           <span>{date(ep.published)}</span>
           {ep.duration ? <span>{duration(ep.duration)}</span> : null}
         </p>
@@ -176,6 +183,17 @@ const EpisodeRow = memo(function EpisodeRow({ ep, showShow, hit, query }: { ep: 
       >
         {status === "watched" ? <RotateCcw size={14} /> : <Check size={15} />}
       </button>
+      {onRemove && (
+        <button
+          type="button"
+          className="icon-btn sm row-watch-btn"
+          title={t("移出我的单集")}
+          aria-label={t("移出我的单集")}
+          onClick={(e) => { e.stopPropagation(); onRemove(ep); }}
+        >
+          <Trash2 size={14} />
+        </button>
+      )}
     </div>
   );
 });
@@ -194,10 +212,10 @@ function groupLabel(ms?: number | null): string {
 
 const clockShort = (s: number) => { const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = Math.floor(s % 60); return h ? `${h}:${String(m).padStart(2, "0")}:${String(x).padStart(2, "0")}` : `${m}:${String(x).padStart(2, "0")}`; };
 
-function EpisodeList({ episodes, showShow, grouped = true }: { episodes: Episode[] | null; showShow: boolean; grouped?: boolean }) {
+function EpisodeList({ episodes, showShow, grouped = true, onRemove }: { episodes: Episode[] | null; showShow: boolean; grouped?: boolean; onRemove?: (ep: Episode) => void }) {
   if (episodes == null) return <SkeletonFeed />;
   if (!episodes.length) return <EmptyState art={<FlatLineArt />} title={t("这里还没有内容")} note={t("新的内容到了，会出现在这里")}><NightNote /></EmptyState>;
-  if (!grouped) return <div className="ep-feed">{episodes.map((e) => <EpisodeRow key={e.id} ep={e} showShow={showShow} />)}</div>;
+  if (!grouped) return <div className="ep-feed">{episodes.map((e) => <EpisodeRow key={e.id} ep={e} showShow={showShow} onRemove={onRemove} />)}</div>;
   const groups: { label: string; items: Episode[] }[] = [];
   for (const e of episodes) {
     const label = groupLabel(e.published);
@@ -209,7 +227,7 @@ function EpisodeList({ episodes, showShow, grouped = true }: { episodes: Episode
       {groups.map((g) => (
         <section key={g.label} className="ep-group">
           <h3 className="ep-group-h">{g.label}</h3>
-          {g.items.map((e) => <EpisodeRow key={e.id} ep={e} showShow={showShow} />)}
+          {g.items.map((e) => <EpisodeRow key={e.id} ep={e} showShow={showShow} onRemove={onRemove} />)}
         </section>
       ))}
     </div>
@@ -281,7 +299,12 @@ function EpisodeCard({ ep, wide }: { ep: Episode; wide?: boolean }) {
   return (
     <div className={`ep-card ${wide ? "wide" : ""} state-${status}`} role="button" tabIndex={0} onClick={() => openEpisode(ep)} onKeyDown={(e) => e.key === "Enter" && openEpisode(ep)}>
       <div className={`ep-thumb ${ep.videoId ? "video" : "square"}`}>
-        {ep.cover ? <img className="thumb-img" src={ep.cover} alt="" loading="lazy" decoding="async" /> : <div className="cover-fallback" />}
+        {!ep.videoId && ep.cover && <img className="thumb-bg" src={ep.cover} alt="" aria-hidden="true" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.display = "none"; }} />}
+        {ep.cover ? <img className="thumb-img" src={ep.cover} alt="" loading="lazy" decoding="async" onError={(e) => {
+          e.currentTarget.style.visibility = "hidden";
+          const bg = e.currentTarget.parentElement?.querySelector<HTMLElement>(".thumb-bg");
+          if (bg) bg.style.display = "none";
+        }} /> : <div className="cover-fallback" />}
         {status === "watched" && <span className="thumb-done" aria-label={t("已看")}><Check size={11} strokeWidth={3} /></span>}
         {showBar && <span className="thumb-bar"><span style={{ width: `${pct}%` }} /></span>}
         {(ownSubs(ep) || shared) && <span className="thumb-subs">{t("有字幕")}</span>}
@@ -391,7 +414,7 @@ export function LatestView() {
                   {t("隐藏已看")}
                 </button>
               )}
-              {(fresh.length > 9 || (eps?.length ?? 0) > 9) && <button className="link-btn" onClick={() => setAll(!all)}>{all ? t("收起") : t("查看全部")}</button>}
+              {(fresh.length > 12 || (eps?.length ?? 0) > 12) && <button className="link-btn" onClick={() => setAll(!all)}>{all ? t("收起") : t("查看全部")}</button>}
             </div>
           </div>
           {!shows.length && settingUp ? <SkeletonFeed /> : !shows.length ? <EmptyState art={<HeadphonesArt />} title={t("还没有订阅节目")} note={t("从精选里挑几档好节目，字幕会自动准备好")}><button className="btn primary" onClick={() => go({ kind: "discover" })}>{t("去发现节目")}</button></EmptyState>
@@ -400,7 +423,7 @@ export function LatestView() {
                 <EpisodeList episodes={allList.slice(0, limit)} showShow />
                 {allList.length > limit && <div className="center"><button className="btn" onClick={() => setLimit(limit + 40)}>{t("加载更多")}</button></div>}
               </>
-            : <div className="card-grid">{fresh.slice(0, 9).map((e) => <EpisodeCard key={e.id} ep={e} wide />)}</div>}
+            : <div className="card-grid">{fresh.slice(0, 12).map((e) => <EpisodeCard key={e.id} ep={e} wide />)}</div>}
         </section>
         <aside className="home-side">
           {recs.length > 0 && (
@@ -451,7 +474,7 @@ export function RecentView() {
   // "Play all" skips what's already finished.
   const playable = (saved ?? []).filter((e) => !isWatched(e, patches[e.id]));
   return (
-    <div className="page" ref={pageRef}>
+    <div className="page reading" ref={pageRef}>
       <div className="page-head">
         <h1 className="page-title">{t("接下来听")}</h1>
         <div className="seg-control" role="tablist">
@@ -491,7 +514,7 @@ export function DownloadsView() {
     await clearDownloads();
   };
   return (
-    <div className="page" ref={pageRef}>
+    <div className="page reading" ref={pageRef}>
       <div className="page-head">
         <h1 className="page-title">{t("已下载")}</h1>
         <div className="row-actions">
@@ -501,6 +524,78 @@ export function DownloadsView() {
       </div>
       <p className="muted page-sub">{n ? t("{n} 集 · 占用 {size} · 没有网络也能听", { n, size: bytes(total) }) : t("在单集页点下载按钮，就能离线收听")}</p>
       {!ids.length ? <EmptyState art={<TrayArt />} title={t("还没有下载")} note={t("喜欢的单集存到本机，出门没网也能接着听")} /> : <EpisodeList episodes={eps} showShow grouped={false} />}
+    </div>
+  );
+}
+
+export function SinglesView() {
+  const { set, shows, singleCount, reloadSingles, notify } = useStore(useShallow((s) => ({
+    set: s.set,
+    shows: s.shows,
+    singleCount: s.singleCount,
+    reloadSingles: s.reloadSingles,
+    notify: s.notify,
+  })));
+  const [eps, setEps] = useState<Episode[] | null>(() => getShowEpisodes("single"));
+  const [query, setQuery] = useState("");
+  const pageRef = useScrollRestore("singles", eps != null);
+  useEffect(() => {
+    let live = true;
+    api.listEpisodes("single", 300).then((list) => {
+      if (!live) return;
+      setShowEpisodes("single", list);
+      setEps(list);
+    }).catch(() => {});
+    return () => { live = false; };
+  }, [shows, singleCount]);
+  const q = query.trim().toLowerCase();
+  const shown = useMemo(() => {
+    if (!eps) return null;
+    if (!q) return eps;
+    return eps.filter((e) => e.title.toLowerCase().includes(q) || (e.showTitle ?? "").toLowerCase().includes(q));
+  }, [eps, q]);
+  const remove = async (ep: Episode) => {
+    if (!(await ask({
+      title: t("从我的单集移除「{title}」？", { title: ep.title }),
+      message: t("将移除这条单集及其字幕和 AI 笔记，收听统计仍会保留。"),
+      ok: t("移出"),
+      danger: true,
+    }))) return;
+    try {
+      await api.removeEpisode(ep.id);
+      invalidateEpisodes("single");
+      const next = (eps ?? []).filter((x) => x.id !== ep.id);
+      setShowEpisodes("single", next);
+      setEps(next);
+      await reloadSingles();
+      notify(t("已从我的单集移除"));
+    } catch (err) {
+      notify(errorText(err));
+    }
+  };
+  return (
+    <div className="page reading" ref={pageRef}>
+      <div className="page-head">
+        <h1 className="page-title">{t("我的单集")}</h1>
+        <div className="row-actions">
+          <button className="btn primary sm" onClick={() => set({ addOpen: true, addTab: "link" })}><Plus size={13} /> {t("添加链接")}</button>
+        </div>
+      </div>
+      <p className="muted page-sub">{eps?.length ? t("{n} 集 · 粘贴链接打开的单个视频与播客", { n: eps.length }) : t("粘贴单集链接后，都会集中收在这里")}</p>
+      {(eps?.length ?? 0) > 5 && (
+        <div className="show-search-row">
+          <div className="show-search-box">
+            <Search size={14} />
+            <input value={query} spellCheck={false} placeholder={t("搜索单集标题或频道")} aria-label={t("搜索单集标题或频道")} onChange={(e) => setQuery(e.target.value)} />
+            {query && <button type="button" className="icon-btn sm" title={t("清除")} aria-label={t("清除")} onClick={() => setQuery("")}><X size={13} /></button>}
+          </div>
+        </div>
+      )}
+      {eps && !eps.length
+        ? <EmptyState art={<TrayArt />} title={t("还没有单集")} note={t("粘贴任意 YouTube 视频或小宇宙单集链接，不用订阅整个频道也能直接收听和看字幕")}><button className="btn primary" onClick={() => set({ addOpen: true, addTab: "link" })}>{t("添加链接")}</button></EmptyState>
+        : shown && !shown.length
+          ? <EmptyState art={<FlatLineArt />} title={t("没有找到「{q}」", { q: query.trim() })} note={t("试试换个关键词")} />
+          : <EpisodeList episodes={shown} showShow grouped={false} onRemove={(ep) => void remove(ep)} />}
     </div>
   );
 }
@@ -536,12 +631,16 @@ export function ShowView({ id }: { id: string }) {
   const names = useShowName(show?.title ?? "", id);
   const desc = (show?.description ?? "").replace(/<[^>]+>/g, "").trim().slice(0, 1500);
   const descZh = useZh(desc);
+  const prevIdRef = useRef(id);
   useEffect(() => {
     let live = true;
-    setEps(getShowEpisodes(id));
+    if (prevIdRef.current !== id) {
+      prevIdRef.current = id;
+      setEps(getShowEpisodes(id));
+    }
     api.listEpisodes(id).then((list) => { if (live) { setShowEpisodes(id, list); setEps(list); } });
     return () => { live = false; };
-  }, [id]);
+  }, [id, show?.updatedAt]);
   // Search inside this show: titles (with their Chinese), show notes and subtitles, done by the backend.
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<ShowHit[] | null>(null);
@@ -574,7 +673,7 @@ export function ShowView({ id }: { id: string }) {
   // "Play all" follows the list as filtered & sorted, skipping finished and unplayable episodes.
   const playable = (shown ?? []).filter((e) => (e.audioUrl || e.videoId) && !isWatched(e, patches[e.id]));
   if (!show) return (
-    <div className="page">
+    <div className="page reading">
       <EmptyState art={<HeadphonesArt />} title={t("还没有订阅节目")} note={t("新的内容到了，会出现在这里")}>
         <button className="btn primary" onClick={() => go({ kind: "latest" })}>{t("首页")}</button>
       </EmptyState>
@@ -625,7 +724,7 @@ export function ShowView({ id }: { id: string }) {
   const descText = showOrig || !descZh ? desc : descZh;
   const links = showLinks(show.feedUrl);
   return (
-    <div className="page" ref={pageRef}>
+    <div className="page reading" ref={pageRef}>
       <div className="show-head">
         {show.cover ? <img src={show.cover} alt="" /> : <div className="cover-fallback" />}
         <div className="show-info">
@@ -830,6 +929,8 @@ export function DiscoverView() {
         return;
       }
       setOptimistic((prev) => dropInput(prev, input));
+      recordFeatureUsed("searchSubscribe");
+      if (r.show) useStore.getState().markJustSubscribed(r.show.id);
       scheduleAutoSync();
       notify(t("已订阅「{name}」", { name: title }));
     } catch (err) {
@@ -857,7 +958,7 @@ export function DiscoverView() {
       : <button className="tile-add" title={t("订阅")} onClick={(e) => { e.stopPropagation(); void add(p.input, pickName(p)); }} disabled={cardBusy}>{cardBusy ? <Loader2 size={16} className="spin" /> : <Plus size={18} />}</button>;
   };
   return (
-    <div className="page">
+    <div className="page discover">
       <h1 className="page-title">{t("发现")}</h1>
       <p className="muted page-sub">{t("精选海外与中文好节目，订阅后字幕和中文翻译开箱即用。想找别的节目，用上方搜索框。")}</p>
       {showBanner && home && !topics.length && <HomeShowBanner onHide={() => { void useStore.getState().saveSettings({ homeBannerHidden: true }); notify(t("好的，不再显示。可以在设置 › 通用里重新打开")); }} subscribed={subscribed(home)} busy={busyInputs.has(home.input)} onSubscribe={() => void add(home.input, pickName(home))} onOpen={() => go({ kind: "channel", input: home.input })} />}
@@ -900,6 +1001,8 @@ export function ChannelView({ input }: { input: string }) {
       const r = await api.addSubscription(input);
       await reloadShows();
       if (!r.show || !subscriptionVisible(input, r.show, useStore.getState().shows)) { notify(t("没有订上，再试一次")); return; }
+      recordFeatureUsed("searchSubscribe");
+      useStore.getState().markJustSubscribed(r.show.id);
       scheduleAutoSync();
       notify(t("已订阅「{name}」", { name: pick ? pickName(pick) : r.show.title }));
       go({ kind: "show", id: r.show.id });
@@ -910,7 +1013,7 @@ export function ChannelView({ input }: { input: string }) {
   const links = showLinks(pick?.input ?? input);
   const desc = pick ? t(pick.intro) : (data?.show.description ?? "").replace(/<[^>]+>/g, "").trim().slice(0, 300);
   return (
-    <div className="page">
+    <div className="page reading">
       <div className="show-head">
         {cover ? <img src={cover} alt="" /> : <div className="cover-fallback" />}
         <div className="show-info">
