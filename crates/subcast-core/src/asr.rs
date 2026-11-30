@@ -680,9 +680,11 @@ pub async fn youtube_stream_url(ytdlp: &Path, video_id: &str, hls: bool, fresh: 
     // An address is reused until 20 minutes before YouTube's own expiry (about 6 hours), across restarts.
     let key = format!("{video_id}|{hls}");
     if !fresh { if let Some(url) = streams::get(&key) { return Ok(url); } }
-    let url = with_bot_fallback(|extra| async move { stream_once(ytdlp, video_id, hls, &extra).await }).await?;
-    streams::put(&key, &url);
-    Ok(url)
+    let (hls_url, mp4_url) = with_bot_fallback(|extra| async move { stream_once(ytdlp, video_id, hls, &extra).await }).await?;
+    if let Some(ref u) = hls_url { streams::put(&format!("{video_id}|true"), u); }
+    if let Some(ref u) = mp4_url { streams::put(&format!("{video_id}|false"), u); }
+    if hls { hls_url.or(mp4_url) } else { mp4_url }
+        .ok_or_else(|| anyhow!("这个视频没有可直接播放的格式"))
 }
 
 /// Each video's length (seconds) as yt-dlp last reported it, for episodes whose feed gave none.
@@ -756,7 +758,26 @@ pub fn audio_rank(f: &serde_json::Value) -> i64 {
     f["language_preference"].as_i64().unwrap_or(0) + if note.contains("original") { 100 } else { 0 } - if note.contains("dubbed") { 100 } else { 0 }
 }
 
-async fn stream_once(ytdlp: &Path, video_id: &str, hls: bool, extra: &[String]) -> Result<String> {
+fn pick_streams(formats: &[serde_json::Value]) -> (Option<String>, Option<String>) {
+    let hls = formats
+        .iter()
+        .filter(|f| f["protocol"].as_str().is_some_and(|p| p.starts_with("m3u8")))
+        .find_map(|f| f["manifest_url"].as_str().map(str::to_string));
+    // Progressive files with both audio and video (format 18, 360p, is the one nearly every video has).
+    let mp4 = formats
+        .iter()
+        .rev()
+        .filter(|f| {
+            f["vcodec"].as_str().is_some_and(|v| v != "none")
+                && f["acodec"].as_str().is_some_and(|a| a != "none")
+                && f["protocol"].as_str() == Some("https")
+        })
+        .max_by_key(|f| (audio_rank(f), f["ext"].as_str() == Some("mp4"), f["height"].as_i64().unwrap_or(0)))
+        .and_then(|f| f["url"].as_str().map(str::to_string));
+    (hls, mp4)
+}
+
+async fn stream_once(ytdlp: &Path, video_id: &str, hls: bool, extra: &[String]) -> Result<(Option<String>, Option<String>)> {
     warm_ytdlp(ytdlp).await;
     let mut cmd = ytdlp_command(ytdlp);
     cmd.args(["-j", "--no-playlist", "--no-warnings"]).args(extra);
@@ -767,17 +788,12 @@ async fn stream_once(ytdlp: &Path, video_id: &str, hls: bool, extra: &[String]) 
     })?;
     if let Some(d) = info["duration"].as_f64().filter(|d| *d > 0.0) { DURATIONS.lock().insert(video_id.to_string(), d); }
     let formats = info["formats"].as_array().cloned().unwrap_or_default();
-    if hls {
-        if let Some(u) = formats.iter().filter(|f| f["protocol"].as_str().is_some_and(|p| p.starts_with("m3u8"))).find_map(|f| f["manifest_url"].as_str()) {
-            return Ok(u.to_string());
-        }
+    let (hls_url, mp4_url) = pick_streams(&formats);
+    let wanted = if hls { hls_url.as_ref().or(mp4_url.as_ref()) } else { mp4_url.as_ref() };
+    if wanted.is_none() {
+        return Err(anyhow!("这个视频没有可直接播放的格式"));
     }
-    // Progressive files with both audio and video (format 18, 360p, is the one nearly every video has).
-    formats.iter().rev()
-        .filter(|f| f["vcodec"].as_str().is_some_and(|v| v != "none") && f["acodec"].as_str().is_some_and(|a| a != "none") && f["protocol"].as_str() == Some("https"))
-        .max_by_key(|f| (audio_rank(f), f["ext"].as_str() == Some("mp4"), f["height"].as_i64().unwrap_or(0)))
-        .and_then(|f| f["url"].as_str().map(str::to_string))
-        .ok_or_else(|| anyhow!("这个视频没有可直接播放的格式"))
+    Ok((hls_url, mp4_url))
 }
 
 fn collect_ytdlp_tracks(obj: Option<&serde_json::Map<String, serde_json::Value>>, auto: bool, out: &mut Vec<crate::youtube::Track>) {
@@ -1398,5 +1414,24 @@ mod ytdlp_version_tests {
         assert_eq!(info.tracks.len(), 2);
         assert!(info.tracks.iter().any(|t| !t.auto && t.language == "zh-Hans" && t.base_url.ends_with("zh.json3")));
         assert!(info.tracks.iter().any(|t| t.auto && t.language == "en" && t.base_url.ends_with("en-orig.json3")));
+    }
+
+    #[test]
+    fn picks_both_hls_and_mp4_streams() {
+        let formats = vec![
+            serde_json::json!({"protocol": "m3u8_native", "manifest_url": "https://manifest.googlevideo.com/hls.m3u8"}),
+            serde_json::json!({"protocol": "https", "ext": "mp4", "height": 360, "vcodec": "avc1", "acodec": "mp4a", "format_note": "English original", "url": "https://rr1.googlevideo.com/360.mp4"}),
+            serde_json::json!({"protocol": "https", "ext": "mp4", "height": 720, "vcodec": "avc1", "acodec": "mp4a", "format_note": "dubbed", "url": "https://rr1.googlevideo.com/dub.mp4"}),
+        ];
+        let (hls, mp4) = super::pick_streams(&formats);
+        assert_eq!(hls.as_deref(), Some("https://manifest.googlevideo.com/hls.m3u8"));
+        assert_eq!(mp4.as_deref(), Some("https://rr1.googlevideo.com/360.mp4"));
+
+        let mp4_only = vec![
+            serde_json::json!({"protocol": "https", "ext": "mp4", "height": 360, "vcodec": "avc1", "acodec": "mp4a", "url": "https://rr1.googlevideo.com/only.mp4"}),
+        ];
+        let (hls2, mp42) = super::pick_streams(&mp4_only);
+        assert!(hls2.is_none());
+        assert_eq!(mp42.as_deref(), Some("https://rr1.googlevideo.com/only.mp4"));
     }
 }

@@ -3,6 +3,7 @@ import { api, type Episode, type Show } from "./lib/api";
 import { invalidateEpisodes, setShowEpisodes } from "./lib/cache";
 import { DEFAULTS, loadSettings, type Settings } from "./lib/settings";
 import { setLang, setTranslateNames, t } from "./lib/i18n";
+import { resetYouTubeEmbedState } from "./lib/youtube";
 import type { Aligned, AlignStatus } from "./lib/timemap";
 
 export type View =
@@ -163,7 +164,7 @@ export const useStore = create<State>((set, get) => ({
     setShowEpisodes("single", singles);
     set({ settings, shows, singleCount: singles.length, ready: true });
     void api.dbDataVersion().then((v) => { lastDbVersion = v; }).catch(() => {});
-    void get().checkUpdates();
+    window.setTimeout(() => void get().checkUpdates(), 3500);
     // Periodically, and when the window comes back after a while (the app may sit in the background for hours).
     window.setInterval(() => void get().checkUpdates(), CHECK_EVERY);
     window.addEventListener("focus", () => {
@@ -229,6 +230,7 @@ export const useStore = create<State>((set, get) => ({
     const settings = { ...get().settings, ...patch };
     if (patch.uiLang) { setLang(patch.uiLang); void api.setMenuLabels([t("设置…")]).catch(() => {}); }
     if (patch.translateShowNames !== undefined) setTranslateNames(patch.translateShowNames);
+    if (patch.proxy !== undefined) resetYouTubeEmbedState();
     set({ settings });
     window.clearTimeout(settingsTimer);
     settingsTimer = 0;

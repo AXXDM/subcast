@@ -9,7 +9,7 @@ import { t } from "../lib/i18n";
 import { scheduleAutoSync } from "../lib/sync";
 import { SearchArt } from "./Illustrations";
 import { Modal, SearchRow, looksLikeLink } from "./Chrome";
-import { sameFeed } from "../lib/picks";
+import { curatedInputForLink, findSubscribedShow, mergeCuratedSearchResults, type Pick } from "../lib/picks";
 
 /** Dialog for adding a podcast, YouTube channel, Xiaoyuzhou show, or importing subscriptions. */
 export function AddDialog() {
@@ -19,7 +19,7 @@ export function AddDialog() {
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [searching, setSearching] = useState(false);
-  const [results, setResults] = useState<SearchResult[] | null>(null);
+  const [results, setResults] = useState<(SearchResult & { pick?: Pick })[] | null>(null);
   const [adding, setAdding] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const timer = useRef<number | undefined>(undefined);
@@ -53,7 +53,12 @@ export function AddDialog() {
     if (!q.trim() || pastedLink) { setResults(null); return; }
     timer.current = window.setTimeout(async () => {
       setSearching(true);
-      try { setResults((await api.searchPodcasts(q.trim(), /[\u4e00-\u9fff]/.test(q) ? "CN" : "US")).slice(0, 12)); } catch { setResults([]); } finally { setSearching(false); }
+      try {
+        const list = await api.searchPodcasts(q.trim(), /[\u4e00-\u9fff]/.test(q) ? "CN" : "US");
+        setResults(mergeCuratedSearchResults(q.trim(), list, 12));
+      } catch {
+        setResults(mergeCuratedSearchResults(q.trim(), [], 12));
+      } finally { setSearching(false); }
     }, 300);
   }, [q, pastedLink]);
   const head = (
@@ -66,7 +71,7 @@ export function AddDialog() {
   return (
     <Modal title={t("添加节目")} onClose={close} head={head}>
       {tab === "import" ? <ImportPanel onDone={close} /> : tab === "search" ? (
-        <form className="add-form" onSubmit={(e) => { e.preventDefault(); if (pastedLink) void add(q.trim()); else if (results?.[0] && !shows.some((s) => s.feedUrl === results[0].feedUrl)) void add(results[0].feedUrl); }}>
+        <form className="add-form" onSubmit={(e) => { e.preventDefault(); if (pastedLink) void add(curatedInputForLink(q.trim())); else if (results?.[0] && !findSubscribedShow(results[0], shows)) void add(results[0].feedUrl); }}>
           <div className="add-search">
             {pastedLink ? <Link2 size={16} /> : <Search size={16} />}
             <input autoFocus autoCapitalize="off" autoCorrect="off" spellCheck={false} value={q} onChange={(e) => setQ(e.target.value)} placeholder={t("输入节目名，比如 Lex Fridman、张小珺")} />
@@ -81,12 +86,16 @@ export function AddDialog() {
             ) : results && !results.length ? (
               <div className="add-empty"><SearchArt /><p className="muted small">{t("没有找到，换个关键词，或者用「链接或 RSS」添加")}</p></div>
             ) : results?.map((r) => (
-              <SearchRow key={r.feedUrl} r={r} done={shows.some((s) => sameFeed(s.feedUrl, r.feedUrl))} adding={adding} onOpen={() => { close(); go({ kind: "channel", input: r.feedUrl }); }} onSubscribe={() => void add(r.feedUrl)} />
+              <SearchRow key={r.feedUrl} r={r} done={findSubscribedShow(r, shows) != null} adding={adding} onOpen={() => {
+                close();
+                const existing = findSubscribedShow(r, shows);
+                go(existing ? { kind: "show", id: existing.id } : { kind: "channel", input: r.feedUrl });
+              }} onSubscribe={() => void add(r.feedUrl)} />
             ))}
           </div>
         </form>
       ) : (
-        <form onSubmit={(e) => { e.preventDefault(); if (input.trim()) void add(input.trim()); }} className="add-form">
+        <form onSubmit={(e) => { e.preventDefault(); if (input.trim()) void add(curatedInputForLink(input.trim())); }} className="add-form">
           <input autoFocus autoCapitalize="off" autoCorrect="off" spellCheck={false} value={input} onChange={(e) => setInput(e.target.value)} placeholder={t("粘贴 YouTube / Apple Podcasts / 小宇宙 / RSS 链接")} />
           {error && <p className="error-text">{error}</p>}
           <ul className="hints muted small">

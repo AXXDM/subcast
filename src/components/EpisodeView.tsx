@@ -4,7 +4,7 @@ import { TopBar } from "./Chrome";
 import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { t, tk } from "../lib/i18n";
 import { scheduleAutoSync } from "../lib/sync";
-import { rememberEpisodes, updateCachedProgress } from "../lib/cache";
+import { getCachedEpisode, rememberEpisodes, updateCachedProgress } from "../lib/cache";
 
 class PanelBoundary extends Component<{ children: ReactNode }, { error: string | null }> {
   state = { error: null as string | null };
@@ -432,26 +432,35 @@ function EpisodeMoreMenu({ ep, isCurrent, watched, sub }: {
   );
 }
 
+function offlineAudioOnly(e: Episode): boolean {
+  const savedPath = useOffline.getState().saved[e.id]?.path ?? "";
+  return !!e.videoId && !navigator.onLine && isSaved(e.id) && !/\.(mp4|m4v|mov|webm)$/i.test(savedPath);
+}
+
 export function EpisodeView({ id }: { id: string }) {
   const { load } = useStore(useShallow((s) => ({ load: s.load })));
-  const [ep, setEp] = useState<Episode | null>(null);
+  const [ep, setEp] = useState<Episode | null>(() => getCachedEpisode(id) ?? null);
   const [tab, setTab] = useState<Tab>("transcript");
-  const [startAudio, setStartAudio] = useState(false);
+  const [startAudio, setStartAudio] = useState(() => {
+    const c = getCachedEpisode(id);
+    return c ? offlineAudioOnly(c) : false;
+  });
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
 
   useEffect(() => {
     let live = true;
-    api.getEpisode(id).then(async (e) => {
-      if (!e || !live) return;
-      // 乔木精读 episodes learn their audio address from their page the first time they are opened.
-      if (e.transcriptType === "qiaomu" && !e.audioUrl) {
-        try { await api.qiaomuDetail(e.id); e = (await api.getEpisode(id)) ?? e; } catch { /* plays video, or shows the error later */ }
-      }
+    setLoadErr(null);
+    api.getEpisode(id).then((e) => {
       if (!live) return;
+      if (!e) {
+        if (!getCachedEpisode(id)) setLoadErr(t("这里出了点问题"));
+        return;
+      }
       rememberEpisodes([e]);
       // Offline with the audio saved: a YouTube episode starts in audio mode instead of a player that cannot load.
       // A saved video (mp4) still plays as video offline; only a saved audio track needs audio mode.
-      const savedPath = useOffline.getState().saved[e.id]?.path ?? "";
-      const offline = !!e.videoId && !navigator.onLine && isSaved(e.id) && !/\.(mp4|m4v|mov|webm)$/i.test(savedPath);
+      const offline = offlineAudioOnly(e);
       setStartAudio(offline);
       setEp(e);
       if (e.deep) setTab((t) => (t === "transcript" ? "deep" : t));
@@ -459,14 +468,49 @@ export function EpisodeView({ id }: { id: string }) {
       // Opening an episode loads it into the player, unless something else is playing.
       const s = useStore.getState();
       if (s.current?.id !== e.id && !s.playing) load(offline ? { ...e, videoId: undefined } : e);
+      // 乔木精读 episodes learn their audio address from their page in the background without blocking first render.
+      if (e.transcriptType === "qiaomu" && !e.audioUrl) {
+        void api.qiaomuDetail(e.id).then(async () => {
+          if (!live) return;
+          const fresh = await api.getEpisode(id).catch(() => null);
+          if (!live || !fresh) return;
+          rememberEpisodes([fresh]);
+          setEp(fresh);
+          const st = useStore.getState();
+          if (st.current?.id === fresh.id && !st.current.audioUrl && fresh.audioUrl) {
+            st.set({
+              current: { ...st.current, audioUrl: fresh.audioUrl, duration: fresh.duration ?? st.current.duration },
+              ...(st.length ? {} : fresh.duration ? { length: fresh.duration } : {}),
+            });
+          }
+        }).catch(() => { /* plays video, or shows the error later */ });
+      }
+    }).catch((err) => {
+      if (live && !getCachedEpisode(id)) setLoadErr(errorText(err));
     });
     return () => {
       live = false;
       const s = useStore.getState();
       if (s.current?.id === id) updateCachedProgress(id, s.time);
     };
-  }, [id]);
+  }, [id, retryNonce]);
 
+  if (!ep && loadErr) {
+    return (
+      <div className="episode">
+        <div className="ep-body">
+          <div className="ep-leftcol">
+            <TopBar />
+            <div className="panel-empty">
+              <p className="lead">{t("这里出了点问题")}</p>
+              <p className="muted small">{loadErr}</p>
+              <button className="btn" onClick={() => setRetryNonce((n) => n + 1)}>{t("重试")}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
   if (!ep) return <SkeletonEpisode />;
   return <EpisodeBody ep={ep} tab={tab} setTab={setTab} startAudio={startAudio} />;
 }
