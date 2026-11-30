@@ -2166,6 +2166,10 @@ const dict: Record<string, string> = {
   "共享导读、共享字幕与官方字幕按简体/繁体等语言严格隔离": "Strictly isolate shared guides, shared subtitles, and official captions by language (SC/TC)",
   "优化精选频道拉取超时控制，并自动修复旧缓存的错语种导读": "Tightened curated channel fetch timeouts and auto-repaired mismatched cached guides",
   "这个视频没有可直接播放的格式": "This video has no directly playable format",
+  "修复小宇宙托管与受限 RSS 节目「搜得到但无法订阅」，并新增 Apple 目录兜底与 XML 容错": "Fixed Xiaoyuzhou-hosted & blocked RSS shows being searchable but unsubscribable, with Apple directory fallback & XML recovery",
+  "搜索或粘贴张小珺等精选节目时自动切换至「乔木精读」自有渠道": "Automatically route searches & pasted upstream links for curated shows like Zhang Xiaojun to Qiaomu Deep-Read channels",
+  "修复 Linux AppImage 缺少 GStreamer 插件导致的播放卡死，并将重操作改为异步不阻塞界面": "Fixed Linux AppImage playback freeze from missing GStreamer plugins and made heavy commands async so UI stays responsive",
+  "优化音视频缓冲与回退链路，支持字幕翻译失败重试，并修复 Windows yt-dlp 编码与生词本词条冲突": "Improved audio/video buffering & fallback resilience, added subtitle translation retry, and fixed Windows yt-dlp encoding & vocab key collisions",
 };
 
 export default dict;
