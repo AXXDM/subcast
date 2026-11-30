@@ -455,6 +455,8 @@ const dict: Record<string, string> = {
   "请粘贴链接": "Paste a link",
   "没有在这个页面找到 YouTube 频道": "Couldn't find a YouTube channel on this page",
   "无法识别 Apple Podcasts 链接": "Couldn't recognize this Apple Podcasts link",
+  "Apple Podcasts 没有返回节目信息": "Apple Podcasts returned no show information",
+  "Apple Podcasts 节目信息不完整": "Incomplete Apple Podcasts show information",
   "这档节目没有公开 RSS（可能是 Apple 独家）": "This show has no public RSS feed (it may be an Apple exclusive)",
   "没有识别出订阅源。支持 YouTube 频道/视频、Apple Podcasts、小宇宙和 RSS 链接": "Couldn't find a feed. Supported links: YouTube channels and videos, Apple Podcasts, Xiaoyuzhou and RSS",
   "订阅源格式错误：{e}": "Invalid feed format: {e}",

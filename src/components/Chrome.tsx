@@ -4,7 +4,7 @@ import { BookMarked, ChevronDown, ChevronLeft, ChevronRight, CircleArrowUp, Comp
 import { api, errorText, type SearchResult } from "../lib/api";
 import { useStore, type View } from "../store";
 import { installUpdate, useUpdate } from "../lib/updater";
-import { PICKS, deepPickFor, isSubscribed, pickName, sameFeed, showName } from "../lib/picks";
+import { PICKS, curatedInputForLink, deepPickFor, findSubscribedShow, isSubscribed, mergeCuratedSearchResults, pickName, showName, type Pick } from "../lib/picks";
 import { isChineseUi, kbd, t, tk, tr, tx, useLang } from "../lib/i18n";
 import { scheduleAutoSync } from "../lib/sync";
 import { clock } from "../lib/format";
@@ -155,13 +155,17 @@ function SearchCover({ title, cover }: { title: string; cover?: string }) {
 }
 
 /** One search hit: the row opens the show's page (latest episodes, subscribe there); the button subscribes at once. */
-export function SearchRow({ r, done, adding, onOpen, onSubscribe, active, onHover }: { r: SearchResult; done: boolean; adding: string | null; onOpen: () => void; onSubscribe: () => void; active?: boolean; onHover?: () => void }) {
+export function SearchRow({ r, done, adding, onOpen, onSubscribe, active, onHover }: { r: SearchResult & { pick?: Pick }; done: boolean; adding: string | null; onOpen: () => void; onSubscribe: () => void; active?: boolean; onHover?: () => void }) {
   return (
     <div className={`drop-row clickable ${active ? "is-active" : ""}`} role="button" tabIndex={0} onMouseEnter={onHover} onMouseDown={(e) => e.preventDefault()} onClick={onOpen} onKeyDown={(e) => { if (e.key === "Enter") onOpen(); }}>
       <SearchCover title={r.title} cover={r.cover} />
       <div className="drop-meta">
         <BiTitle text={r.title} className="ep-name" subClassName="clamp1" />
-        <p className="meta-line clamp1">{r.source === "youtube" && <span className="src-badge">YouTube</span>}{r.source === "youtube" && r.author === "YouTube" ? null : r.author}</p>
+        <p className="meta-line clamp1">
+          {r.pick?.deep && <><span className="drop-curated-tag">{t("乔木精读")}</span> · </>}
+          {r.source === "youtube" && <span className="src-badge">YouTube</span>}
+          {r.source === "youtube" && r.author === "YouTube" ? null : r.author}
+        </p>
       </div>
       {done ? <span className="sub-done">{t("已订阅")}</span> : <button type="button" className="btn sm" onClick={(e) => { e.stopPropagation(); onSubscribe(); }} disabled={adding != null}>{adding === r.feedUrl ? <Loader2 size={13} className="spin" /> : <Plus size={13} />} {t("订阅")}</button>}
     </div>
@@ -184,7 +188,7 @@ export function TopBar() {
   const [q, setQ] = useState("");
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [results, setResults] = useState<SearchResult[] | null>(null);
+  const [results, setResults] = useState<(SearchResult & { pick?: Pick })[] | null>(null);
   const [adding, setAdding] = useState<string | null>(null);
   const [activeIdx, setActiveIdx] = useState(-1);
   const timer = useRef<number | undefined>(undefined);
@@ -206,10 +210,10 @@ export function TopBar() {
     timer.current = window.setTimeout(async () => {
       setBusy(true);
       try {
-        const list = (await api.searchPodcasts(q.trim(), /[\u4e00-\u9fff]/.test(q) ? "CN" : "US")).slice(0, 8);
-        if (seq === reqSeq.current) setResults(list);
+        const list = await api.searchPodcasts(q.trim(), /[\u4e00-\u9fff]/.test(q) ? "CN" : "US");
+        if (seq === reqSeq.current) setResults(mergeCuratedSearchResults(q.trim(), list, 8));
       } catch {
-        if (seq === reqSeq.current) setResults([]);
+        if (seq === reqSeq.current) setResults(mergeCuratedSearchResults(q.trim(), [], 8));
       } finally {
         if (seq === reqSeq.current) setBusy(false);
       }
@@ -238,16 +242,16 @@ export function TopBar() {
       }
     } catch (e) { notify(errorText(e)); } finally { setAdding(null); }
   };
-  const openShow = (input: string) => {
+  const openShow = (r: SearchResult & { pick?: Pick }) => {
     setQ(""); setOpen(false); setResults(null); setActiveIdx(-1);
-    const existing = shows.find((s) => sameFeed(s.feedUrl, input));
-    go(existing ? { kind: "show", id: existing.id } : { kind: "channel", input });
+    const existing = findSubscribedShow(r, shows);
+    go(existing ? { kind: "show", id: existing.id } : { kind: "channel", input: r.feedUrl });
   };
   // Enter opens the highlighted (or first) result's page; a pasted link is subscribed at once.
   const submit = () => {
-    if (link) { void subscribe(q.trim()); return; }
+    if (link) { void subscribe(curatedInputForLink(q.trim())); return; }
     const pick = results?.[activeIdx >= 0 ? activeIdx : 0];
-    if (pick) openShow(pick.feedUrl);
+    if (pick) openShow(pick);
   };
   return (
     <div className="topbar" data-tauri-drag-region>
@@ -270,14 +274,14 @@ export function TopBar() {
           {busy || adding ? <Loader2 size={14} className="spin" /> : (
             <>
               {q && <button type="button" className="icon-btn sm search-clear" title={t("清除")} aria-label={t("清除")} onMouseDown={(e) => e.preventDefault()} onClick={() => { setQ(""); setResults(null); setActiveIdx(-1); }}><X size={13} /></button>}
-              {link ? <button type="button" className="btn primary sm top-add-btn" title={t("回车订阅")} onMouseDown={(e) => e.preventDefault()} onClick={() => void subscribe(q.trim())}>{t("添加")}</button> : !q && !open && <kbd className="kbd-hint" title={t("按 ⌘L 搜索")}>{kbd("⌘L")}</kbd>}
+              {link ? <button type="button" className="btn primary sm top-add-btn" title={t("回车订阅")} onMouseDown={(e) => e.preventDefault()} onClick={() => void subscribe(curatedInputForLink(q.trim()))}>{t("添加")}</button> : !q && !open && <kbd className="kbd-hint" title={t("按 ⌘L 搜索")}>{kbd("⌘L")}</kbd>}
             </>
           )}
         </div>
         {open && results && (
           <div className="search-drop" ref={dropRef}>
             {results.length === 0 ? <div className="drop-empty"><SearchArt /><p className="muted small">{t("没有找到，换个关键词试试")}</p></div> : results.map((r, i) => (
-              <SearchRow key={r.feedUrl} r={r} active={i === activeIdx} onHover={() => setActiveIdx(i)} done={shows.some((s) => sameFeed(s.feedUrl, r.feedUrl))} adding={adding} onOpen={() => openShow(r.feedUrl)} onSubscribe={() => void subscribe(r.feedUrl)} />
+              <SearchRow key={r.feedUrl} r={r} active={i === activeIdx} onHover={() => setActiveIdx(i)} done={findSubscribedShow(r, shows) != null} adding={adding} onOpen={() => openShow(r)} onSubscribe={() => void subscribe(r.feedUrl)} />
             ))}
           </div>
         )}

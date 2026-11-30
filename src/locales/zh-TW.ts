@@ -515,6 +515,8 @@ const dict: Record<string, string> = {
   "请粘贴链接": "請貼上連結",
   "没有在这个页面找到 YouTube 频道": "沒有在這個頁面找到 YouTube 頻道",
   "无法识别 Apple Podcasts 链接": "無法識別 Apple Podcasts 連結",
+  "Apple Podcasts 没有返回节目信息": "Apple Podcasts 沒有回傳節目資訊",
+  "Apple Podcasts 节目信息不完整": "Apple Podcasts 節目資訊不完整",
   "这档节目没有公开 RSS（可能是 Apple 独家）": "這檔節目沒有公開 RSS（可能是 Apple 獨家）",
   "没有识别出订阅源。支持 YouTube 频道/视频、Apple Podcasts、小宇宙和 RSS 链接": "沒有識別出訂閱源。支援 YouTube 頻道/影片、Apple Podcasts、小宇宙和 RSS 連結",
   "订阅源格式错误：{e}": "訂閱源格式錯誤：{e}",

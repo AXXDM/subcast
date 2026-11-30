@@ -974,8 +974,8 @@ export function DiscoverView() {
 export function ChannelView({ input }: { input: string }) {
   const { shows, reloadShows, notify, go } = useStore(useShallow((s) => ({ shows: s.shows, reloadShows: s.reloadShows, notify: s.notify, go: s.go })));
   const pick = PICKS.find((p) => sameFeed(p.input, input));
-  const sub = (pick ? subscribedShow(pick, shows) : undefined) ?? shows.find((s) => sameFeed(s.feedUrl, input));
   const [data, setData] = useState<{ show: Show; episodes: Episode[] } | null>(null);
+  const sub = (pick ? subscribedShow(pick, shows) : undefined) ?? shows.find((s) => sameFeed(s.feedUrl, input) || (data?.show ? sameFeed(s.feedUrl, data.show.feedUrl) : false));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const names = useShowName(data?.show.title ?? pick?.title ?? "");
