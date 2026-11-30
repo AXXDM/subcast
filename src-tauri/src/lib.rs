@@ -172,12 +172,12 @@ fn set_progress(state: State<'_, AppState>, id: String, seconds: f64) -> Res<()>
     db::set_progress(&state.ctx.db.lock(), &id, seconds).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_watched(state: State<'_, AppState>, id: String, watched: Option<String>) -> Res<()> {
     db::set_watched(&state.ctx.db.lock(), &id, watched.as_deref()).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn mark_show_watched(state: State<'_, AppState>, show_id: String) -> Res<usize> {
     db::mark_show_watched(&state.ctx.db.lock(), &show_id).map_err(e)
 }
@@ -232,7 +232,7 @@ async fn qiaomu_detail(state: State<'_, AppState>, episode_id: String) -> Res<qi
 
 // ---- media, clips & export -------------------------------------------------------------------------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_image(name: String, base64: String) -> Res<String> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
@@ -267,7 +267,7 @@ async fn export_anki(path: String, deck: String, model: String, notes: Vec<anki:
     }).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_text(path: String, text: String) -> Res<()> {
     std::fs::write(path, text).map_err(e)
 }
@@ -707,7 +707,7 @@ fn open_mic_settings() {
     shadow::open_mic_settings();
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_time_map(state: State<'_, AppState>, episode_id: String, map: align::TimeMap) -> Res<()> {
     db::set_blob(&state.ctx.db.lock(), &episode_id, "tmap", &serde_json::to_string(&map).map_err(e)?)
         .map_err(e)
@@ -721,12 +721,12 @@ async fn audio_stream(url: String) -> Res<String> {
     }).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_audio_cache(state: State<'_, AppState>) -> Vec<offline::Saved> {
     offline::list_cached(&state.ctx.data)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn clear_audio_cache(state: State<'_, AppState>) -> Res<()> {
     offline::clear_cache(&state.ctx.data).map_err(e)
 }
@@ -826,7 +826,7 @@ fn listening_stats(state: State<'_, AppState>, since: String) -> Res<Vec<Value>>
     db::listens_since(&state.ctx.db.lock(), &since).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn asr_elsewhere() -> Vec<asr::Elsewhere> {
     asr::elsewhere()
 }
@@ -836,7 +836,7 @@ fn rescan_models() {
     asr::rescan();
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_model(state: State<'_, AppState>, id: String) -> Res<()> {
     ops::delete_model(&state.ctx, &id).map_err(e)
 }
@@ -863,7 +863,7 @@ fn set_settings(state: State<'_, AppState>, settings: Value) -> Res<()> {
     ops::set_settings(&state.ctx, &settings).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_api_key(provider: String, key: String) -> Res<()> {
     llm::set_key(&provider, key.trim()).map_err(e)
 }
@@ -909,7 +909,7 @@ fn open_privacy_settings() -> Res<()> {
     import::open_privacy_settings().map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_opml(state: State<'_, AppState>) -> Res<String> {
     ops::export_opml(&state.ctx, None).map_err(e)
 }
@@ -996,7 +996,7 @@ async fn translate_texts(state: State<'_, AppState>, texts: Vec<String>, target:
     }).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn db_data_version(state: State<'_, AppState>) -> Res<i64> {
     db::data_version(&state.ctx.db.lock()).map_err(e)
 }

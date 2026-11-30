@@ -2163,6 +2163,7 @@ const dict: Record<string, string> = {
   "「词元之外」等精选频道实时合并上游新集，订阅更新后自动刷新列表": "Real-time upstream sync for Next Token & curated channels with automatic list refresh",
   "共享导读、共享字幕与官方字幕按简体/繁体等语言严格隔离": "Strictly isolate shared guides, shared subtitles, and official captions by language (SC/TC)",
   "优化精选频道拉取超时控制，并自动修复旧缓存的错语种导读": "Tightened curated channel fetch timeouts and auto-repaired mismatched cached guides",
+  "这个视频没有可直接播放的格式": "This video has no directly playable format",
 };
 
 export default dict;

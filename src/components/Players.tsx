@@ -9,7 +9,7 @@ import { api, browserLocked, isBotCheck, needsBrowserAccess, signInExpired, type
 import { useYouTubeSignIn } from "./YouTubeAccount";
 import { BrowserAccess } from "./BrowserAccess";
 import { clock } from "../lib/format";
-import { loadYouTube } from "../lib/youtube";
+import { isYouTubeEmbedUnreachable, loadYouTube, markYouTubeEmbedUnreachable } from "../lib/youtube";
 import { offerPlayer, useStore, withdrawPlayer } from "../store";
 import { useClipTools } from "../lib/clipTools";
 import { subtitleModeFor, subtitleModePatch } from "../lib/settings";
@@ -167,13 +167,21 @@ export function AudioEngine() {
   const [chosen, setChosen] = useState<{ id: string; src?: string } | null>(null);
   const src = audio ? (chosen?.id === audio.id ? chosen.src : playable(audio)) : undefined;
   const setSrc = (s?: string) => audio && setChosen({ id: audio.id, src: s });
-  useEffect(() => { if (audio && chosen?.id !== audio.id) setSrc(src); }, [audio?.id]);
+  useEffect(() => {
+    if (!audio) return;
+    const next = playable(audio);
+    if (chosen?.id !== audio.id || (!chosen.src && next)) setSrc(next);
+  }, [audio?.id, audio?.audioUrl]);
   useEffect(() => { if (audio && saved && ref.current?.paused !== false) setSrc(playable(audio)); }, [saved]);
   /** What a failed load has tried for this episode: one retry of the address, then SubCast's own route to it. */
   const tries = useRef({ id: "", retried: false, routed: false });
   // Subtitles made from another cut of the episode (other ads, a re-edit): line them up with what plays.
   const hasSubtitles = useJobs((s) => !!(audio && s.transcripts[audio.id]?.segments.length));
-  useEffect(() => { if (audio && hasSubtitles) void alignCurrent(); }, [audio?.id, hasSubtitles]);
+  useEffect(() => {
+    if (!audio || !hasSubtitles) return;
+    const timer = window.setTimeout(() => void alignCurrent(), useStore.getState().playing ? 0 : 1500);
+    return () => window.clearTimeout(timer);
+  }, [audio?.id, hasSubtitles]);
   // The map fits a downloaded copy: play that one now, from the same line.
   const alignPath = useStore((s) => (audio && s.align?.id === audio.id ? s.align.path : null));
   const resume = useRef(false);
@@ -213,8 +221,8 @@ export function AudioEngine() {
     <audio
       ref={ref}
       src={src}
-      // It is the current episode: start buffering now, so pressing play doesn't start from nothing.
-      preload="auto"
+      // Fetch metadata up front without racing the page's subtitle/detail requests for full-file bandwidth.
+      preload="metadata"
       onLoadedMetadata={(e) => {
         const el = e.currentTarget;
         el.playbackRate = rate;
@@ -267,7 +275,8 @@ export function AudioEngine() {
         }
         if (!remote) { waiting(false); st.notify(t("音频加载失败：{why}", { why: mediaProblem(el.error?.code) })); return; }
         // Hosts sometimes refuse one request (busy, rate-limited): once more after a moment.
-        if (!tries.current.retried) {
+        // Plain http:// or format/source rejection (code 4) goes straight through SubCast's own audio proxy.
+        if (!tries.current.retried && !remote.startsWith("http://") && el.error?.code !== 4) {
           tries.current.retried = true;
           window.setTimeout(() => { if (useStore.getState().current?.id === audio.id) again(src); }, 1200);
           return;
@@ -345,7 +354,7 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
   const refreshed = useRef(false);
   /** Going straight to the direct stream: the owner forbids embedding, the original audio was asked for, or
    *  nothing could play and the poster waits for a retry. */
-  const [direct, setDirect] = useState(() => wasBlocked(ep.videoId) || wantsOriginalAudio(ep.videoId));
+  const [direct, setDirect] = useState(() => wasBlocked(ep.videoId) || wantsOriginalAudio(ep.videoId) || isYouTubeEmbedUnreachable());
   /** The fallback running now; a second request (the embed can report the same failure twice) waits for it. */
   const resolving = useRef(false);
   const mine = () => useStore.getState().current?.id === ep.id;
@@ -361,6 +370,7 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
   const fallback = async (why: string, noRoute = false) => {
     if (resolving.current) return;
     resolving.current = true;
+    if (noRoute) markYouTubeEmbedUnreachable();
     viaApp.current ||= noRoute;
     refreshed.current = false;
     setError(null);
@@ -435,7 +445,16 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
   useEffect(() => setLocalBroken(false), [ep.id]);
   const saved = useOffline((s) => s.saved[ep.id]?.path);
   const localVideo = !localBroken && saved && /\.(mp4|m4v|mov|webm)$/i.test(saved) ? saved : undefined;
-  useEffect(() => { if (direct && !localVideo) void fallback(wasBlocked(ep.videoId) ? t("作者限制了嵌入播放") : t("使用原声")); }, []);
+  useEffect(() => {
+    if (direct && !localVideo) {
+      const reason = wasBlocked(ep.videoId)
+        ? t("作者限制了嵌入播放")
+        : wantsOriginalAudio(ep.videoId)
+          ? t("使用原声")
+          : t("YouTube 播放器没有响应");
+      void fallback(reason, isYouTubeEmbedUnreachable());
+    }
+  }, []);
   useEffect(() => {
     const on = (e: Event) => {
       if ((e as CustomEvent<string>).detail !== ep.videoId || native || localVideo) return;
@@ -688,8 +707,25 @@ function NativeVideo({ ep, src, kind, onFullscreen, onFail, onLoaded }: { ep: Ep
     else void import("hls.js").then(({ default: Hls }) => {
       if (dead) return;
       if (!Hls.isSupported()) { onFail?.(); return; }
-      hls = new Hls();
-      hls.on(Hls.Events.ERROR, (_: unknown, d: { fatal?: boolean }) => { if (d.fatal) { hls.destroy(); hls = null; onFail?.(); } });
+      hls = new Hls({ maxBufferLength: 20, maxMaxBufferLength: 40 });
+      let netRetries = 0;
+      let mediaRetries = 0;
+      hls.on(Hls.Events.ERROR, (_: unknown, d: { fatal?: boolean; type?: string }) => {
+        if (!d.fatal) return;
+        if (d.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 1) {
+          netRetries++;
+          hls.startLoad();
+          return;
+        }
+        if (d.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 1) {
+          mediaRetries++;
+          hls.recoverMediaError();
+          return;
+        }
+        hls.destroy();
+        hls = null;
+        onFail?.();
+      });
       hls.loadSource(src);
       hls.attachMedia(el);
     });
