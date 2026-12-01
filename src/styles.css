@@ -3298,7 +3298,7 @@ details.vclip-sec[open] > summary.vclip-sec-head .vclip-adv-end > .small { visib
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  max-width: min(320px, calc(100vw - 32px));
+  max-width: min(320px, calc(100vw - 20px));
   padding: 5px 9px;
   border-radius: 8px;
   background: var(--ink);
@@ -3310,6 +3310,11 @@ details.vclip-sec[open] > summary.vclip-sec-head .vclip-adv-end > .small { visib
   box-shadow: var(--shadow-md);
   animation: tip-in 0.12s var(--ease-out) both;
 }
+.ui-tip > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .ui-tip.below {
   transform: translate(-50%, 0);
   animation-name: tip-in-below;
@@ -3320,6 +3325,7 @@ details.vclip-sec[open] > summary.vclip-sec-head .vclip-adv-end > .small { visib
   border: 1px solid rgba(255, 255, 255, 0.14);
 }
 .tip-kbd {
+  flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -4076,7 +4082,7 @@ details.vclip-sec[open] > summary.vclip-sec-head .vclip-adv-end > .small { visib
   padding: 6px var(--page-pad-x) 18px;
   transition: padding-bottom 0.2s var(--ease-out);
 }
-@media (max-width: 1120px) {
+@media (max-width: 1520px) {
   .research-chat.has-mini .rc-composer-wrap { padding-bottom: 78px; }
 }
 .rc-edit-banner,

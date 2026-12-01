@@ -346,7 +346,7 @@ export function AudioEngine() {
     offerPlayer(handle);
     const offVolume = followVolume(el);
     return () => { offVolume(); withdrawPlayer(handle); };
-  }, [audio?.id]);
+  }, [audio?.id, !!src]);
 
   useEffect(() => { if (ref.current) ref.current.playbackRate = rate; }, [rate, audio?.id]);
 
