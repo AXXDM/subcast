@@ -149,7 +149,12 @@ export interface RenderVideoClipResult { videoPath: string; coverPath?: string |
 export interface VideoClipProgress { jobId: string; stage: string; progress: number; message: string }
 
 export const api = {
-  addSubscription: (input: string) => invoke<{ show?: Show; episode?: Episode }>("add_subscription", { input }),
+  addSubscription: (input: string, opts?: { htmlUrl?: string; title?: string }) =>
+    invoke<{ show?: Show; episode?: Episode }>("add_subscription", {
+      input,
+      htmlUrl: opts?.htmlUrl,
+      title: opts?.title,
+    }),
   refreshShow: (id: string) => invoke<Show>("refresh_show", { id }),
   setMenuLabels: (labels: string[]) => invoke<void>("set_menu_labels", { labels }),
   refreshAll: () => invoke<{ shows: number; newEpisodes: number; skipped: boolean }>("refresh_all"),

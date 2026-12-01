@@ -2407,6 +2407,16 @@ const dict: Record<string, string> = {
   "音频播放器升级为卡拉 OK 逐词高亮字幕，并重做桌面端字幕获取阶段卡与悬浮引擎选择器": "Smooth Karaoke-style audio subtitle reveal, redesigned three-step transcription progress cards, and floating engine picker popover",
   "P0–P2 全栈自动字幕校准：无声纹自动触发抽样、HTTP Range 播放点优先秒级同步与 VAD 毫秒级精修": "Full P0–P2 automatic subtitle alignment: silent fallback probing, playhead-first HTTP Range sync, and sub-100 ms VAD cross-correlation refinement",
   "支持直拉 YouTube 首映 / HLS WebVTT 字幕与格式降级，拦截直播流音频下载无限等待，并修复金句收藏日期显示": "Added direct YouTube HLS WebVTT CC subtitle fetching, Premiere/live-stream audio handling with ffmpeg fallback, and fixed saved quote timestamps",
+  "{n} 个订阅导入失败，可以重试或搜索替代源": "{n} subscriptions failed to import — retry or search for an alternative feed",
+  "所有失败项已处理": "All failed items resolved",
+  "多个海外播客请求超时，请检查代理设置后重试，或点右侧「搜替代源」寻找镜像源。": "Several overseas feeds timed out. Check your proxy settings and retry, or click “Find alternative” on the right.",
+  "已通过替代源订阅": "Subscribed via alternative feed",
+  "搜替代源": "Find alternative",
+  "没有找到替代源": "No alternative feeds found",
+  "正在导入 {done} / {total}（成功 {ok}）": "Importing {done} / {total} ({ok} succeeded)",
+  "重试失败的 {n} 个": "Retry {n} failed",
+  "已发现云端同步数据，开启开关或点击「立即同步」即可恢复全部订阅与记录。": "Cloud sync data found. Turn on sync or click “Sync now” to restore your subscriptions and history.",
+  "请求超时，请检查网络或稍后重试": "Request timed out. Check your network and try again later",
 };
 
 export default dict;

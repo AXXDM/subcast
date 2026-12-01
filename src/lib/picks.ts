@@ -103,10 +103,17 @@ export function youtubeChannelId(input: string) {
   return match?.[1] ?? match?.[2] ?? (match?.[3] ? `UC${match[3]}` : undefined);
 }
 
+export function xiaoyuzhouPodcastId(input: string) {
+  return input.trim().match(/xiaoyuzhoufm\.com\/podcast\/([0-9a-f]{24})/i)?.[1]?.toLowerCase();
+}
+
 export function sameFeed(left: string, right: string) {
   const leftChannel = youtubeChannelId(left);
   const rightChannel = youtubeChannelId(right);
   if (leftChannel || rightChannel) return leftChannel === rightChannel;
+  const leftXyz = xiaoyuzhouPodcastId(left);
+  const rightXyz = xiaoyuzhouPodcastId(right);
+  if (leftXyz || rightXyz) return leftXyz === rightXyz;
   return norm(left) === norm(right);
 }
 
