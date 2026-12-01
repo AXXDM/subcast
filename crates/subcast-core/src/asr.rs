@@ -450,9 +450,9 @@ where F: Fn(PathBuf) -> Fut, Fut: std::future::Future<Output = Result<T>> {
     let bin = ytdlp(data).await?;
     match job(bin.clone()).await {
         Ok(v) => Ok(v),
-        // Cancelled, timed out, or asked to sign in: a newer yt-dlp wouldn't help, and updating would only
-        // double the wait — the listener would see a timeout instead of the real reason.
-        Err(e) if e.to_string().contains("已取消") || e.to_string().contains("超时") || needs_sign_in(&e.to_string()) => Err(e),
+        // Cancelled, timed out, asked to sign in, or a live stream: a newer yt-dlp wouldn't help, and
+        // updating would only double the wait — the listener would see a timeout instead of the real reason.
+        Err(e) if e.to_string().contains("已取消") || e.to_string().contains("超时") || e.to_string().contains("正在直播或首映中") || needs_sign_in(&e.to_string()) => Err(e),
         Err(e) => match update_ytdlp(data, true).await {
             Ok(true) => job(data.join("bin").join(exe("yt-dlp"))).await,
             _ => Err(e),
@@ -627,35 +627,89 @@ fn browser_locked(msg: &str) -> bool {
 
 fn bot_check(msg: &str) -> bool { let m = msg.to_lowercase(); m.contains("confirm you") && m.contains("bot") || m.contains("sign in to confirm") }
 
-/// Downloads a video's audio (with the bot-check fallbacks). `progress` gets yt-dlp's own 0–1 percentages: a
-/// download that reports nothing leaves the interface at 0 % for a minute while it waits for a bot check.
-pub async fn youtube_audio(ytdlp: &Path, video_id: &str, dir: &Path, cancel: Arc<AtomicBool>, progress: impl Fn(f64) + Send + Sync + Clone + 'static) -> Result<PathBuf> {
-    with_bot_fallback(|extra| {
-        let (c, p) = (cancel.clone(), progress.clone());
-        async move {
-            let x: Vec<&str> = extra.iter().map(String::as_str).collect();
-            youtube_audio_with(ytdlp, video_id, dir, c, &x, p).await
+fn parse_ytdlp_progress(line: &str) -> Option<f64> {
+    if line.contains("[download]") {
+        if let Some(pct_pos) = line.find('%') {
+            let prefix = line[..pct_pos].trim_end();
+            let num_start = prefix.rfind(|c: char| !c.is_ascii_digit() && c != '.').map(|i| i + 1).unwrap_or(0);
+            if let Ok(v) = prefix[num_start..].parse::<f64>() {
+                return Some((v / 100.0).clamp(0.0, 1.0));
+            }
         }
+    }
+    if let Some(frag_idx) = line.find("(frag ") {
+        let rest = &line[frag_idx + 6..];
+        let end = rest.find(')')?;
+        let (cur_s, total_s) = rest[..end].split_once('/')?;
+        let cur: f64 = cur_s.trim().parse().ok()?;
+        let total: f64 = total_s.trim().parse().ok()?;
+        if total > 0.0 {
+            return Some((cur / total).clamp(0.0, 0.99));
+        }
+    }
+    None
+}
+
+/// Downloads a video's audio (with the bot-check fallbacks).
+pub async fn youtube_audio(
+    ytdlp: &Path,
+    ffmpeg: Option<&Path>,
+    video_id: &str,
+    dir: &Path,
+    cancel: Arc<AtomicBool>,
+    progress: impl Fn(f64) + Send + Sync + Clone + 'static,
+) -> Result<PathBuf> {
+    let ff = ffmpeg.map(Path::to_path_buf);
+    with_bot_fallback(|extra| {
+        let (c, p, ff2) = (cancel.clone(), progress.clone(), ff.clone());
+        async move { youtube_audio_with(ytdlp, ff2.as_deref(), video_id, dir, c, &extra, p).await }
     }).await
 }
 
-async fn youtube_audio_with(ytdlp: &Path, video_id: &str, dir: &Path, cancel: Arc<AtomicBool>, extra: &[&str], progress: impl Fn(f64)) -> Result<PathBuf> {
+async fn youtube_audio_with(
+    ytdlp: &Path,
+    ffmpeg: Option<&Path>,
+    video_id: &str,
+    dir: &Path,
+    cancel: Arc<AtomicBool>,
+    extra: &[String],
+    progress: impl Fn(f64),
+) -> Result<PathBuf> {
     tokio::fs::create_dir_all(dir).await?;
     let template = dir.join(format!("{video_id}.%(ext)s"));
     warm_ytdlp(ytdlp).await;
     let mut cmd = ytdlp_command(ytdlp);
-    // m4a (AAC) decodes without ffmpeg; format 18 (mp4 with AAC audio) is the fallback every video has.
-    cmd.args(["-f", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/18", "--no-playlist", "--no-part", "--newline"]).args(extra).arg("-o").arg(&template);
+    // Prefer direct m4a/mp4a (decodes without ffmpeg), then mp4 audio / HLS audio-only premieres (234/233),
+    // format 18 (360p mp4), and finally any audio stream so live/premiere broadcasts never fail on format selection.
+    cmd.args([
+        "-f",
+        "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp4]/234/233/18/bestaudio/best[acodec!=none]",
+        "--match-filter",
+        "!is_live",
+        "-N",
+        "8",
+        "--no-playlist",
+        "--no-part",
+        "--newline",
+    ]);
+    if let Some(ff) = ffmpeg {
+        cmd.arg("--ffmpeg-location").arg(ff);
+    }
+    cmd.args(extra).arg("-o").arg(&template);
     cmd.arg(format!("https://www.youtube.com/watch?v={video_id}")).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().context("无法启动 yt-dlp")?;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<f64>();
+    let live_skipped = Arc::new(AtomicBool::new(false));
+    let live_flag = live_skipped.clone();
     let reader = tokio::spawn(async move {
         let Some(s) = stdout else { return };
-        let re = regex::Regex::new(r"\[download\]\s+([\d.]+)%").unwrap();
         let mut lines = BufReader::new(s).lines();
         while let Ok(Some(l)) = lines.next_line().await {
-            if let Some(v) = re.captures(&l).and_then(|c| c[1].parse::<f64>().ok()) { let _ = tx.send(v / 100.0); }
+            if l.contains("does not pass filter (!is_live)") {
+                live_flag.store(true, Ordering::Relaxed);
+            }
+            if let Some(p) = parse_ytdlp_progress(&l) { let _ = tx.send(p); }
         }
     });
     let tail = tokio::spawn(async move {
@@ -664,11 +718,15 @@ async fn youtube_audio_with(ytdlp: &Path, video_id: &str, dir: &Path, cancel: Ar
         text
     });
     loop {
-        while let Ok(v) = rx.try_recv() { progress(v.min(0.99)); }
+        while let Ok(p) = rx.try_recv() { progress(p); }
         if cancel.load(Ordering::Relaxed) { let _ = child.kill().await; return Err(anyhow!("已取消")); }
         if let Some(status) = child.try_wait()? {
             let _ = reader.await;
+            while let Ok(p) = rx.try_recv() { progress(p); }
             let last = tail.await.unwrap_or_default();
+            if live_skipped.load(Ordering::Relaxed) {
+                return Err(anyhow!("这个视频正在直播或首映中，暂时无法下载完整音频；若有 CC 字幕可先点「重新获取官方字幕」，或等播完后再转写"));
+            }
             if !status.success() {
                 return Err(anyhow!("下载 YouTube 音频失败：{}", last.chars().take(200).collect::<String>()));
             }
@@ -678,7 +736,8 @@ async fn youtube_audio_with(ytdlp: &Path, video_id: &str, dir: &Path, cancel: Ar
     }
     let mut entries = tokio::fs::read_dir(dir).await?;
     while let Some(e) = entries.next_entry().await? {
-        if e.file_name().to_string_lossy().starts_with(video_id) { return Ok(e.path()); }
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(video_id) && !name.ends_with(".part") && !name.ends_with(".ytdl") { return Ok(e.path()); }
     }
     Err(anyhow!("没有找到下载的音频"))
 }
@@ -700,8 +759,8 @@ async fn youtube_video_with(ytdlp: &Path, ffmpeg: Option<&Path>, video_id: &str,
     let mut cmd = ytdlp_command(ytdlp);
     match ffmpeg {
         // yt-dlp's format sort puts the original-language audio first, so an AI dub isn't what gets saved.
-        Some(ff) => { cmd.args(["-f", "bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/18", "--merge-output-format", "mp4", "--ffmpeg-location"]).arg(ff); }
-        None => { cmd.args(["-f", "18/best[ext=mp4]"]); }
+        Some(ff) => { cmd.args(["-f", "bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=720][vcodec^=avc1]+bestaudio/best[height<=720][ext=mp4]/18/best", "--merge-output-format", "mp4", "--ffmpeg-location"]).arg(ff); }
+        None => { cmd.args(["-f", "18/best[ext=mp4]/best"]); }
     }
     cmd.args(["--no-playlist", "--no-part", "--newline"]).args(extra).arg("-o").arg(&template);
     cmd.arg(format!("https://www.youtube.com/watch?v={video_id}")).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
@@ -755,18 +814,11 @@ pub async fn youtube_stream_url(ytdlp: &Path, video_id: &str, hls: bool, fresh: 
     // An address is reused until 20 minutes before YouTube's own expiry (about 6 hours), across restarts.
     let key = format!("{video_id}|{hls}");
     if !fresh { if let Some(url) = streams::get(&key) { return Ok(url); } }
-    // A lookup that just heard "sign in" is answered at once: the second caller would only queue behind the
-    // first one and then run the same 15–25 s yt-dlp again. `fresh` skips this (sign-in retry, retry button).
-    if !fresh && sign_in_recent(video_id) { return Err(anyhow!(YT_NEEDS_SIGN_IN)); }
-    let url = with_bot_fallback(|extra| async move { stream_once(ytdlp, video_id, hls, &extra).await })
-        .await
-        .map_err(|e| {
-            if needs_sign_in(&e.to_string()) { note_sign_in(video_id); }
-            e
-        })?;
-    SIGN_IN_UNTIL.lock().remove(video_id);
-    streams::put(&key, &url);
-    Ok(url)
+    let (hls_url, mp4_url) = with_bot_fallback(|extra| async move { stream_once(ytdlp, video_id, hls, &extra).await }).await?;
+    if let Some(ref u) = hls_url { streams::put(&format!("{video_id}|true"), u); }
+    if let Some(ref u) = mp4_url { streams::put(&format!("{video_id}|false"), u); }
+    if hls { hls_url.or(mp4_url) } else { mp4_url }
+        .ok_or_else(|| anyhow!("这个视频没有可直接播放的格式"))
 }
 
 /// Each video's length (seconds) as yt-dlp last reported it, for episodes whose feed gave none.
@@ -840,7 +892,26 @@ pub fn audio_rank(f: &serde_json::Value) -> i64 {
     f["language_preference"].as_i64().unwrap_or(0) + if note.contains("original") { 100 } else { 0 } - if note.contains("dubbed") { 100 } else { 0 }
 }
 
-async fn stream_once(ytdlp: &Path, video_id: &str, hls: bool, extra: &[String]) -> Result<String> {
+fn pick_streams(formats: &[serde_json::Value]) -> (Option<String>, Option<String>) {
+    let hls = formats
+        .iter()
+        .filter(|f| f["protocol"].as_str().is_some_and(|p| p.starts_with("m3u8")))
+        .find_map(|f| f["manifest_url"].as_str().map(str::to_string));
+    // Progressive files with both audio and video (format 18, 360p, is the one nearly every video has).
+    let mp4 = formats
+        .iter()
+        .rev()
+        .filter(|f| {
+            f["vcodec"].as_str().is_some_and(|v| v != "none")
+                && f["acodec"].as_str().is_some_and(|a| a != "none")
+                && f["protocol"].as_str() == Some("https")
+        })
+        .max_by_key(|f| (audio_rank(f), f["ext"].as_str() == Some("mp4"), f["height"].as_i64().unwrap_or(0)))
+        .and_then(|f| f["url"].as_str().map(str::to_string));
+    (hls, mp4)
+}
+
+async fn stream_once(ytdlp: &Path, video_id: &str, hls: bool, extra: &[String]) -> Result<(Option<String>, Option<String>)> {
     warm_ytdlp(ytdlp).await;
     let mut cmd = ytdlp_command(ytdlp);
     cmd.args(["-j", "--no-playlist", "--no-warnings"]).args(extra);
@@ -851,17 +922,12 @@ async fn stream_once(ytdlp: &Path, video_id: &str, hls: bool, extra: &[String]) 
     })?;
     if let Some(d) = info["duration"].as_f64().filter(|d| *d > 0.0) { DURATIONS.lock().insert(video_id.to_string(), d); }
     let formats = info["formats"].as_array().cloned().unwrap_or_default();
-    if hls {
-        if let Some(u) = formats.iter().filter(|f| f["protocol"].as_str().is_some_and(|p| p.starts_with("m3u8"))).find_map(|f| f["manifest_url"].as_str()) {
-            return Ok(u.to_string());
-        }
+    let (hls_url, mp4_url) = pick_streams(&formats);
+    let wanted = if hls { hls_url.as_ref().or(mp4_url.as_ref()) } else { mp4_url.as_ref() };
+    if wanted.is_none() {
+        return Err(anyhow!("这个视频没有可直接播放的格式"));
     }
-    // Progressive files with both audio and video (format 18, 360p, is the one nearly every video has).
-    formats.iter().rev()
-        .filter(|f| f["vcodec"].as_str().is_some_and(|v| v != "none") && f["acodec"].as_str().is_some_and(|a| a != "none") && f["protocol"].as_str() == Some("https"))
-        .max_by_key(|f| (audio_rank(f), f["ext"].as_str() == Some("mp4"), f["height"].as_i64().unwrap_or(0)))
-        .and_then(|f| f["url"].as_str().map(str::to_string))
-        .ok_or_else(|| anyhow!("这个视频没有可直接播放的格式"))
+    Ok((hls_url, mp4_url))
 }
 
 fn collect_ytdlp_tracks(obj: Option<&serde_json::Map<String, serde_json::Value>>, auto: bool, out: &mut Vec<crate::youtube::Track>) {
@@ -1177,6 +1243,54 @@ fn emit(v: serde_json::Value) {
     let _ = out.flush();
 }
 
+/// Returns whether symphonia can probe and decode at least one audio track in `path`.
+pub fn can_decode(path: &Path) -> bool {
+    use symphonia::core::{codecs::DecoderOptions, formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) { hint.with_extension(ext); }
+    let Ok(probed) = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()) else {
+        return false;
+    };
+    let Some(track) = probed.format.tracks().iter().find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some()) else {
+        return false;
+    };
+    symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).is_ok()
+}
+
+/// Converts any audio/video container (e.g. HLS MPEG-TS or WebM/Opus) to 16 kHz mono WAV via ffmpeg.
+pub async fn transcode_to_wav_16k(ffmpeg: &Path, src: &Path, dest: &Path, cancel: &AtomicBool) -> Result<()> {
+    let mut cmd = tokio::process::Command::new(ffmpeg);
+    cmd.args(["-y", "-v", "error", "-i"]).arg(src).args(["-vn", "-ac", "1", "-ar", "16000", "-f", "wav"]).arg(dest)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+    let mut child = cmd.spawn().context("无法启动 ffmpeg")?;
+    let stderr = child.stderr.take();
+    let tail = tokio::spawn(async move {
+        let mut text = String::new();
+        if let Some(s) = stderr {
+            let mut lines = BufReader::new(s).lines();
+            while let Ok(Some(l)) = lines.next_line().await { text = l; }
+        }
+        text
+    });
+    loop {
+        if cancel.load(Ordering::Relaxed) { let _ = child.kill().await; return Err(anyhow!("已取消")); }
+        if let Some(status) = child.try_wait()? {
+            let last = tail.await.unwrap_or_default();
+            if !status.success() {
+                return Err(anyhow!("音频格式转换失败：{}", last.chars().take(200).collect::<String>()));
+            }
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 /// Decodes any mp3/m4a/aac/wav/flac/ogg file to 16 kHz mono f32, the input whisper.cpp wants.
 pub fn decode_16k_mono(path: &Path) -> Result<Vec<f32>> {
     // Mixed down and resampled packet by packet: only the 16 kHz result is kept.
@@ -1383,7 +1497,13 @@ mod scan_tests {
         for src in found {
             let name = src.file_name().unwrap().to_string_lossy().to_string();
             let Some(engine) = engine_of(&name) else { continue };
-            if looks_like_model(&src, engine) { std::os::unix::fs::symlink(&src, models_dir(&data).join(&name)).unwrap(); }
+            if looks_like_model(&src, engine) {
+                let dest = models_dir(&data).join(&name);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&src, &dest).unwrap();
+                #[cfg(windows)]
+                std::fs::hard_link(&src, &dest).or_else(|_| std::os::windows::fs::symlink_file(&src, &dest)).unwrap();
+            }
         }
         let list = list_models(&data);
         let medium = list.iter().find(|m| m.id == "file:ggml-medium.bin").expect("found model listed");
@@ -1482,5 +1602,33 @@ mod ytdlp_version_tests {
         assert_eq!(info.tracks.len(), 2);
         assert!(info.tracks.iter().any(|t| !t.auto && t.language == "zh-Hans" && t.base_url.ends_with("zh.json3")));
         assert!(info.tracks.iter().any(|t| t.auto && t.language == "en" && t.base_url.ends_with("en-orig.json3")));
+    }
+
+    #[test]
+    fn picks_both_hls_and_mp4_streams() {
+        let formats = vec![
+            serde_json::json!({"protocol": "m3u8_native", "manifest_url": "https://manifest.googlevideo.com/hls.m3u8"}),
+            serde_json::json!({"protocol": "https", "ext": "mp4", "height": 360, "vcodec": "avc1", "acodec": "mp4a", "format_note": "English original", "url": "https://rr1.googlevideo.com/360.mp4"}),
+            serde_json::json!({"protocol": "https", "ext": "mp4", "height": 720, "vcodec": "avc1", "acodec": "mp4a", "format_note": "dubbed", "url": "https://rr1.googlevideo.com/dub.mp4"}),
+        ];
+        let (hls, mp4) = super::pick_streams(&formats);
+        assert_eq!(hls.as_deref(), Some("https://manifest.googlevideo.com/hls.m3u8"));
+        assert_eq!(mp4.as_deref(), Some("https://rr1.googlevideo.com/360.mp4"));
+
+        let mp4_only = vec![
+            serde_json::json!({"protocol": "https", "ext": "mp4", "height": 360, "vcodec": "avc1", "acodec": "mp4a", "url": "https://rr1.googlevideo.com/only.mp4"}),
+        ];
+        let (hls2, mp42) = super::pick_streams(&mp4_only);
+        assert!(hls2.is_none());
+        assert_eq!(mp42.as_deref(), Some("https://rr1.googlevideo.com/only.mp4"));
+    }
+
+    #[test]
+    fn parses_ytdlp_download_and_frag_progress() {
+        assert!((super::parse_ytdlp_progress("[download]  42.3% of ~ 120.50MiB at 2.10MiB/s ETA 00:32").unwrap() - 0.423).abs() < 1e-6);
+        assert!((super::parse_ytdlp_progress("[download] 100% of 10.00MiB in 00:02").unwrap() - 1.0).abs() < 1e-6);
+        assert!((super::parse_ytdlp_progress("[download]   0.0% of ~ 50.00MiB at  100.00KiB/s ETA Unknown (frag 12/120)").unwrap() - 0.0).abs() < 1e-6);
+        assert!((super::parse_ytdlp_progress("[download] Downloading fragment 12 (frag 12/120)").unwrap() - 0.1).abs() < 1e-6);
+        assert!(super::parse_ytdlp_progress("[info] iiM5A0xa5Gg: Downloading webpage").is_none());
     }
 }

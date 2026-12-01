@@ -197,6 +197,14 @@ pub struct SyncReport {
 
 pub fn canonical_feed_key(url: &str) -> String {
     let trimmed = url.trim();
+    if trimmed.to_ascii_lowercase().contains("xiaoyuzhoufm.com/podcast/") {
+        if let Some(pid) = crate::feeds::extract_xyz_pid(trimmed) {
+            return format!("https://www.xiaoyuzhoufm.com/podcast/{pid}");
+        }
+    }
+    if let Some(ch_id) = crate::feeds::youtube_channel_id_from_feed(trimmed) {
+        return format!("https://www.youtube.com/channel/{ch_id}");
+    }
     if trimmed.contains('?') || trimmed.contains('#') {
         trimmed.to_string()
     } else {
@@ -1171,25 +1179,35 @@ async fn apply_merged_to_local(
         }
     }
 
-    // Fetch newly discovered subscriptions concurrently (bounded to 4 at once).
-    let slots = tokio::sync::Semaphore::new(4);
+    // Fetch newly discovered subscriptions concurrently (bounded to 6 at once, 8s per show, 25s batch deadline).
+    let slots = tokio::sync::Semaphore::new(6);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     let fetched = futures_util::future::join_all(to_add.iter().map(|sub| {
         let slots = &slots;
         async move {
-            let _permit = slots.acquire().await;
+            let permit = match tokio::time::timeout_at(deadline, slots.acquire()).await {
+                Ok(Ok(p)) => p,
+                _ => return (sub, false),
+            };
+            let _permit = permit;
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remain.is_zero() {
+                return (sub, false);
+            }
+            let wait = remain.min(Duration::from_secs(8));
             let res = tokio::time::timeout(
-                Duration::from_secs(20),
+                wait,
                 ops::add_subscription(ctx, &sub.feed_url),
             )
             .await;
-            (sub, res)
+            let ok = matches!(res, Ok(Ok(ref a)) if a.show.is_some());
+            (sub, ok)
         }
     }))
     .await;
 
     let mut added_shows = 0usize;
-    for (sub, res) in fetched {
-        let ok = matches!(res, Ok(Ok(ref a)) if a.show.is_some());
+    for (sub, ok) in fetched {
         if !ok {
             let id = crate::short_hash(&sub.feed_url, 16);
             let placeholder = Show {
@@ -1203,6 +1221,7 @@ async fn apply_merged_to_local(
                 description: None,
                 updated_at: 0,
                 unplayed: 0,
+                ..Default::default()
             };
             let conn = ctx.db.lock();
             let _ = db::upsert_show(&conn, &placeholder);
@@ -1421,6 +1440,12 @@ async fn run_backend(
         }
     };
 
+    let local_is_empty = local.subscriptions.is_empty()
+        && local.episodes.is_empty()
+        && local.favorites.is_none()
+        && local.notes.is_none()
+        && local.content_index.is_empty();
+
     let res: Result<(BackendSyncSummary, bool, bool)> = async {
         match backend {
             "icloud" => {
@@ -1458,9 +1483,10 @@ async fn run_backend(
                 } else {
                     0
                 };
-                let needs_write = remote
-                    .as_ref()
-                    .is_none_or(|r| !snapshots_content_equal(r, &merged));
+                let needs_write = match remote.as_ref() {
+                    None => !local_is_empty,
+                    Some(r) => !snapshots_content_equal(r, &merged),
+                };
                 if needs_write {
                     write_icloud_snapshot(&dir, &merged)?;
                 }
@@ -1514,9 +1540,10 @@ async fn run_backend(
                 } else {
                     0
                 };
-                let needs_write = remote
-                    .as_ref()
-                    .is_none_or(|r| !snapshots_content_equal(r, &merged));
+                let needs_write = match remote.as_ref() {
+                    None => !local_is_empty,
+                    Some(r) => !snapshots_content_equal(r, &merged),
+                };
                 if needs_write {
                     write_webdav_snapshot(&cfg.webdav_url, &cfg.webdav_path, &user, &pass, &merged).await?;
                 }
@@ -1945,5 +1972,41 @@ mod tests {
         write_webdav_snapshot(&base_url, "/SubCast", "alice", "secret", &snap2).await.unwrap();
         let loaded2 = read_webdav_snapshot(&base_url, "/SubCast", "alice", "secret").await.unwrap().unwrap();
         assert!(snapshots_content_equal(&snap2, &loaded2));
+    }
+
+    #[tokio::test]
+    async fn empty_local_does_not_overwrite_missing_remote_snapshot() {
+        let base = std::env::temp_dir().join(format!("subcast-empty-sync-test-{}", uuid::Uuid::new_v4()));
+        let sync_dir = base.join("icloud");
+        std::fs::create_dir_all(&sync_dir).unwrap();
+        let ctx = CoreCtx::open(Some(base.join("dev"))).unwrap();
+        ops::set_settings(
+            &ctx,
+            &serde_json::json!({
+                "sync": {
+                    "icloudEnabled": true,
+                    "icloudDir": sync_dir.to_string_lossy(),
+                    "syncProgress": true,
+                    "syncContent": true
+                }
+            }),
+        )
+        .unwrap();
+
+        let report = sync_run(&ctx, Some("icloud")).await.unwrap();
+        assert!(report.results[0].error.is_none());
+        assert!(!report.results[0].uploaded);
+        assert!(!sync_dir.join(SYNC_FILE_NAME).exists());
+
+        assert_eq!(
+            canonical_feed_key("http://xiaoyuzhoufm.com/podcast/626B46EA9CBBF0451CF5A962/"),
+            "https://www.xiaoyuzhoufm.com/podcast/626b46ea9cbbf0451cf5a962"
+        );
+        assert_eq!(
+            canonical_feed_key("https://www.youtube.com/feeds/videos.xml?playlist_id=UULFLA_DiR1FfKNvjuUpBHmylQ"),
+            "https://www.youtube.com/channel/UCLA_DiR1FfKNvjuUpBHmylQ"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

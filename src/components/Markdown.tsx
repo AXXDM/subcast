@@ -4,10 +4,18 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { parseClock } from "../lib/format";
 import { t, useLang } from "../lib/i18n";
 
-// A small Markdown renderer for model answers: headings, code blocks, lists, bold, italic, links, inline code, and [mm:ss] timestamps that seek.
-const INLINE = /(\*\*[^*]+\*\*|\*(?!\s)[^*]+(?<!\s)\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\[\d{1,2}:\d{2}(?::\d{2})?(?:\s*[-–~至]\s*\d{1,2}:\d{2}(?::\d{2})?)?\](?:\s*[-–~至]\s*\[\d{1,2}:\d{2}(?::\d{2})?\])?)/g;
+// A small Markdown renderer for model answers: headings, code blocks, lists, bold, italic, links, inline code, citations, and [mm:ss] timestamps that seek.
+const INLINE = /(\*\*[^*]+\*\*|\*(?!\s)[^*]+(?<!\s)\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\[E\d+(?:\s*@\s*\d{1,2}:\d{2}(?::\d{2})?)?\]|\[\d{1,2}:\d{2}(?::\d{2})?(?:\s*[-–~至]\s*\d{1,2}:\d{2}(?::\d{2})?)?\](?:\s*[-–~至]\s*\[\d{1,2}:\d{2}(?::\d{2})?\])?)/g;
 
-function inline(text: string, onSeek: (t: number) => void, key: string, onClip?: (start: number, end?: number) => void): ReactNode[] {
+export type CiteRenderer = (id: string, ts?: number) => ReactNode;
+
+function inline(
+  text: string,
+  onSeek: (t: number) => void,
+  key: string,
+  onClip?: (start: number, end?: number) => void,
+  renderCite?: CiteRenderer,
+): ReactNode[] {
   return text.split(INLINE).map((part, i) => {
     const k = `${key}-${i}`;
     if (part.startsWith("**") && part.endsWith("**")) return <strong key={k}>{part.slice(2, -2)}</strong>;
@@ -16,6 +24,11 @@ function inline(text: string, onSeek: (t: number) => void, key: string, onClip?:
     const linkMatch = part.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/);
     if (linkMatch) {
       return <a key={k} href={linkMatch[2]} className="notes-link" onClick={(e) => { e.preventDefault(); void openUrl(linkMatch[2]); }}>{linkMatch[1]}</a>;
+    }
+    const citeMatch = part.match(/^\[(E\d+)(?:\s*@\s*(\d{1,2}:\d{2}(?::\d{2})?))?\]$/);
+    if (citeMatch && renderCite) {
+      const ts = citeMatch[2] ? (parseClock(citeMatch[2]) ?? undefined) : undefined;
+      return <Fragment key={k}>{renderCite(citeMatch[1], ts)}</Fragment>;
     }
     if (part.startsWith("[")) {
       const stamps = [...part.matchAll(/\b(\d{1,2}:\d{2}(?::\d{2})?)\b/g)];
@@ -49,7 +62,17 @@ function inline(text: string, onSeek: (t: number) => void, key: string, onClip?:
 }
 
 /** Memoised: a long conversation re-parses only the answer that changed. */
-export const Markdown = memo(function Markdown({ text, onSeek, onClip }: { text: string; onSeek: (t: number) => void; onClip?: (start: number, end?: number) => void }) {
+export const Markdown = memo(function Markdown({
+  text,
+  onSeek,
+  onClip,
+  renderCite,
+}: {
+  text: string;
+  onSeek: (t: number) => void;
+  onClip?: (start: number, end?: number) => void;
+  renderCite?: CiteRenderer;
+}) {
   useLang((s) => s.lang); // memoised: follow a language change itself
   const blocks: ReactNode[] = [];
   let list: ReactNode[] = [];
@@ -70,8 +93,8 @@ export const Markdown = memo(function Markdown({ text, onSeek, onClip }: { text:
     const k = `t${blocks.length}`;
     blocks.push(
       <div key={k} className="md-table"><table>
-        <thead><tr>{head.map((c, j) => <th key={j}>{inline(c, onSeek, `${k}h${j}`, onClip)}</th>)}</tr></thead>
-        <tbody>{body.map((r, i) => <tr key={i}>{r.map((c, j) => <td key={j}>{inline(c, onSeek, `${k}${i}-${j}`, onClip)}</td>)}</tr>)}</tbody>
+        <thead><tr>{head.map((c, j) => <th key={j}>{inline(c, onSeek, `${k}h${j}`, onClip, renderCite)}</th>)}</tr></thead>
+        <tbody>{body.map((r, i) => <tr key={i}>{r.map((c, j) => <td key={j}>{inline(c, onSeek, `${k}${i}-${j}`, onClip, renderCite)}</td>)}</tr>)}</tbody>
       </table></div>,
     );
     rows = [];
@@ -105,15 +128,15 @@ export const Markdown = memo(function Markdown({ text, onSeek, onClip }: { text:
       ordered = isOrdered;
       const stamped = /^\[\d{1,2}:\d{2}/.test(bullet[2]);
       timeline &&= stamped;
-      list.push(<li key={i} className={stamped ? "ts-item" : undefined}>{inline(bullet[2], onSeek, `b${i}`, onClip)}</li>);
+      list.push(<li key={i} className={stamped ? "ts-item" : undefined}>{inline(bullet[2], onSeek, `b${i}`, onClip, renderCite)}</li>);
       return;
     }
-    if (line.trim().startsWith(">")) { flush(); blocks.push(<blockquote key={i}>{inline(line.trim().replace(/^>\s*/, ""), onSeek, `q${i}`, onClip)}</blockquote>); return; }
+    if (line.trim().startsWith(">")) { flush(); blocks.push(<blockquote key={i}>{inline(line.trim().replace(/^>\s*/, ""), onSeek, `q${i}`, onClip, renderCite)}</blockquote>); return; }
     flush();
     const heading = line.match(/^(#{1,4})\s+(.*)$/);
-    if (heading) blocks.push(heading[1].length <= 2 ? <h3 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip)}</h3> : <h4 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip)}</h4>);
+    if (heading) blocks.push(heading[1].length <= 2 ? <h3 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip, renderCite)}</h3> : <h4 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip, renderCite)}</h4>);
     else if (line.trim() === "---") blocks.push(<hr key={i} />);
-    else if (line.trim()) blocks.push(<p key={i}>{inline(line, onSeek, `p${i}`, onClip)}</p>);
+    else if (line.trim()) blocks.push(<p key={i}>{inline(line, onSeek, `p${i}`, onClip, renderCite)}</p>);
   });
   if (inCode) flushCode();
   flush();

@@ -172,6 +172,11 @@ export function ModelSettings({ ProviderEditor }: { ProviderEditor: (props: { p:
               <p className="muted small">{settings.translateQuality === "best" ? t("翻完再通读润色一遍，更准，时间和费用约多一倍。") : t("一遍翻完，最快。")}</p>
             </>
           )}
+          <div className="reading-row">
+            <span>{t("思考模式")}</span>
+            <Seg value={settings.thinkingMode ?? "auto"} options={[["auto", t("自动")], ["off", t("关闭")], ["high", t("深度")]]} onChange={(m) => void saveSettings({ thinkingMode: m })} />
+          </div>
+          <p className="muted small">{t("对支持推理的 DeepSeek / Claude / OpenAI / Gemini 模型生效：导读、金句和跨播客研究可按需调节思考深度。")}</p>
         </div>
       )}
     </div>

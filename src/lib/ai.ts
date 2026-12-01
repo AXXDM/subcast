@@ -184,19 +184,19 @@ const ANSWER_LANG: Record<Lang, string> = { "zh-CN": "简体中文", "zh-TW": "�
 const answerLang = () => ANSWER_LANG[lang()];
 
 // i18n-ignore-start (prompts sent to the model)
-const QA_SYSTEM = (title: string, show: string, transcript: string, instruction?: string) => `你是 SubCast 的节目助手，帮助中文用户理解一期海外播客/视频。
+const QA_SYSTEM = (title: string, show: string, contextBlock: string, instruction?: string, isOfficial?: boolean) => `你是 SubCast 的节目助手，帮助用户深入理解一期播客/视频。
 节目：${show}
 本期：${title}
 
-下面是本期带时间戳的完整文字稿（可能是自动识别，个别词有误；「｜」后是中文译文）：
+下面是本期${isOfficial ? "的官方逐字稿/原文资料" : "带时间戳的完整文字稿（可能是自动识别，个别词有误；「｜」后是中文译文）"}：
 <transcript>
-${transcript}
+${contextBlock}
 </transcript>
 
 回答规则：
 - 用${answerLang()}回答，先给结论，再给依据；适度使用小标题和列表。
-- 只根据文字稿回答；文字稿没有涉及的，明确说「节目里没有提到」，可以补充常识但要标明。
-- 引用原话或观点时附上时间戳，格式严格为 [mm:ss] 或 [h:mm:ss]，例如 [12:34]，方便用户点击跳转；如果是推荐整段精彩对话，可用区间格式 [12:34]-[13:20] 方便一键剪成视频切片。
+- 只根据材料回答；材料没有涉及的，明确说「节目里没有提到」，可以补充常识但要标明。
+- ${isOfficial ? "如有清晰出处或章节可简要标注。" : "引用原话或观点时附上时间戳，格式严格为 [mm:ss] 或 [h:mm:ss]，例如 [12:34]，方便点击跳转；如果是推荐整段精彩对话，可用区间格式 [12:34]-[13:20] 方便剪辑视频切片。"}
 - 涉及人名、公司、术语时，第一次出现给出中文并保留英文原文。${instruction?.trim() ? `
 
 用户的长期偏好（在不违背以上规则的前提下照做）：
@@ -205,10 +205,367 @@ ${instruction.trim()}
 </user_preferences>` : ""}`;
 // i18n-ignore-end
 
-export function askEpisode(opts: { provider: Provider; title: string; show: string; transcript: string; history: ChatMessage[]; instruction?: string; onDelta: (t: string) => void; signal?: AbortSignal }) {
+export function askEpisode(opts: {
+  provider: Provider;
+  title: string;
+  show: string;
+  transcript?: string;
+  contextBlock?: string;
+  isOfficial?: boolean;
+  history: ChatMessage[];
+  instruction?: string;
+  onDelta: (t: string) => void;
+  signal?: AbortSignal;
+}) {
   const messages = opts.history.map(({ role, content }) => ({ role, content }));
-  return llmChat({ provider: opts.provider, system: QA_SYSTEM(opts.title, opts.show, opts.transcript, opts.instruction), messages, maxTokens: 8000, onDelta: opts.onDelta, signal: opts.signal });
+  const ctx = opts.contextBlock ?? opts.transcript ?? "";
+  return llmChat({
+    provider: opts.provider,
+    system: QA_SYSTEM(opts.title, opts.show, ctx, opts.instruction, opts.isOfficial),
+    messages,
+    maxTokens: 32_768,
+    onDelta: opts.onDelta,
+    signal: opts.signal,
+  });
 }
+
+// i18n-ignore-start (prompts sent to the model)
+const ARTICLE_SYSTEM = (title: string, show: string, isOfficial?: boolean) => `你是一位擅长把深度长谈改写成高质量中文深度长文的编辑（类似《晚点》《人物》《少数派》或乔木精读专栏的风格）。
+节目：${show}
+本期：${title}
+
+请基于用户提供的${isOfficial ? "官方原文稿件" : "节目完整文稿"}，用${answerLang()}写一篇结构清晰、可直接独立阅读的深度解读长文：
+要求：
+1. 开篇 200 字内交代对话背景、核心议题以及为什么这期值得读。
+2. 用 4–7 个有洞察力的主题小标题组织全文，每个小标题下写透逻辑链条、细节案例、数字依据与不同观点的交锋，不要流水账式的「接着他聊了…」。
+3. 适时保留核心原话（可中英对照或用引用块呈现），不要编造节目里没说过的内容。
+4. 结尾用「最后」或「延伸思考」收束，提炼 2–3 条对听众最有启发的思考或行动线索。`;
+
+export async function writeArticle(opts: {
+  provider: Provider;
+  title: string;
+  show: string;
+  contextBlock: string;
+  isOfficial?: boolean;
+  onDelta: (t: string) => void;
+  signal?: AbortSignal;
+}) {
+  const content = opts.contextBlock.slice(0, 300_000);
+  return llmChat({
+    provider: opts.provider,
+    system: ARTICLE_SYSTEM(opts.title, opts.show, opts.isOfficial),
+    messages: [{ role: "user", content: `<material>\n${content}\n</material>\n\n请写出完整深度解读长文。` }],
+    maxTokens: 32_768,
+    onDelta: opts.onDelta,
+    signal: opts.signal,
+  });
+}
+
+export async function summarizeSnip(opts: {
+  provider: Provider;
+  title: string;
+  linesText: string;
+  signal?: AbortSignal;
+}): Promise<{ zh: string; note?: string }> {
+  const sys = `你帮助播客听众把当前听到的约 30 秒片段提炼成一条值得收藏的金句卡片。
+用${answerLang()}输出 JSON：{"zh":"精炼准确的金句或核心观点（1–2 句，不超过 80 字）","note":"一句话语境或启发（可选，不超过 45 字）"}
+只输出 JSON，不要 Markdown 代码块。`;
+  const raw = await llmChat({
+    provider: opts.provider,
+    system: sys,
+    messages: [{ role: "user", content: `单集：${opts.title}\n片段：\n${opts.linesText}` }],
+    maxTokens: 600,
+    jsonMode: true,
+    quick: true,
+    signal: opts.signal,
+  });
+  try {
+    const parsed = JSON.parse(stripFence(raw)) as { zh?: string; note?: string };
+    if (parsed.zh?.trim()) return { zh: parsed.zh.trim(), note: parsed.note?.trim() || undefined };
+  } catch { /* fall through */ }
+  return { zh: raw.trim().slice(0, 120) };
+}
+
+export interface AiQuote {
+  id: string;
+  zh: string;
+  orig: string;
+  start?: number;
+  speaker?: string;
+  note?: string;
+  featured?: boolean;
+}
+
+function stripFence(s: string): string {
+  const trimmed = s.trim();
+  const m = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return m ? m[1].trim() : trimmed;
+}
+
+function parseJsonArray<T = Record<string, unknown>>(raw: string): T[] {
+  const clean = stripFence(raw);
+  try {
+    const parsed = JSON.parse(clean);
+    if (Array.isArray(parsed)) return parsed;
+    if (parsed && Array.isArray(parsed.quotes)) return parsed.quotes;
+    if (parsed && Array.isArray(parsed.chapters)) return parsed.chapters;
+    if (parsed && Array.isArray(parsed.terms)) return parsed.terms;
+    if (parsed && Array.isArray(parsed.items)) return parsed.items;
+  } catch {
+    const m = clean.match(/\[[\s\S]*\]/);
+    if (m) {
+      try {
+        const arr = JSON.parse(m[0]);
+        if (Array.isArray(arr)) return arr;
+      } catch { /* ignore */ }
+    }
+  }
+  return [];
+}
+
+export function normalizeAiQuotes(rawItems: Record<string, unknown>[]): AiQuote[] {
+  const out: AiQuote[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < rawItems.length; i++) {
+    const it = rawItems[i];
+    const zh = String(it.zh ?? it.text ?? it.quote ?? "").trim();
+    const orig = String(it.orig ?? it.original ?? "").trim();
+    const key = (zh || orig).toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const rawStart = typeof it.start === "number" ? it.start : typeof it.time === "number" ? it.time : undefined;
+    out.push({
+      id: `q-${i}-${Math.random().toString(36).slice(2, 6)}`,
+      zh: zh || orig,
+      orig: orig && orig !== zh ? orig : "",
+      start: typeof rawStart === "number" && Number.isFinite(rawStart) ? Math.max(0, Math.round(rawStart)) : undefined,
+      speaker: typeof it.speaker === "string" ? it.speaker.trim() || undefined : undefined,
+      note: typeof it.note === "string" ? it.note.trim() || undefined : undefined,
+      featured: Boolean(it.featured),
+    });
+  }
+  return out;
+}
+
+export async function mineSegmentQuotes(opts: {
+  provider: Provider;
+  title: string;
+  chunkText: string;
+  exclude?: string[];
+  signal?: AbortSignal;
+}): Promise<AiQuote[]> {
+  const excludeBlock = opts.exclude?.length ? `\n避免重复这些已提取的句子：\n${opts.exclude.slice(0, 20).join("\n")}` : "";
+  const sys = `你是一个眼光极准的播客金句编辑。请从下面这小节带时间戳的文稿里，挑出 3–5 句最有洞察力、反常识、有画面感或打动人心的原话。
+规则：
+- 只选对话中真实出现过的表达，不要自己编造。
+- "zh" 用流畅自然的${answerLang()}呈现（如果原话本身就是中文则微调标点保留原味）；"orig" 保留原文（若原话与中文相同则留空 ""）。
+- "start" 为这句在文稿里对应的整数秒数（由 [mm:ss] 换算为秒）。
+- "speaker" 为说话人名字（若可辨识），"note" 用一句话点出这句话为什么好（不超过 35 字）。
+输出 JSON 对象：{"quotes":[{"zh":string,"orig":string,"start":number,"speaker":string,"note":string}]}${excludeBlock}`;
+  const raw = await llmChat({
+    provider: opts.provider,
+    system: sys,
+    messages: [{ role: "user", content: `节目《${opts.title}》片段：\n${opts.chunkText}` }],
+    maxTokens: 2400,
+    jsonMode: true,
+    quick: true,
+    signal: opts.signal,
+  });
+  return normalizeAiQuotes(parseJsonArray(raw));
+}
+
+export async function curateFinalQuotes(opts: {
+  provider: Provider;
+  title: string;
+  candidates: AiQuote[];
+  signal?: AbortSignal;
+}): Promise<AiQuote[]> {
+  if (opts.candidates.length <= 10) {
+    return opts.candidates.map((q, i) => ({ ...q, featured: i < 3 }));
+  }
+  const list = opts.candidates.map((c, idx) => ({
+    idx,
+    zh: c.zh,
+    orig: c.orig,
+    start: c.start,
+    speaker: c.speaker,
+    note: c.note,
+  }));
+  const sys = `请从候选金句里去重并筛选出最精华的 8–12 句，保持原有字段（zh, orig, start, speaker, note），并为其中最顶级的 3 句标上 "featured": true。
+按洞察密度与传播价值从高到低排序，输出 JSON 对象：{"quotes":[{"zh":string,"orig":string,"start":number,"speaker":string,"note":string,"featured":boolean}]}`;
+  try {
+    const raw = await llmChat({
+      provider: opts.provider,
+      system: sys,
+      messages: [{ role: "user", content: `节目《${opts.title}》候选列表：\n${JSON.stringify(list)}` }],
+      maxTokens: 3200,
+      jsonMode: true,
+      quick: true,
+      signal: opts.signal,
+    });
+    const curated = normalizeAiQuotes(parseJsonArray(raw));
+    if (curated.length >= 3) return curated;
+  } catch { /* fall back to candidates */ }
+  return opts.candidates.slice(0, 12).map((q, i) => ({ ...q, featured: i < 3 }));
+}
+
+export async function generateAiQuotes(opts: {
+  provider: Provider;
+  title: string;
+  show: string;
+  segments: Segment[];
+  translation?: (string | null)[];
+  fallbackText?: string;
+  exclude?: string[];
+  onProgress?: (stage: "mining" | "curating", done: number, total: number) => void;
+  signal?: AbortSignal;
+}): Promise<AiQuote[]> {
+  const chunks: string[] = [];
+  if (opts.segments.length > 0) {
+    const STEP = 110;
+    for (let i = 0; i < opts.segments.length; i += STEP) {
+      const slice = opts.segments.slice(i, i + STEP);
+      const trSlice = opts.translation?.slice(i, i + STEP);
+      const text = slice.map((s, idx) => `[${clock(s.start)}|${Math.round(s.start)}s] ${s.text}${trSlice?.[idx] ? ` ｜ ${trSlice[idx]}` : ""}`).join("\n");
+      if (text.trim()) chunks.push(text);
+    }
+  } else if (opts.fallbackText?.trim()) {
+    const text = opts.fallbackText.trim();
+    const SIZE = 10_000;
+    for (let i = 0; i < text.length; i += SIZE) {
+      chunks.push(text.slice(i, i + SIZE));
+    }
+  }
+
+  const capped = chunks.slice(0, 6);
+  if (!capped.length) return [];
+
+  const all: AiQuote[] = [];
+  for (let i = 0; i < capped.length; i++) {
+    if (opts.signal?.aborted) break;
+    opts.onProgress?.("mining", i, capped.length);
+    const mined = await mineSegmentQuotes({
+      provider: opts.provider,
+      title: opts.title,
+      chunkText: capped[i],
+      exclude: opts.exclude,
+      signal: opts.signal,
+    });
+    all.push(...mined);
+    opts.onProgress?.("mining", i + 1, capped.length);
+  }
+
+  opts.onProgress?.("curating", capped.length, capped.length);
+  return curateFinalQuotes({ provider: opts.provider, title: opts.title, candidates: all, signal: opts.signal });
+}
+
+export async function generateAiChapters(opts: {
+  provider: Provider;
+  title: string;
+  show: string;
+  transcript: string;
+  duration?: number;
+  signal?: AbortSignal;
+}): Promise<{ title: string; start: number }[]> {
+  const sys = `请为这期播客生成 5–12 个清晰的章节标题与起始时间。
+规则：
+- 用${answerLang()}命名章节，标题简洁有力（不超过 18 字），不要带序号。
+- start 为整数秒数，从 0 开始按时间递增${opts.duration ? `，不超过总时长 ${Math.round(opts.duration)} 秒` : ""}。
+- 第一章通常从 0 开始。
+输出 JSON 对象：{"chapters":[{"title":string,"start":number}]}`;
+  const raw = await llmChat({
+    provider: opts.provider,
+    system: sys,
+    messages: [{ role: "user", content: `节目：${opts.show} — ${opts.title}\n\n${opts.transcript.slice(0, 120_000)}` }],
+    maxTokens: 1600,
+    jsonMode: true,
+    quick: true,
+    signal: opts.signal,
+  });
+  const arr = parseJsonArray<{ title?: unknown; start?: unknown }>(raw);
+  const out: { title: string; start: number }[] = [];
+  for (const c of arr) {
+    const title = String(c.title ?? "").trim();
+    const start = Number(c.start);
+    if (!title || !Number.isFinite(start) || start < 0) continue;
+    if (!out.some((x) => Math.abs(x.start - start) < 5)) {
+      out.push({ title, start: Math.round(start) });
+    }
+  }
+  return out.sort((a, b) => a.start - b.start);
+}
+
+export async function expandResearchTerms(opts: {
+  provider: Provider;
+  question: string;
+  contextHint?: string;
+  signal?: AbortSignal;
+}): Promise<string[]> {
+  const sys = `你是一个双语信息检索扩展助手。根据用户想在播客知识库里研究的问题${opts.contextHint ? "（结合前置对话语境）" : ""}，给出 4–6 个最有助于召回相关文稿的中英文关键词、同义词或核心人名/概念。
+只输出 JSON：{"terms":["term1","term2"]}`;
+  const userContent = opts.contextHint
+    ? `前置问题上下文：\n${opts.contextHint}\n\n当前追问：\n${opts.question}`
+    : opts.question;
+  try {
+    const raw = await llmChat({
+      provider: opts.provider,
+      system: sys,
+      messages: [{ role: "user", content: userContent }],
+      maxTokens: 300,
+      jsonMode: true,
+      quick: true,
+      signal: opts.signal,
+    });
+    return parseJsonArray<string>(raw).map((x) => String(x).trim()).filter((x) => x.length >= 2).slice(0, 6);
+  } catch {
+    return [];
+  }
+}
+
+export interface LibraryPassage {
+  id: string;
+  episodeTitle: string;
+  showTitle: string;
+  source: string;
+  time?: number | null;
+  snippet: string;
+}
+
+export function askLibrary(opts: {
+  provider: Provider;
+  question: string;
+  passages: LibraryPassage[];
+  history?: ChatMessage[];
+  onDelta: (t: string) => void;
+  signal?: AbortSignal;
+}) {
+  const evidence = opts.passages
+    .map((p) => {
+      const ts = typeof p.time === "number" ? ` @ ${clock(p.time)}` : "";
+      return `[${p.id}]《${p.episodeTitle}》(${p.showTitle}${ts}, ${p.source})\n${p.snippet}`;
+    })
+    .join("\n\n");
+  const sys = `你是用户的私人播客知识库研究助手。以下是为本轮问题从用户本地收听库检索到的相关片段：
+<passages>
+${evidence}
+</passages>
+
+回答规则：
+- 用${answerLang()}作答，围绕跨节目对比、共识与分歧、具体论据或可落地洞察直接给出清晰结论。
+- 支持多轮追问；如本轮是追问，衔接前文对话脉络深入展开，同时优先依据 <passages> 中的原文细节。
+- 引用具体节目依据时，必须严格使用 [E1 @ mm:ss]（有时间戳时）或 [E1]（无时间戳时）的编号格式，方便点击跳转。只使用上面真实存在的编号，不要编造引用。
+- 如果现有片段不足以完全回答，坦诚指出依据边界。`;
+  const prior = (opts.history ?? []).slice(-8).map((m) => ({ role: m.role, content: m.content }));
+  return llmChat({
+    provider: opts.provider,
+    system: sys,
+    messages: [...prior, { role: "user" as const, content: opts.question }],
+    maxTokens: 16_384,
+    onDelta: opts.onDelta,
+    signal: opts.signal,
+  });
+}
+// i18n-ignore-end
 
 // i18n-ignore-start
 export const summaryPrompt = (length?: number) => `请通读整份带时间戳的文字稿${length ? `（本期总长 ${clock(length)}）` : ""}，为这期节目写一份中文导读，帮听众在一分钟内判断这期讲了什么、值不值得听、该听哪几段。

@@ -73,10 +73,11 @@ async fn fetch_audio(target: &Url, head: bool, range: Option<&str>) -> Option<re
         req.send()
     };
     let usable = |r: &reqwest::Response| r.status().is_success() || r.status().as_u16() == 416;
-    let first = send(net::client()).await.ok();
+    let wait = std::time::Duration::from_secs(10);
+    let first = tokio::time::timeout(wait, send(net::client())).await.ok().and_then(Result::ok);
     if first.as_ref().is_some_and(usable) { return first; }
-    match send(net::direct()).await {
-        Ok(r) if usable(&r) => Some(r),
+    match tokio::time::timeout(wait, send(net::direct())).await {
+        Ok(Ok(r)) if usable(&r) => Some(r),
         _ => first,
     }
 }
@@ -178,10 +179,19 @@ const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Heade
 async fn serve(mut sock: TcpStream, token: &str, base: &str) -> Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = sock.read(&mut chunk).await?;
-        if n == 0 || buf.len() > 32 * 1024 { return Ok(()); }
-        buf.extend_from_slice(&chunk[..n]);
+    let read_head = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut chunk).await?;
+            if n == 0 || buf.len() > 32 * 1024 { return Ok(false); }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        Ok::<_, anyhow::Error>(true)
+    }).await;
+    match read_head {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return Ok(()),
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Ok(()),
     }
     let head = String::from_utf8_lossy(&buf);
     let mut lines = head.split("\r\n");

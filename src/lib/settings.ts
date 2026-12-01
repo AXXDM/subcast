@@ -82,6 +82,22 @@ export interface Settings {
   skipBack?: number;
   skipForward?: number;
   autoNext?: boolean;
+  /** Thinking/reasoning mode passed to LLM providers ("auto" | "off" | "high"). */
+  thinkingMode?: "off" | "auto" | "high";
+  /** Long-form reading typography preferences. */
+  readFont?: "sans" | "serif" | "kai";
+  readSize?: "sm" | "md" | "lg";
+  readLeading?: "tight" | "normal" | "loose";
+  readPaper?: "default" | "paper";
+  /** Per-show playback rate memory (showId -> rate). */
+  showRates?: Record<string, number>;
+  /** Per-show intro/outro skip seconds (showId -> { intro?, outro? }). */
+  showSkips?: Record<string, { intro?: number; outro?: number }>;
+  /** Playback audio enhancements. */
+  trimSilence?: boolean;
+  voiceBoost?: boolean;
+  /** Remove non-pinned cached audio after an episode finishes playing. */
+  autoCacheClean?: boolean;
   /** Show highlights and clip-making (unset: shown). */
   clipTools?: boolean;
   /** The one-time offer to connect AI agents to SubCast was answered (or done from settings). */
@@ -169,8 +185,11 @@ export interface QuickPrompt { id: string; title: string; body: string; enabled:
 
 export const BUILTIN_PROMPTS: QuickPrompt[] = ([
   ["brief", tk("三分钟看懂这期"), tk("用三分钟能读完的篇幅讲清这期节目：主要聊了什么、得出了什么结论、为什么值得关注。最后推荐 3 个最值得听的片段，附时间戳。")],
+  ["oneline", tk("一句话总结"), tk("用 100 字以内的三句话说清：这期在解决什么核心问题、嘉宾给出了什么非共识答案、谁最该听这期。")],
   ["insights", tk("最有价值的观点"), tk("列出这期最有信息量的 5–8 个观点，按重要性排序。每条写：一句加粗的观点、嘉宾给出的理由、原话时间戳。")],
-  ["guest", tk("嘉宾是谁"), tk("嘉宾是谁？结合节目内容介绍他的身份、经历和代表作，说明他为什么有资格谈这个话题。节目里没提到、属于常识补充的内容请标出来。")],
+  ["timeline", tk("按时间线梳理脉络"), tk("把这期按话题推进拆成 4–7 个阶段，每段标出起止时间戳、讨论的核心问题、嘉宾观点和转折点。")],
+  ["explain", tk("白话讲透难懂段落"), tk("挑出这期最抽象或信息密度最高的 3 个段落，标出时间戳，用通俗例子和第一性原理重新讲一遍。")],
+  ["quotes", tk("摘出值得分享的金句"), tk("精选 6–10 句最有洞察或画面感的原话（附上中文精译与时间戳），说明每句话在原对话里的语境。")],
   ["debate", tk("反直觉和有争议的地方"), tk("这期有哪些反直觉或有争议的观点？逐条说明：通常大家怎么看、嘉宾怎么说、他的理由站不站得住、可能漏掉了什么。")],
   ["numbers", tk("数据和预测"), tk("把节目里出现的具体数字、时间表和对未来的预测整理成表格，列：内容、谁说的、时间戳、可信度和理由。")],
   ["resources", tk("提到的书和资源"), tk("整理节目里提到的书、论文、公司、产品、工具和人物，按类别列出，每项一句话说明，并附时间戳。")],
@@ -179,6 +198,8 @@ export const BUILTIN_PROMPTS: QuickPrompt[] = ([
   ["followup", tk("值得追问的问题"), tk("如果我能采访这位嘉宾，最值得追问的 3 个问题是什么？说明为什么要问，以及节目里哪里没讲透。")],
   ["share", tk("写一段分享"), tk("把这期的精华写成一段适合发朋友圈的分享，200 字以内，口语化，突出一个最有冲击力的观点。")],
 ]).map(([id, title, body]) => ({ id: `builtin-${id}`, title, body, enabled: true }));
+
+const RETIRED_PROMPTS = new Set(["builtin-guest"]);
 
 export const PROMPT_HINTS = [tk("先给结论，再展开"), tk("简洁，不说套话"), tk("多用列表和表格"), tk("术语保留英文原文"), tk("讲给外行听，多打比方")];
 
@@ -473,6 +494,16 @@ export const DEFAULTS: Settings = {
   chatPrompt: "",
   chatPromptOn: true,
   quickPrompts: null,
+  thinkingMode: "auto",
+  readFont: "sans",
+  readSize: "md",
+  readLeading: "normal",
+  readPaper: "default",
+  showRates: {},
+  showSkips: {},
+  trimSilence: false,
+  voiceBoost: false,
+  autoCacheClean: false,
   uiLang: "auto",
   youtubePromo: true,
   translateShowNames: false,
@@ -576,5 +607,9 @@ export function migrate(s: Settings): Settings {
   if (out.autoTranslate === false) { out.subtitleMode = "original"; out.autoTranslate = true; }
   out.useShowNotes = true;
   out.asrLanguage = "auto";
+  if (out.quickPrompts) {
+    const filtered = out.quickPrompts.filter((p) => !RETIRED_PROMPTS.has(p.id));
+    out.quickPrompts = filtered.length ? filtered : null;
+  }
   return out;
 }

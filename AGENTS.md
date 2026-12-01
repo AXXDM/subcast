@@ -11,4 +11,4 @@ Read before changing or shipping anything here.
 - **Tauri commands**: a new command needs the Rust function, `invoke_handler`, `src-tauri/build.rs` COMMANDS and `capabilities/default.json`. That makes it an app release, not a hot update. An async command returns `Res<T>` and wraps its body in `guard::guarded(async move { … }).await`, so a panic becomes an error instead of a promise that never settles (`src-tauri/src/guard.rs`).
 - **WebView traps**: no `window.confirm/alert/prompt` (use `ask()` from `src/lib/confirm.ts`); select store slices with `useShallow`, never subscribe to the whole store; never define components inside components.
 - **Secrets**: never in the repo, logs or prompts (updater key, Apple credentials, server tokens).
-- **Design**: no vertical side-stripe accents (border-left bars); reply to the owner in Chinese.
+- **Design**: no vertical side-stripe accents (border-left bars); prefer custom styled UI components (`<Tooltip>` from `src/components/Tooltip.tsx`, styled Popovers/Modals) over native browser `title` tooltips or OS-native chrome; reply to the owner in Chinese.

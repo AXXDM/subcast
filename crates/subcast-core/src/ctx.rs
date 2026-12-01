@@ -57,10 +57,15 @@ pub enum ProgressEvent {
         received: u64,
         total: Option<u64>,
     },
+    #[cfg(feature = "desktop")]
     Align {
         #[serde(rename = "episodeId")]
         episode_id: String,
         progress: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stage: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        map: Option<crate::align::TimeMap>,
     },
     VideoClip {
         #[serde(rename = "jobId")]

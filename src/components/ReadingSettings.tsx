@@ -112,6 +112,9 @@ export function ReadingSettings() {
       <section className="setup-block">
         <p className="setup-title">{t("播放")}</p>
         <label className="check"><input type="checkbox" checked={!!settings.autoNext} onChange={(e) => save({ autoNext: e.target.checked })} /> {t("播完一集，自动接着播同一节目的下一集")}</label>
+        <label className="check"><input type="checkbox" checked={!!settings.trimSilence} onChange={(e) => save({ trimSilence: e.target.checked })} /> {t("智能跳过空白停顿（约 1.45× 加速静音片段）")}</label>
+        <label className="check"><input type="checkbox" checked={!!settings.voiceBoost} onChange={(e) => save({ voiceBoost: e.target.checked })} /> {t("人声增强与音量均衡（突出清晰人声）")}</label>
+        <label className="check"><input type="checkbox" checked={!!settings.autoCacheClean} onChange={(e) => save({ autoCacheClean: e.target.checked })} /> {t("播完单集后自动清理该集离线下载/缓存")}</label>
       </section>
     </div>
   );

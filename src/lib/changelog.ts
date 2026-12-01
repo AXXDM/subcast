@@ -15,6 +15,26 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.3.18",
+    date: "2026-11-30",
+    items: [
+      { kind: "new", text: tk("全新跨播客多轮研究工作台与悬浮播客封面播放球，支持自由拖拽、固定展开与无抖动资料库视图") },
+      { kind: "new", text: tk("音频播放器升级为卡拉 OK 逐词高亮字幕，并重做桌面端字幕获取阶段卡与悬浮引擎选择器") },
+      { kind: "improve", text: tk("P0–P2 全栈自动字幕校准：无声纹自动触发抽样、HTTP Range 播放点优先秒级同步与 VAD 毫秒级精修") },
+      { kind: "fix", text: tk("支持直拉 YouTube 首映 / HLS WebVTT 字幕与格式降级，拦截直播流音频下载无限等待，并修复金句收藏日期显示") },
+    ],
+  },
+  {
+    version: "0.3.17",
+    date: "2026-11-30",
+    items: [
+      { kind: "fix", text: tk("修复小宇宙托管与受限 RSS 节目「搜得到但无法订阅」，并新增 Apple 目录兜底与 XML 容错") },
+      { kind: "improve", text: tk("搜索或粘贴张小珺等精选节目时自动切换至「乔木精读」自有渠道") },
+      { kind: "fix", text: tk("修复 Linux AppImage 缺少 GStreamer 插件导致的播放卡死，并将重操作改为异步不阻塞界面") },
+      { kind: "improve", text: tk("优化音视频缓冲与回退链路，支持字幕翻译失败重试，并修复 Windows yt-dlp 编码与生词本词条冲突") },
+    ],
+  },
+  {
     version: "0.3.16",
     date: "2026-11-29",
     items: [

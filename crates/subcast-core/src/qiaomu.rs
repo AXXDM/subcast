@@ -390,6 +390,7 @@ pub async fn channel(id: &str) -> Result<Channel> {
         description: meta(&home, "description").or_else(|| meta(&home, "og:description")),
         updated_at: now_ms(),
         unplayed: 0,
+        ..Default::default()
     };
     let mut zh_titles = vec![];
     let mut episodes: Vec<Episode> = list.iter().take(crate::feeds::MAX_EPISODES).filter_map(|e| {
@@ -406,7 +407,8 @@ pub async fn channel(id: &str) -> Result<Channel> {
             title: t,
             published,
             duration: e["du"].as_f64(),
-            audio_url: None,
+            // `a` (added 2026-11): the audio address, so an episode plays without first reading its page.
+            audio_url: e["a"].as_str().filter(|a| a.starts_with("http")).map(String::from),
             cover: e["c"].as_str().map(abs).or_else(|| video.as_ref().map(|y| format!("https://i.ytimg.com/vi/{y}/hqdefault.jpg"))),
             video_id: video,
             link: Some(link),
@@ -447,8 +449,28 @@ fn inner_html(html: &str, class: &str) -> Option<String> {
     None
 }
 
+/// Recently read episode pages. Opening an episode reads its page twice (audio and deep-read, then the transcript),
+/// and a page is 200–300 KB from a server across the Pacific: one download now serves both.
+static PAGES: std::sync::Mutex<Vec<(String, std::time::Instant, std::sync::Arc<String>)>> = std::sync::Mutex::new(Vec::new());
+
+async fn page(link: &str) -> Result<std::sync::Arc<String>> {
+    const KEEP: std::time::Duration = std::time::Duration::from_secs(600);
+    if let Some((_, _, html)) = PAGES.lock().unwrap().iter().find(|(l, at, _)| l == link && at.elapsed() < KEEP) {
+        return Ok(html.clone());
+    }
+    let html = std::sync::Arc::new(net::get_text(link).await?);
+    let mut pages = PAGES.lock().unwrap();
+    pages.retain(|(l, at, _)| l != link && at.elapsed() < KEEP);
+    if pages.len() >= 4 {
+        pages.remove(0);
+    }
+    pages.push((link.to_string(), std::time::Instant::now(), html.clone()));
+    Ok(html)
+}
+
 pub async fn detail(link: &str) -> Result<Detail> {
-    let html = net::get_text(link).await?;
+    let html = page(link).await?;
+    let html = html.as_str();
     let audio = Regex::new(r#"<audio[^>]+src="([^"]+)""#).unwrap().captures(&html).map(|c| crate::transcript::decode_entities(&c[1]))
         .or_else(|| Regex::new(r#"(?:src|href)="(https://[^"]+\.(?:mp3|m4a)[^"]*)""#).unwrap().captures(&html).map(|c| crate::transcript::decode_entities(&c[1])));
     let deep_read = inner_html(&html, "zh-article").map(|h| {
@@ -461,6 +483,27 @@ pub async fn detail(link: &str) -> Result<Detail> {
         crate::transcript::decode_entities(t.trim())
     }).filter(|t| t.len() > 200);
     Ok(Detail { audio, deep_read, transcript })
+}
+
+/// Sentence timestamps the sites' speech recognition saved for an episode's audio (from 2026-11 on; older episodes
+/// have none). Keyed like podcast-ops/doubao_asr.py `timed_key`: the first 32 hex digits of SHA-256 of the URL.
+pub async fn timed_transcript(audio_url: &str) -> Option<Vec<Segment>> {
+    use sha2::{Digest, Sha256};
+    let key = &hex::encode(Sha256::digest(audio_url.trim().as_bytes()))[..32];
+    let v = net::get_json(&format!("https://subcast.qiaomu.ai/tools/timed/{key}.json")).await.ok()?;
+    let segs: Vec<Segment> = v["segments"]
+        .as_array()?
+        .iter()
+        .filter_map(|s| {
+            Some(Segment {
+                start: s[0].as_f64()?,
+                end: s[1].as_f64()?,
+                text: s[2].as_str()?.trim().to_string(),
+            })
+        })
+        .filter(|s| !s.text.is_empty() && s.end >= s.start)
+        .collect();
+    (segs.len() > 10).then_some(segs)
 }
 
 /// Turns an untimed transcript into segments spread across the episode. Header lines ("Machine transcription by…")
@@ -508,8 +551,38 @@ async fn youtube_videos(channel_id: &str) -> Vec<YtVideo> {
 }
 
 /// The episode number both the audio feed ("#010 …") and the video title ("EP010 …") carry.
-fn episode_num(title: &str) -> Option<u32> {
+pub(crate) fn episode_num(title: &str) -> Option<u32> {
     Regex::new(r"(?i)(?:\bEP\s*0*|#\s*0*)(\d{1,4})\b").unwrap().captures(title)?.get(1)?.as_str().parse().ok()
+}
+
+/// Official proofread Markdown transcript URL for Next Token (词元之外), e.g. `#012 ...` -> `https://nexttoken.tv/weekly/012/transcript.md`.
+pub fn nexttoken_transcript_url(show_title: &str, feed_url: &str, ep_title: &str, ep_link: Option<&str>) -> Option<String> {
+    let is_nexttoken = feed_url.to_lowercase().contains("nexttoken")
+        || show_title.contains("词元之外")
+        || show_title.to_lowercase().contains("next token")
+        || ep_link.is_some_and(|l| l.contains("nexttoken.tv"));
+    if !is_nexttoken {
+        return None;
+    }
+    let link_num = ep_link
+        .and_then(|l| Regex::new(r"/weekly/0*(\d{1,4})\b").unwrap().captures(l))
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u32>().ok());
+    let num = episode_num(ep_title).or(link_num)?;
+    Some(format!("https://nexttoken.tv/weekly/{num:03}/transcript.md"))
+}
+
+pub async fn fetch_nexttoken_markdown(url: &str) -> Result<Option<String>> {
+    let res = crate::net::client().get(url).send().await?;
+    if !res.status().is_success() {
+        return Ok(None);
+    }
+    let text = res.text().await?;
+    let clean = text.trim_start_matches('\u{feff}').trim();
+    if clean.chars().count() < 200 {
+        return Ok(None);
+    }
+    Ok(Some(clean.to_string()))
 }
 
 /// The show's own feed for each Podscribe source (search by name finds the wrong show for some).
@@ -719,6 +792,7 @@ pub async fn rss_channel(id: &str) -> Result<Channel> {
         description: meta["description"].as_str().map(String::from),
         updated_at: now_ms(),
         unplayed: 0,
+        ..Default::default()
     };
     let videos_checked = tokio::time::timeout(
         Duration::from_secs(12),

@@ -3,7 +3,7 @@ import { ask } from "../lib/confirm";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownToLine, ArrowDownUp, BookOpen, Check, CheckCircle2, ChevronDown, ChevronRight, FolderOpen, ListVideo, Loader2, MoreHorizontal, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Trash2, X, Youtube } from "lucide-react";
+import { ArrowDownToLine, ArrowDownUp, BookOpen, Check, CheckCircle2, ChevronDown, ChevronRight, FolderOpen, ListPlus, ListStart, ListVideo, Loader2, MoreHorizontal, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, SlidersHorizontal, Trash2, X, Youtube } from "lucide-react";
 import { bytes, clearDownloads, useOffline } from "../lib/offline";
 import { api, errorText, type Episode, type Show, type ShowHit } from "../lib/api";
 import { date, duration, monthLabel } from "../lib/format";
@@ -18,7 +18,8 @@ import { useStore } from "../store";
 import { SkeletonFeed } from "./Skeleton";
 import { EmptyState, FlatLineArt, HeadphonesArt, NightNote, TrayArt } from "./Illustrations";
 import { MonthFilter, useMonthFilter } from "./MonthFilter";
-import { clearQueue, playAll, useLibrary } from "../lib/library";
+import { addNextInQueue, addToQueue, clearQueue, playAll, useLibrary } from "../lib/library";
+import { Tooltip } from "./Tooltip";
 import { recommend, type Recommendation } from "../lib/recommend";
 import { isInProgress, isWatched, markShowAllWatched, markWatched, useEpisodeWatch, useWatched } from "../lib/watched";
 import { recordFeatureUsed } from "../lib/launchTips";
@@ -174,6 +175,30 @@ const EpisodeRow = memo(function EpisodeRow({ ep, showShow, hit, query, onRemove
           </p>
         )}
       </div>
+      {(ep.audioUrl || ep.videoId) && (
+        <>
+          <Tooltip label={t("下一首播放")}>
+            <button
+              type="button"
+              className="icon-btn sm row-watch-btn"
+              aria-label={t("下一首播放")}
+              onClick={(e) => { e.stopPropagation(); addNextInQueue(ep); }}
+            >
+              <ListStart size={14} />
+            </button>
+          </Tooltip>
+          <Tooltip label={t("加入播放列表")}>
+            <button
+              type="button"
+              className="icon-btn sm row-watch-btn"
+              aria-label={t("加入播放列表")}
+              onClick={(e) => { e.stopPropagation(); addToQueue(ep); }}
+            >
+              <ListPlus size={14} />
+            </button>
+          </Tooltip>
+        </>
+      )}
       <button
         type="button"
         className="icon-btn sm row-watch-btn"
@@ -476,7 +501,6 @@ export function RecentView() {
   return (
     <div className="page reading" ref={pageRef}>
       <div className="page-head">
-        <h1 className="page-title">{t("接下来听")}</h1>
         <div className="seg-control" role="tablist">
           <button role="tab" aria-selected={tab === "recent"} className={tab === "recent" ? "on" : ""} onClick={() => setTab("recent")}>{t("最近播放")}</button>
           <button role="tab" aria-selected={tab === "saved"} className={tab === "saved" ? "on" : ""} onClick={() => setTab("saved")}>{t("收藏")}{favorites.length ? ` ${favorites.length}` : ""}</button>
@@ -604,6 +628,90 @@ export function SinglesView() {
 
 type Filter = "all" | "unwatched" | "watched" | "subs";
 
+function ShowPlaybackPopover({ showId }: { showId: string }) {
+  const { showRates, showSkips, saveSettings } = useStore(
+    useShallow((s) => ({
+      showRates: s.settings.showRates,
+      showSkips: s.settings.showSkips,
+      saveSettings: s.saveSettings,
+    })),
+  );
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  const curRate = showRates?.[showId];
+  const curSkip = showSkips?.[showId] ?? {};
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); setOpen(false); } };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("pointerdown", onDown); document.removeEventListener("keydown", onKey); };
+  }, [open]);
+
+  const setRate = (val: string) => {
+    const next = { ...(showRates ?? {}) };
+    if (!val) delete next[showId];
+    else next[showId] = Number(val);
+    void saveSettings({ showRates: next });
+  };
+
+  const setSkip = (field: "intro" | "outro", sec: number) => {
+    const next = { ...(showSkips ?? {}) };
+    const clean = Math.max(0, Math.min(600, Math.round(sec || 0)));
+    const entry = { ...(next[showId] ?? {}), [field]: clean };
+    if (!entry.intro && !entry.outro) delete next[showId];
+    else next[showId] = entry;
+    void saveSettings({ showSkips: next });
+  };
+
+  const active = !!(curRate || curSkip.intro || curSkip.outro);
+  return (
+    <div className="pop-wrap" ref={box}>
+      <button type="button" className={`btn ghost sm ${active ? "on" : ""}`} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <SlidersHorizontal size={13} /> {t("播放偏好")}
+      </button>
+      {open && (
+        <div className="pop-card show-prefs-pop" role="dialog" aria-label={t("单节目播放偏好")}>
+          <p className="pop-title">{t("单节目播放偏好")}</p>
+          <div className="sp-block">
+            <span className="sp-label">{t("专属倍速")}</span>
+            <div className="sp-pills">
+              <button type="button" className={!curRate ? "on" : ""} onClick={() => setRate("")}>{t("跟随全局")}</button>
+              {[0.75, 1, 1.25, 1.5, 1.75, 2, 2.5].map((r) => (
+                <button key={r} type="button" className={curRate === r ? "on" : ""} onClick={() => setRate(String(r))}>{r}×</button>
+              ))}
+            </div>
+          </div>
+          <div className="sp-block">
+            <div className="sp-row">
+              <span className="sp-label">{t("跳过片头（秒）")}</span>
+              <input type="number" min={0} max={600} step={5} value={curSkip.intro ?? 0} onChange={(e) => setSkip("intro", Number(e.target.value))} />
+            </div>
+            <div className="sp-pills compact">
+              {[0, 15, 30, 60].map((v) => (
+                <button key={v} type="button" className={(curSkip.intro ?? 0) === v ? "on" : ""} onClick={() => setSkip("intro", v)}>{v === 0 ? t("关闭") : `${v}s`}</button>
+              ))}
+            </div>
+          </div>
+          <div className="sp-block">
+            <div className="sp-row">
+              <span className="sp-label">{t("跳过片尾（秒）")}</span>
+              <input type="number" min={0} max={600} step={5} value={curSkip.outro ?? 0} onChange={(e) => setSkip("outro", Number(e.target.value))} />
+            </div>
+            <div className="sp-pills compact">
+              {[0, 15, 30, 60].map((v) => (
+                <button key={v} type="button" className={(curSkip.outro ?? 0) === v ? "on" : ""} onClick={() => setSkip("outro", v)}>{v === 0 ? t("关闭") : `${v}s`}</button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function ShowView({ id }: { id: string }) {
   const { shows, reloadShows, notify, go } = useStore(useShallow((s) => ({ shows: s.shows, reloadShows: s.reloadShows, notify: s.notify, go: s.go })));
   const ytPromo = useStore((s) => s.settings.youtubePromo);
@@ -641,6 +749,11 @@ export function ShowView({ id }: { id: string }) {
     api.listEpisodes(id).then((list) => { if (live) { setShowEpisodes(id, list); setEps(list); } });
     return () => { live = false; };
   }, [id, show?.updatedAt]);
+  useEffect(() => {
+    if (show && (show.newCount ?? 0) > 0) {
+      void api.markShowSeen(id).then(() => useStore.getState().reloadShows()).catch(() => {});
+    }
+  }, [id, show?.newCount]);
   // Search inside this show: titles (with their Chinese), show notes and subtitles, done by the backend.
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<ShowHit[] | null>(null);
@@ -769,6 +882,7 @@ export function ShowView({ id }: { id: string }) {
             {ytPromo && links.youtube && <YtButton channel={links.youtube} small />}
             <button className="btn sm" onClick={refresh} disabled={busy}>{busy ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />} {t("检查更新")}</button>
             {playable.length > 1 && <button className="btn sm" title={t("按列表顺序连着播放没听完的 {n} 集", { n: playable.length })} onClick={() => playAll(playable)}><ListVideo size={14} /> {t("播放全部")}</button>}
+            <ShowPlaybackPopover showId={id} />
             <div className="menu-wrap" ref={menuBox}>
               <button className="btn ghost sm" onClick={() => setMenu(!menu)} aria-haspopup="menu" aria-expanded={menu}><MoreHorizontal size={14} /> {t("更多")}</button>
               {menu && (
@@ -974,8 +1088,8 @@ export function DiscoverView() {
 export function ChannelView({ input }: { input: string }) {
   const { shows, reloadShows, notify, go } = useStore(useShallow((s) => ({ shows: s.shows, reloadShows: s.reloadShows, notify: s.notify, go: s.go })));
   const pick = PICKS.find((p) => sameFeed(p.input, input));
-  const sub = (pick ? subscribedShow(pick, shows) : undefined) ?? shows.find((s) => sameFeed(s.feedUrl, input));
   const [data, setData] = useState<{ show: Show; episodes: Episode[] } | null>(null);
+  const sub = (pick ? subscribedShow(pick, shows) : undefined) ?? shows.find((s) => sameFeed(s.feedUrl, input) || (data?.show ? sameFeed(s.feedUrl, data.show.feedUrl) : false));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const names = useShowName(data?.show.title ?? pick?.title ?? "");

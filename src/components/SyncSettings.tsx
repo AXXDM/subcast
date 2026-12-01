@@ -205,10 +205,19 @@ function ICloudPanel({
           type="checkbox"
           checked={sync.icloudEnabled}
           disabled={!canEnable && !sync.icloudEnabled}
-          onChange={(e) => void onPatch({ icloudEnabled: e.target.checked })}
+          onChange={async (e) => {
+            const checked = e.target.checked;
+            await onPatch({ icloudEnabled: checked });
+            if (checked && icloud?.available) onSync();
+          }}
         />
         {t("开启 iCloud 云盘同步")}
       </label>
+      {icloud?.hasFile && (
+        <p className="muted small">
+          {t("已发现云端同步数据，开启开关或点击「立即同步」即可恢复全部订阅与记录。")}
+        </p>
+      )}
       {icloud?.note && (
         <p className="muted small">{tr(icloud.note)}</p>
       )}

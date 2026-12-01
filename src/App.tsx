@@ -24,8 +24,14 @@ import { useStore } from "./store";
 import { MiniPlayer, Sidebar, Toast, TopBar } from "./components/Chrome";
 import { ManageSubs } from "./components/ManageSubs";
 import { DiscoverView, DownloadsView, LatestView, RecentView, ShowView, SinglesView, ChannelView, firstRunSetup } from "./components/Lists";
+import { NotesView } from "./components/NotesView";
+import { isLibraryView, LibraryShell } from "./components/LibraryShell";
+import { QueueDrawer } from "./components/QueueDrawer";
+import { ResearchView } from "./components/ResearchView";
 import { startOffline } from "./lib/offline";
-import { loadFavorites } from "./lib/library";
+import { loadFavorites, loadQueue, toggleQueueDrawer } from "./lib/library";
+import { loadNotes } from "./lib/notes";
+import { startMediaSession } from "./lib/mediaSession";
 import { startUpdateChecks } from "./lib/updater";
 import { AgentConnectOffer } from "./components/AgentConnect";
 import { UpdateBanner } from "./components/UpdateBanner";
@@ -65,6 +71,9 @@ export default function App() {
     startJobListeners();
     void startOffline();
     void loadFavorites();
+    void loadNotes();
+    void loadQueue();
+    startMediaSession();
     startUpdateChecks();
     // Listening time is flushed when playback stops, not only every 20 s.
     const offPlaying = useStore.subscribe((s, prev) => { if (prev.playing && !s.playing && s.current) noteListening(s.current, false); });
@@ -132,6 +141,9 @@ export default function App() {
         subtitleMode: () => cycleMode(),
         subBigger: () => stepSubScale(1),
         subSmaller: () => stepSubScale(-1),
+        snip: () => { window.dispatchEvent(new CustomEvent("subcast-snip")); },
+        toggleQueue: () => { toggleQueueDrawer(); },
+        research: () => { useStore.getState().go({ kind: "research" }); },
         toggleSidebar: () => { const l = useLayout.getState(); l.put({ sideOpen: !l.sideOpen }); },
         togglePanel: () => { const l = useLayout.getState(); l.put({ panelOpen: !l.panelOpen }); },
         search: () => { const box = document.querySelector<HTMLInputElement>(".top-search input"); if (!box) return false; box.focus(); box.select(); },
@@ -174,6 +186,7 @@ export default function App() {
       {sideOpen && <Splitter value={sidebar} min={SIDEBAR.min} max={SIDEBAR.max} def={SIDEBAR.def} snap={SIDEBAR.snap} edge="right" label={t("侧栏宽度")} onChange={(w) => putLayout({ sidebar: w, sideOpen: true })} onCollapse={() => putLayout({ sideOpen: false })} />}
       <Main view={view} lang={lang} />
       <MiniPlayer />
+      <QueueDrawer />
       <AudioEngine />
       <VideoDock />
       {keysHelp && <KeysHelp />}
@@ -197,20 +210,28 @@ export default function App() {
 /** The page itself, memoised: dragging the sidebar or opening a dialog re-renders App, not the page under it. */
 // `lang` is passed so a language change still reaches the page.
 const Main = memo(function Main({ view }: { view: View; lang: string }) {
+  const libraryPage = isLibraryView(view.kind) ? (
+    <LibraryShell active={view.kind}>
+      {view.kind === "singles" && <SinglesView />}
+      {view.kind === "stats" && <Suspense fallback={<div className="page stats" />}><StatsView /></Suspense>}
+      {view.kind === "downloads" && <DownloadsView />}
+      {view.kind === "notes" && <NotesView />}
+      {view.kind === "words" && <WordsView />}
+    </LibraryShell>
+  ) : null;
+
   return (
     <main className="main">
       {view.kind !== "episode" && <TopBar />}
       {view.kind === "latest" && <LatestView />}
-      {view.kind === "recent" && <RecentView />}
-      {view.kind === "singles" && <SinglesView />}
-      {view.kind === "stats" && <Suspense fallback={null}><StatsView /></Suspense>}
       {view.kind === "discover" && <DiscoverView />}
-      {view.kind === "downloads" && <DownloadsView />}
+      {view.kind === "recent" && <RecentView />}
+      {view.kind === "research" && <ResearchView />}
+      {libraryPage}
       {view.kind === "show" && <ShowView key={view.id} id={view.id} />}
       {view.kind === "channel" && <ChannelView key={view.input} input={view.input} />}
       {view.kind === "episode" && <EpisodeView key={view.id} id={view.id} />}
       {view.kind === "settings" && <Suspense fallback={null}><SettingsView /></Suspense>}
-      {view.kind === "words" && <WordsView />}
     </main>
   );
 });

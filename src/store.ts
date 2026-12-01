@@ -1,8 +1,9 @@
 import { create } from "zustand";
-import { api, type Episode, type Show } from "./lib/api";
+import { api, setThinkingModeGetter, type Episode, type Show } from "./lib/api";
 import { invalidateEpisodes, setShowEpisodes } from "./lib/cache";
 import { DEFAULTS, loadSettings, type Settings } from "./lib/settings";
 import { setLang, setTranslateNames, t } from "./lib/i18n";
+import { resetYouTubeEmbedState } from "./lib/youtube";
 import type { Aligned, AlignStatus } from "./lib/timemap";
 
 export type View =
@@ -12,6 +13,8 @@ export type View =
   | { kind: "stats" }
   | { kind: "discover" }
   | { kind: "downloads" }
+  | { kind: "notes" }
+  | { kind: "research" }
   | { kind: "show"; id: string }
   | { kind: "channel"; input: string }
   | { kind: "episode"; id: string }
@@ -25,11 +28,21 @@ export interface PlayerHandle {
   seekRaw?(seconds: number): void;
   toggle(): void;
   play(): void;
+  pause?(): void;
   setRate(rate: number): void;
   /** Fastest speed this player can do, when below the list's top. */
   maxRate?: number;
   /** The episode this player plays. A video's player can be ready before the episode becomes current. */
   episodeId?: string;
+}
+
+const CHECKPOINT_KEY = "subcast-checkpoint";
+
+export function saveLocalCheckpoint(episodeId: string, time: number) {
+  try {
+    if (!episodeId || !Number.isFinite(time)) return;
+    localStorage.setItem(CHECKPOINT_KEY, JSON.stringify({ episodeId, time: Math.max(0, Math.round(time)), at: Date.now() }));
+  } catch { /* ignore storage quota */ }
 }
 
 export type SettingsSection = "subtitles" | "ai" | "general" | "sync" | "advanced" | "learn" | "about" | "model" | "asr" | "reading" | "tts" | "shortcuts" | "storage" | "agents" | "network";
@@ -162,8 +175,26 @@ export const useStore = create<State>((set, get) => ({
     void api.setMenuLabels([t("设置…")]).catch(() => {});
     setShowEpisodes("single", singles);
     set({ settings, shows, singleCount: singles.length, ready: true });
+    // Restore the last active audio/video episode paused at its saved checkpoint.
+    if (!get().current) {
+      try {
+        const raw = localStorage.getItem(CHECKPOINT_KEY);
+        const cp = raw ? (JSON.parse(raw) as { episodeId?: string; time?: number }) : null;
+        if (cp?.episodeId) {
+          void api.getEpisode(cp.episodeId).then((ep) => {
+            if (!ep || get().current) return;
+            const time = Math.max(ep.progress || 0, cp.time || 0);
+            const rate = settings.showRates?.[ep.showId];
+            if (rate && rate !== settings.playbackRate) {
+              set((s) => ({ settings: { ...s.settings, playbackRate: rate } }));
+            }
+            set({ current: ep, time, length: ep.duration || 0, playing: false });
+          }).catch(() => {});
+        }
+      } catch { /* ignore invalid checkpoint */ }
+    }
     void api.dbDataVersion().then((v) => { lastDbVersion = v; }).catch(() => {});
-    void get().checkUpdates();
+    window.setTimeout(() => void get().checkUpdates(), 3500);
     // Periodically, and when the window comes back after a while (the app may sit in the background for hours).
     window.setInterval(() => void get().checkUpdates(), CHECK_EVERY);
     window.addEventListener("focus", () => {
@@ -229,6 +260,7 @@ export const useStore = create<State>((set, get) => ({
     const settings = { ...get().settings, ...patch };
     if (patch.uiLang) { setLang(patch.uiLang); void api.setMenuLabels([t("设置…")]).catch(() => {}); }
     if (patch.translateShowNames !== undefined) setTranslateNames(patch.translateShowNames);
+    if (patch.proxy !== undefined) resetYouTubeEmbedState();
     set({ settings });
     window.clearTimeout(settingsTimer);
     settingsTimer = 0;
@@ -242,7 +274,23 @@ export const useStore = create<State>((set, get) => ({
   },
   load(ep) {
     // Keep a player that already belongs to this episode (a video ready before "play" was pressed).
-    if (get().current?.id !== ep.id) { const p = get().player; set({ current: ep, time: ep.progress || 0, rawTime: undefined, align: null, gapEnd: null, length: ep.duration || 0, playing: false, player: p?.episodeId === ep.id ? p : standby.get(ep.id) ?? null }); }
+    if (get().current?.id !== ep.id) {
+      const p = get().player;
+      const s = get().settings;
+      const showRate = ep.showId ? s.showRates?.[ep.showId] : undefined;
+      set({
+        current: ep,
+        time: ep.progress || 0,
+        rawTime: undefined,
+        align: null,
+        gapEnd: null,
+        length: ep.duration || 0,
+        playing: false,
+        player: p?.episodeId === ep.id ? p : standby.get(ep.id) ?? null,
+        ...(showRate && showRate !== s.playbackRate ? { settings: { ...s, playbackRate: showRate } } : {}),
+      });
+      saveLocalCheckpoint(ep.id, ep.progress || 0);
+    }
   },
   notify(text, action) {
     set({ toast: text, toastAction: action ?? null });
@@ -317,3 +365,5 @@ export function providerFor(settings: Settings, use: "chat" | "translate") {
   const p = settings.providers[settings.chatProvider];
   return p && settings.chatModel ? { ...p, model: settings.chatModel } : p;
 }
+
+setThinkingModeGetter(() => useStore.getState().settings.thinkingMode ?? "auto");
