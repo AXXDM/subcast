@@ -22,7 +22,7 @@ import { showIcon } from "./Lists";
 import { EqBars, SearchArt, useKonami, useTaps } from "./Illustrations";
 import { recordFeatureUsed } from "../lib/launchTips";
 import { LiveEqMeter } from "./LiveEqMeter";
-import { LoadingIcon, pressPlay } from "./Players";
+import { LoadingIcon, playSoon, pressPlay } from "./Players";
 import { useVideoDock } from "./VideoDock";
 
 export function Sidebar() {
@@ -542,7 +542,10 @@ export function MiniPlayer() {
     e.stopPropagation();
     const r = ratioFrom(e.currentTarget, e.clientX);
     setDragRatio(null);
-    if (player && length) player.seek(r * length);
+    if (player && length) {
+      if (player.seekRaw) player.seekRaw(r * length);
+      else player.seek(r * length);
+    }
   };
   const shownTime = dragRatio != null && length ? Math.round(dragRatio * length) : time;
   const shownPct = dragRatio != null ? dragRatio * 100 : length ? Math.min(100, (time / length) * 100) : 0;
@@ -668,8 +671,12 @@ export function MiniPlayer() {
           onClick={() => {
             if (justDragged.current) { justDragged.current = false; return; }
             if (orbDisabled) return;
-            if (current.videoId && !player) openEpisode(current);
-            else pressPlay();
+            if (current.videoId && !player) {
+              useVideoDock.setState({ floating: { ep: current } });
+              playSoon(current.id);
+            } else {
+              pressPlay();
+            }
           }}
         >
           <svg viewBox="0 0 44 44" className="mini-ring" aria-hidden="true">

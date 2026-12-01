@@ -1,7 +1,8 @@
 // Long-running work that outlives any one screen: transcription and translation of an episode.
+import { asrLog } from "./playbackLog";
 import { create } from "zustand";
 import { listen } from "@tauri-apps/api/event";
-import { api, rawErrorText, type AsrEvent, type Episode, type Provider, type Segment, type Transcript } from "./api";
+import { api, rawErrorText, type AsrEvent, type CloudAsr, type Episode, type Provider, type Segment, type Transcript } from "./api";
 import { batches, batchShape, makeEpisodeContext, translateBatch, type Batch, type EpisodeContext } from "./ai";
 import { isChinese } from "./format";
 import { lang, t, targetZh } from "./i18n";
@@ -22,9 +23,19 @@ interface Jobs {
   officialError: Record<string, string>;
   asr: Record<string, AsrJob>;
   translations: Record<string, TranslationJob>;
+  polishing: Record<string, { progress: number } | undefined>;
+  transcriptUpdatedAt: Record<string, number>;
 }
 
-export const useJobs = create<Jobs>(() => ({ transcripts: {}, officialChecked: {}, officialError: {}, asr: {}, translations: {} }));
+export const useJobs = create<Jobs>(() => ({
+  transcripts: {},
+  officialChecked: {},
+  officialError: {},
+  asr: {},
+  translations: {},
+  polishing: {},
+  transcriptUpdatedAt: {},
+}));
 const patch = <K extends keyof Jobs>(key: K, id: string, value: Jobs[K][string]) => useJobs.setState((s) => ({ [key]: { ...s[key], [id]: value } }) as Partial<Jobs>);
 
 let listening = false;
@@ -33,7 +44,15 @@ export function startJobListeners() {
   listening = true;
   listen<AsrEvent>("asr", ({ payload: p }) => {
     const job = useJobs.getState().asr[p.episodeId] ?? { stage: "download", progress: 0, live: [] };
-    if (p.stage === "segment" && p.segment) patch("asr", p.episodeId, { ...job, live: [...job.live, p.segment] });
+    // Cloud chunks run in parallel and finish in any order: keep the live lines in time order.
+    if (p.stage === "segment" && p.segment) {
+      const seg = p.segment;
+      const live = job.live.length && job.live[job.live.length - 1].start > seg.start
+        ? [...job.live, seg].sort((a, b) => a.start - b.start)
+        : [...job.live, seg];
+      patch("asr", p.episodeId, { ...job, live });
+      asrLog.line(p.episodeId);
+    }
     else patch("asr", p.episodeId, { ...job, stage: p.stage as AsrJob["stage"], progress: p.progress, message: p.message ?? undefined });
   });
 }
@@ -48,43 +67,126 @@ export async function loadTranscript(ep: Episode) {
   const stale = cached?.source.startsWith("youtube") && /[\u4e00-\u9fff].*[\u4e00-\u9fff]/.test(ep.title) && !/[\u3040-\u30ff]/.test(ep.title) && !cached.language.toLowerCase().startsWith("zh");
   if (cached && (!stale || (await api.getBlob(ep.id, "track-picked")))) { patch("transcripts", ep.id, cached); return; }
   patch("officialChecked", ep.id, "searching");
-  const fromShared = async () => {
-    const sh = await api.sharedTranscript(ep.id, lang()).catch(() => null);
+  const sharePromise = api.sharedTranscript(ep.id, lang()).catch(() => null);
+  const applyShared = async () => {
+    const sh = await sharePromise;
     if (sh) { patch("transcripts", ep.id, sh); patch("officialChecked", ep.id, "found"); return true; }
     return false;
   };
-  if (!ep.videoId && !ep.transcriptUrl && ep.transcriptType !== "qiaomu") { if (!(await fromShared())) patch("officialChecked", ep.id, "none"); return; }
+  if (!ep.videoId && !ep.transcriptUrl && ep.transcriptType !== "qiaomu") { if (!(await applyShared())) patch("officialChecked", ep.id, "none"); return; }
   try {
     const t = await api.fetchOfficialTranscript(ep.id, lang());
     if (t) {
-      patch("transcripts", ep.id, t); patch("officialChecked", ep.id, "found");
+      // If official only has unpunctuated auto-captions while shared already has a polished/ASR transcript, prefer shared.
+      const sh = t.source === "youtube-auto" ? await sharePromise : null;
+      const chosen = sh && sh.source !== "youtube-auto" && sh.segments.length ? sh : t;
+      if (chosen === sh) void api.saveTranscript(sh.episodeId, sh.source, sh.language, sh.segments).catch(() => {});
+      patch("transcripts", ep.id, chosen); patch("officialChecked", ep.id, "found");
       // Still not Chinese (a Chinese title over an English video): settled, don't check again on every open.
-      if (stale && !t.language.toLowerCase().startsWith("zh")) void api.setBlob(ep.id, "track-picked", "auto");
+      if (stale && !chosen.language.toLowerCase().startsWith("zh")) void api.setBlob(ep.id, "track-picked", "auto");
     } else if (cached) { patch("transcripts", ep.id, cached); patch("officialChecked", ep.id, "found"); }
-    else if (!(await fromShared())) patch("officialChecked", ep.id, "none");
+    else if (!(await applyShared())) patch("officialChecked", ep.id, "none");
   } catch (e) {
     if (cached) { patch("transcripts", ep.id, cached); patch("officialChecked", ep.id, "found"); return; }
-    if (await fromShared()) return;
+    if (await applyShared()) return;
     patch("officialError", ep.id, rawErrorText(e));
     patch("officialChecked", ep.id, "error");
   }
 }
 
-export async function generateTranscript(ep: Episode, model: string, language: string) {
+export async function generateTranscript(
+  ep: Episode,
+  model: string,
+  language: string,
+  opts?: { skipShared?: boolean; cloud?: CloudAsr },
+) {
   patch("asr", ep.id, { stage: "download", progress: 0, live: [] });
+  asrLog.start(ep.id, ep.title);
   try {
     const { settings } = useStore.getState();
-    const cloud = settings.asrEngine !== "local" ? settings.cloudAsr[settings.asrEngine] : undefined;
-    const t = await api.transcribe(ep.id, model, language, cloud);
-    patch("transcripts", ep.id, t);
-    patch("translations", ep.id, { items: [], running: false, failed: 0 });
+    const cloud = opts && "cloud" in opts ? opts.cloud : (settings.asrEngine !== "local" ? settings.cloudAsr[settings.asrEngine] : undefined);
+    const t = await api.transcribe(ep.id, model, language, cloud, opts?.skipShared ?? false);
+    asrLog.done(ep.id, `${t.source}${cloud ? "" : `:${model}`}`);
+    stopTranslation(ep.id);
+    useJobs.setState((s) => {
+      const translations = { ...s.translations };
+      delete translations[ep.id];
+      return {
+        translations,
+        transcripts: { ...s.transcripts, [ep.id]: t },
+        transcriptUpdatedAt: { ...s.transcriptUpdatedAt, [ep.id]: Date.now() },
+      };
+    });
     void useStore.getState().reloadShows();
     // The audio it was made from is kept to play from (its times fit it exactly).
     void refreshSaved();
+    autoTranslate(ep);
   } catch (e) {
     const job = useJobs.getState().asr[ep.id];
+    asrLog.fail(ep.id, rawErrorText(e));
     patch("asr", ep.id, { ...(job ?? { live: [], progress: 0 }), stage: "error", message: rawErrorText(e) });
   }
+}
+
+const polishControllers = new Map<string, AbortController>();
+
+export function stopPolish(id: string) {
+  polishControllers.get(id)?.abort();
+  polishControllers.delete(id);
+  patch("polishing", id, undefined);
+}
+
+/** Tier-1 fast repair: AI punctuation + semantic re-segmentation, preserving timestamps. */
+export async function polishTranscript(ep: Episode, tr: Transcript) {
+  if (useJobs.getState().polishing[ep.id]) return;
+  const controller = new AbortController();
+  polishControllers.set(ep.id, controller);
+  patch("polishing", ep.id, { progress: 0.05 });
+  try {
+    const { polishTranscriptPunctuation } = await import("./subtitlePolish");
+    const next = await polishTranscriptPunctuation(
+      ep,
+      tr,
+      (p) => patch("polishing", ep.id, { progress: p }),
+      controller.signal,
+    );
+    stopTranslation(ep.id);
+    useJobs.setState((s) => {
+      const translations = { ...s.translations };
+      delete translations[ep.id];
+      return {
+        translations,
+        transcripts: { ...s.transcripts, [ep.id]: next },
+        transcriptUpdatedAt: { ...s.transcriptUpdatedAt, [ep.id]: Date.now() },
+      };
+    });
+    autoTranslate(ep);
+    useStore.getState().notify(t("已补全标点并重新断句"));
+  } catch (e) {
+    if (!controller.signal.aborted) {
+      useStore.getState().notify(rawErrorText(e));
+    }
+  } finally {
+    polishControllers.delete(ep.id);
+    patch("polishing", ep.id, undefined);
+  }
+}
+
+/** Switches back from a locally/cloud-recognized transcript to YouTube's official/auto captions. */
+export async function restoreYoutubeTranscript(ep: Episode) {
+  stopTranslation(ep.id);
+  const tr = await api.fetchOfficialTranscript(ep.id, lang());
+  if (!tr) throw new Error(t("未找到可用的 YouTube 字幕"));
+  useJobs.setState((s) => {
+    const translations = { ...s.translations };
+    delete translations[ep.id];
+    return {
+      translations,
+      transcripts: { ...s.transcripts, [ep.id]: tr },
+      transcriptUpdatedAt: { ...s.transcriptUpdatedAt, [ep.id]: Date.now() },
+    };
+  });
+  autoTranslate(ep);
 }
 
 const controllers = new Map<string, AbortController>();
@@ -119,12 +221,12 @@ function concurrency(p?: Provider | null): { start: number; max: number } {
   if (!p) return { start: 4, max: 8 };
   if (p.group === "local" && p.id !== "magpie") return { start: 2, max: 2 };
   if (p.protocol === "cli") return { start: 2, max: 3 };
-  if (p.protocol === "anthropic") return { start: 3, max: 6 };
+  if (p.protocol === "anthropic") return { start: 4, max: 8 };
   if (
     p.id === "magpie"
-    || /deepseek|siliconflow|openrouter|openai|generativelanguage/i.test(p.id + p.baseUrl)
+    || /deepseek|siliconflow|openrouter|openai|generativelanguage|tokendance/i.test(p.id + p.baseUrl)
   ) {
-    return { start: 5, max: 8 };
+    return { start: 6, max: 12 };
   }
   return { start: 4, max: 8 };
 }
@@ -190,20 +292,57 @@ export async function translateEpisode(
     save();
   };
 
-  // The glossary takes a model call (seconds; more with a local CLI). The lines on screen don't wait for it: the
-  // first batch goes at once without it, the rest once it is there.
+  // The glossary takes a model call (seconds; more with a local CLI). Don't stall concurrency longer than 1.8s:
+  // first screen runs a 12-line micro-batch at once, and full parallelism opens when ctx resolves or 1.8s elapses.
   const ctxReady = engine === "llm" && provider ? episodeContext(ep, tr, provider, signal) : Promise.resolve(null);
   let ctx: EpisodeContext | null = null, ctxDone = engine !== "llm";
-  void ctxReady.then((c) => { ctx = c; ctxDone = true; pumpNow(); });
+  const ctxTimer = engine === "llm"
+    ? window.setTimeout(() => { if (!ctxDone) { ctxDone = true; pumpNow(); } }, 1800)
+    : 0;
+  void ctxReady.then((c) => {
+    window.clearTimeout(ctxTimer);
+    ctx = c;
+    ctxDone = true;
+    pumpNow();
+  });
   const opts = () => ({ title: ep.title, show: ep.showTitle ?? "", ctx, signal, polish: settings.translateQuality === "best" });
   const doneMask = targeted
     ? tr.segments.map((_, i) => (targeted.has(i) ? null : ""))
     : items.map((x, i) => (isUntranslated(tr.segments[i].text, x) ? null : x));
   const queue = batches(tr.segments, doneMask, engine === "llm" ? batchShape(provider) : undefined);
+
+  // Split the batch nearest the current playhead into a fast 12-line micro-batch so on-screen lines translate in ~1s.
+  let firstMicroBatch: Batch | null = null;
+  if (queue.length > 0 && !targeted) {
+    const s = useStore.getState();
+    const now = s.current?.id === ep.id ? s.time : 0;
+    let bestIdx = 0, bestCost = Infinity;
+    queue.forEach((b, i) => {
+      const at = tr.segments[b.ids[0]].start, end = tr.segments[b.ids[b.ids.length - 1]].end;
+      const cost = end < now ? (now - end) * 2 : Math.max(0, at - now);
+      if (cost < bestCost) { bestCost = cost; bestIdx = i; }
+    });
+    const nearest = queue[bestIdx];
+    if (nearest.ids.length > 14) {
+      queue.splice(bestIdx, 1);
+      const pivotRaw = nearest.ids.findIndex((id) => tr.segments[id].end >= now);
+      const pivot = pivotRaw >= 0 ? pivotRaw : 0;
+      const microEnd = Math.min(nearest.ids.length, pivot + 12);
+      firstMicroBatch = { ids: nearest.ids.slice(pivot, microEnd) };
+      if (pivot > 0) queue.push({ ids: nearest.ids.slice(0, pivot) });
+      if (microEnd < nearest.ids.length) queue.push({ ids: nearest.ids.slice(microEnd) });
+    }
+  }
+
   const tries = new Map<number, number>();
   // The batch nearest to where the listener is (ahead of the playhead counts double), so the lines on screen
   // come first; a seek changes the order at once.
   const next = (): Batch | undefined => {
+    if (firstMicroBatch) {
+      const b = firstMicroBatch;
+      firstMicroBatch = null;
+      return b;
+    }
     const s = useStore.getState();
     const now = s.current?.id === ep.id ? s.time : 0;
     let best = -1, bestCost = Infinity;
@@ -214,7 +353,7 @@ export async function translateEpisode(
     });
     return best < 0 ? undefined : queue.splice(best, 1)[0];
   };
-  const limits = engine === "google" ? { start: 2, max: 2 } : concurrency(provider);
+  const limits = engine === "google" ? { start: 4, max: 4 } : concurrency(provider);
   let limit = limits.start, active = 0, streak = 0, limited = 0;
   let failed = 0, lastError = "";
   const one = async (b: Batch) => {
@@ -248,7 +387,16 @@ export async function translateEpisode(
           }
         }
       } else {
-        const raw = await translateBatch(provider!, tr.segments, b, opts());
+        const raw = await translateBatch(provider!, tr.segments, b, {
+          ...opts(),
+          onPartial: (partial) => {
+            const live = new Map<number, string>();
+            for (const [id, text] of partial) {
+              if (!isUntranslated(tr.segments[id].text, text)) live.set(id, text);
+            }
+            if (live.size) merge(live);
+          },
+        });
         const got = new Map<number, string>();
         for (const [id, text] of raw) {
           if (!isUntranslated(tr.segments[id].text, text)) got.set(id, text);
@@ -283,19 +431,20 @@ export async function translateEpisode(
   await new Promise<void>((done) => {
     const pump = () => {
       if (signal.aborted && active === 0) return done();
-      // Before the glossary is ready only one batch runs (the one nearest the playhead).
-      while (!signal.aborted && active < (ctxDone ? limit : 1) && queue.length && (ctxDone || started === 0)) {
+      // Before the glossary (or 1.8s timeout) is ready only the first micro-batch runs; then full concurrency opens.
+      while (!signal.aborted && active < (ctxDone ? limit : 1) && (firstMicroBatch || queue.length) && (ctxDone || started === 0)) {
         started++;
         const b = next()!;
         active++;
         void one(b).finally(() => { active--; pump(); });
       }
-      if (active === 0 && (!queue.length || signal.aborted) && ctxDone) done();
+      if (active === 0 && !firstMicroBatch && (!queue.length || signal.aborted) && ctxDone) done();
       if (active === 0 && signal.aborted) done();
     };
     pumpNow = pump;
     pump();
   });
+  window.clearTimeout(ctxTimer);
   controllers.delete(ep.id);
   const final = useJobs.getState().translations[ep.id];
   await api.setBlob(ep.id, "zh", JSON.stringify(final.items));

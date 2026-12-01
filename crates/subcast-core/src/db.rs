@@ -400,6 +400,12 @@ pub fn find_subscribed_episode_by_video(conn: &Connection, video_id: &str) -> Re
     Ok(conn.query_row(&sql, [video_id], episode_from).optional()?)
 }
 
+pub fn find_episode_ids_by_video(conn: &Connection, video_id: &str) -> Vec<String> {
+    let Ok(mut st) = conn.prepare("SELECT id FROM episodes WHERE video_id=?1") else { return vec![]; };
+    let Ok(rows) = st.query_map([video_id], |r| r.get::<_, String>(0)) else { return vec![]; };
+    rows.flatten().collect()
+}
+
 pub fn find_subscribed_episode_by_guid(conn: &Connection, guid: &str) -> Result<Option<Episode>> {
     let sql = format!(
         "SELECT {EPISODE_COLS} FROM episodes e JOIN shows s ON s.id=e.show_id
@@ -991,7 +997,7 @@ mod tests {
                 episode_id: "ep_up".into(),
                 source: "asr".into(),
                 language: "zh".into(),
-                segments: vec![Segment { start: 0.0, end: 2.0, text: "hello".into() }],
+                segments: vec![Segment { start: 0.0, end: 2.0, text: "hello".into(), words: None }],
             },
         )
         .unwrap();
@@ -1098,7 +1104,7 @@ mod tests {
                 episode_id: "single_vid1".into(),
                 source: "youtube".into(),
                 language: "en".into(),
-                segments: vec![Segment { start: 0.0, end: 2.0, text: "hi".into() }],
+                segments: vec![Segment { start: 0.0, end: 2.0, text: "hi".into(), words: None }],
             },
         )
         .unwrap();

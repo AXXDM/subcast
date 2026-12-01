@@ -87,7 +87,8 @@ export function setBlobMutatedHook(fn: (episodeId: string, kind: string) => void
   blobMutatedHook = fn;
 }
 
-export interface Segment { start: number; end: number; text: string }
+export interface WordTiming { s: number; e: number; w: string }
+export interface Segment { start: number; end: number; text: string; words?: WordTiming[] }
 export interface Transcript { episodeId: string; source: string; language: string; segments: Segment[] }
 export interface SearchResult { title: string; author: string; cover?: string; feedUrl: string; genre?: string; episodes?: number; /** "youtube" for a YouTube channel; absent for an Apple Podcasts show. */ source?: "youtube" }
 export interface ModelInfo { id: string; name: string; sizeMb: number; note: string; installed: boolean; /** Another app's copy, used in place (no download). */ from?: string | null }
@@ -115,7 +116,8 @@ export interface Saved { episodeId: string; path: string; bytes: number; savedAt
 export interface AsrEvent { episodeId: string; stage: "download" | "transcribe" | "segment" | "done" | "error"; progress: number; message?: string; segment?: Segment }
 export interface FfmpegStatus { installed: boolean; path?: string | null; hardwareH264: boolean }
 export interface PreparedClip { path: string; duration: number; /** Seconds before the clip in the file (stream copy from a keyframe). */ lead: number; width: number; height: number; hasBurnedSubtitles: boolean; cached: boolean; frames: string[]; bestFrame: number; /** Pauses (clip time), where "remove pauses" cuts. */ silences?: [number, number][]; /** Where the speaker sits over time: (clip time, 0–1 across). */ subjectTrack?: [number, number][] }
-export interface CueOverlay { start: number; end: number; y: number; pngBase64: string }
+export interface ClipAnalysis { hasBurnedSubtitles: boolean; frames: string[]; bestFrame: number; silences: [number, number][]; subjectTrack: [number, number][] }
+export interface CueOverlay { start: number; end: number; x?: number; y: number; pngBase64: string }
 export interface RenderVideoClipRequest {
   rawPath: string;
   outputPath?: string | null;
@@ -180,7 +182,10 @@ export const api = {
   youtubeChannelFeed: (videoId: string) => invoke<string>("youtube_channel_feed", { videoId }),
   loadTranscript: (episodeId: string) => invoke<Transcript | null>("load_transcript", { episodeId }),
   fetchOfficialTranscript: (episodeId: string, lang = uiLang()) => invoke<Transcript | null>("fetch_official_transcript", { episodeId, lang }),
-  transcribe: (episodeId: string, model: string, language: string, cloud?: CloudAsr) => invoke<Transcript>("transcribe", { episodeId, model, language, cloud: cloud ?? null }),
+  transcribe: (episodeId: string, model: string, language: string, cloud?: CloudAsr, skipShared = false) =>
+    invoke<Transcript>("transcribe", { episodeId, model, language, cloud: cloud ?? null, skipShared }),
+  saveTranscript: (episodeId: string, source: string, language: string, segments: Segment[]) =>
+    invoke<Transcript>("save_transcript", { episodeId, source, language, segments }),
   cancelJob: (id: string) => invoke<void>("cancel_job", { id }),
   asrModels: () => invoke<ModelInfo[]>("asr_models"),
   logListen: (episodeId: string, showId: string, seconds: number, translated: boolean) => invoke<void>("log_listen", { episodeId, showId, seconds, translated }),
@@ -224,7 +229,7 @@ export const api = {
   localTtsInstall: (id: string, mirrorFirst: boolean) => invoke<void>("local_tts_install", { id, mirrorFirst }),
   localTtsDelete: (id: string) => invoke<void>("local_tts_delete", { id }),
   networkCheck: () => invoke<{ checks: NetCheck[]; webviewProxy: string }>("network_check"),
-  youtubeStream: (videoId: string, mode: "native-hls" | "proxy-hls" | "mp4", fresh = false) => invoke<{ url: string; kind: "hls" | "mp4"; duration?: number | null }>("youtube_stream", { videoId, mode, fresh }),
+  youtubeStream: (videoId: string, mode: "native-hls" | "proxy-hls" | "mp4", fresh = false) => invoke<{ url: string; kind: "hls" | "mp4"; duration?: number | null; expiresAt?: number | null }>("youtube_stream", { videoId, mode, fresh }),
   uiReady: () => invoke<{ shell: string; build: number | null }>("ui_ready"),
   shareTranslation: (episodeId: string, engine: string, model: string, lang = uiLang()) => invoke<string>("share_translation", { episodeId, engine, model, lang }),
   exportOpml: () => invoke<string>("export_opml"),
@@ -249,14 +254,20 @@ export const api = {
   listDownloads: () => invoke<Saved[]>("list_downloads"),
   deleteDownload: (episodeId: string) => invoke<void>("delete_download", { episodeId }),
   clearDownloads: () => invoke<void>("clear_downloads"),
-  storageInfo: () => invoke<{ downloads: number; models: number; library: number; temp: number; audioCache: number; ttsCache?: number; ttsModels?: number }>("storage_info"),
+  storageInfo: () => invoke<{ downloads: number; models: number; library: number; temp: number; audioCache: number; videoCache?: number; clipsCache?: number; ttsCache?: number; ttsModels?: number }>("storage_info"),
+  listVideoCache: () => invoke<Saved[]>("list_video_cache"),
+  cacheVideo: (videoId: string, force = false) => invoke<Saved | null>("cache_video", { videoId, force }),
+  clearVideoCache: () => invoke<void>("clear_video_cache"),
+  trimVideoCache: (keepVideoId?: string) => invoke<void>("trim_video_cache", { keepVideoId: keepVideoId ?? null }),
   alignAudio: (episodeId: string, force: boolean, model?: string, playhead?: number) => invoke<Aligned>("align_audio", { episodeId, force, model, playhead }),
   saveTimeMap: (episodeId: string, map: TimeMap) => invoke<void>("save_time_map", { episodeId, map }),
   listAudioCache: () => invoke<Saved[]>("list_audio_cache"),
   /** A loopback address that fetches an episode's audio through SubCast (app 0.3.8+; older apps reject it). */
   audioStream: (url: string) => invoke<string>("audio_stream", { url }),
+  /** Loopback HTTP address for a cached video: WKWebView plays it with sound, unlike asset://. */
+  localMediaUrl: (path: string) => invoke<string>("local_media_url", { path }),
   clearAudioCache: () => invoke<void>("clear_audio_cache"),
-  openDataFolder: (kind: "downloads" | "models" | "data" | "tts-cache" | "tts-models") => invoke<void>("open_data_folder", { kind }),
+  openDataFolder: (kind: "downloads" | "video-cache" | "models" | "data" | "tts-cache" | "tts-models") => invoke<void>("open_data_folder", { kind }),
   revealDownload: (episodeId: string) => invoke<void>("reveal_download", { episodeId }),
   clearTemp: () => invoke<void>("clear_temp"),
   fullNotes: (episodeId: string) => invoke<string | null>("full_notes", { episodeId }),
@@ -265,6 +276,7 @@ export const api = {
   videoClipWarm: (videoId: string, ranges?: [number, number][]) => invoke<void>("video_clip_warm", { videoId, ranges: ranges ?? null }),
   /** One stretch, or (with `ranges`) several cut together in order. */
   videoClipPrepare: (jobId: string, videoId: string, start: number, end: number, ranges?: [number, number][], transition?: string) => invoke<PreparedClip>("video_clip_prepare", { jobId, videoId, start, end, ranges: ranges ?? null, transition: transition ?? null }),
+  videoClipAnalyze: (path: string, lead: number, duration: number) => invoke<ClipAnalysis>("video_clip_analyze", { path, lead, duration }),
   videoClipRender: (jobId: string, req: RenderVideoClipRequest) => invoke<RenderVideoClipResult>("video_clip_render", { jobId, req }),
   retranscribeClip: (req: {
     jobId: string;

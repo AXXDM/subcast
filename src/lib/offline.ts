@@ -11,11 +11,15 @@ interface OfflineState {
   saved: Record<string, Saved>;
   /** Audio kept on its own (transcribed from, or fetched to line subtitles up), played in place of the stream. */
   cached: Record<string, Saved>;
+  /** Full YouTube videos cached locally in `video-cache/`, keyed by `videoId`. */
+  videoCached: Record<string, Saved>;
+  /** Video IDs currently being cached to `video-cache/`. */
+  videoCaching: Record<string, boolean>;
   /** Download progress 0–1, or null while the size is unknown (YouTube). */
   active: Record<string, number | null>;
 }
 
-export const useOffline = create<OfflineState>(() => ({ saved: {}, cached: {}, active: {} }));
+export const useOffline = create<OfflineState>(() => ({ saved: {}, cached: {}, videoCached: {}, videoCaching: {}, active: {} }));
 
 let started = false;
 export async function startOffline() {
@@ -29,8 +33,47 @@ export async function startOffline() {
 }
 
 export async function refreshSaved() {
-  const [list, cached] = await Promise.all([api.listDownloads().catch(() => [] as Saved[]), api.listAudioCache().catch(() => [] as Saved[])]);
-  useOffline.setState({ saved: Object.fromEntries(list.map((x) => [x.episodeId, x])), cached: Object.fromEntries(cached.map((x) => [x.episodeId, x])) });
+  const [list, cached, videoCached] = await Promise.all([
+    api.listDownloads().catch(() => [] as Saved[]),
+    api.listAudioCache().catch(() => [] as Saved[]),
+    api.listVideoCache().catch(() => [] as Saved[]),
+  ]);
+  useOffline.setState({
+    saved: Object.fromEntries(list.map((x) => [x.episodeId, x])),
+    cached: Object.fromEntries(cached.map((x) => [x.episodeId, x])),
+    videoCached: Object.fromEntries(videoCached.map((x) => [x.episodeId, x])),
+  });
+}
+
+const videoCaching = new Set<string>();
+/** Quietly caches a full YouTube video in the background (when autoVideoCache is enabled). */
+export function triggerVideoCache(videoId?: string | null, force = false) {
+  if (!videoId || videoCaching.has(videoId)) return;
+  const s = useStore.getState().settings;
+  if (!force && s.autoVideoCache === false) return;
+  if (useOffline.getState().videoCached[videoId]) return;
+  videoCaching.add(videoId);
+  useOffline.setState((st) => ({ videoCaching: { ...st.videoCaching, [videoId]: true } }));
+  void api.cacheVideo(videoId, force)
+    .then((saved) => {
+      if (saved) {
+        useOffline.setState((st) => ({ videoCached: { ...st.videoCached, [videoId]: saved } }));
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      videoCaching.delete(videoId);
+      useOffline.setState((st) => {
+        const next = { ...st.videoCaching };
+        delete next[videoId];
+        return { videoCaching: next };
+      });
+    });
+}
+
+export async function clearVideoCache() {
+  await api.clearVideoCache();
+  useOffline.setState({ videoCached: {} });
 }
 
 /** A file now cached for this episode (align_audio fetched it). */

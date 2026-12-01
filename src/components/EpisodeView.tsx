@@ -872,7 +872,11 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
     }).catch((e) => useStore.getState().notify(errorText(e)));
   };
   // Video first; the audio file is the fallback (and a choice, for listening without the picture).
-  const [audioMode, setAudioMode] = useState(startAudio);
+  const activeIsAudioOnly = useStore((s) => s.current?.id === ep.id && !s.current.videoId);
+  const [audioMode, setAudioMode] = useState(() => startAudio || activeIsAudioOnly);
+  useEffect(() => {
+    if (activeIsAudioOnly) setAudioMode(true);
+  }, [activeIsAudioOnly]);
   const saved = useOffline((s) => !!s.saved[ep.id]);
   const both = !!ep.videoId && (!!ep.audioUrl || saved);
   const showVideo = !!ep.videoId && !audioMode;
@@ -887,8 +891,8 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
     setAudioMode(audio);
     // Another episode is playing (this page was only opened): switch this page, leave the player alone.
     if (s.current?.id !== ep.id) return;
-    // Play was pressed and is still waiting: the other kind of player starts when it is ready.
-    const wanted = !!s.loadingSince;
+    // Keep playing if actively playing or still starting up.
+    const wanted = s.playing || !!s.loadingSince || s.playWhenReady === ep.id;
     s.set({ current: audio ? { ...ep, videoId: undefined, progress: t } : { ...ep, progress: t }, time: t, player: null, playing: false, loadingSince: null });
     if (wanted) playSoon(ep.id);
     if (why) s.notify(why);

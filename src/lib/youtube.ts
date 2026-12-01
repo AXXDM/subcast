@@ -6,11 +6,22 @@ declare global {
 }
 
 let loading: Promise<any> | null = null;
-let embedUnreachable = false;
+let embedBlockedUntil = 0;
+let embedFailCount = 0;
+const EMBED_BLOCK_TTL_MS = 5 * 60_000;
 
-export const isYouTubeEmbedUnreachable = () => embedUnreachable;
-export const markYouTubeEmbedUnreachable = () => { embedUnreachable = true; };
-export const resetYouTubeEmbedState = () => { embedUnreachable = false; };
+export const isYouTubeEmbedUnreachable = () => Date.now() < embedBlockedUntil;
+export const markYouTubeEmbedUnreachable = (hard = false) => {
+  embedFailCount += 1;
+  if (hard || embedFailCount >= 2) {
+    embedBlockedUntil = Date.now() + EMBED_BLOCK_TTL_MS;
+  }
+};
+export const resetYouTubeEmbedState = () => {
+  embedBlockedUntil = 0;
+  embedFailCount = 0;
+  loading = null;
+};
 
 export function loadYouTube(): Promise<any> {
   if (window.YT?.Player) return Promise.resolve(window.YT);

@@ -36,6 +36,9 @@ fn client_headers(name: &str, version: &str) -> Option<(&'static str, String)> {
         "ANDROID" => Some(("3", format!("com.google.android.youtube/{version} (Linux; U; Android 14) gzip"))),
         "IOS" => Some(("5", format!("com.google.ios.youtube/{version} (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"))),
         "ANDROID_VR" => Some(("28", format!("com.google.android.apps.youtube.vr.oculus/{version} (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"))),
+        "MWEB" => Some(("2", format!("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"))),
+        "TVHTML5" => Some(("7", format!("Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"))),
+        "WEB_SAFARI" => Some(("1", format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"))),
         _ => None,
     }
 }
@@ -248,7 +251,9 @@ pub async fn video_info(video_id: &str) -> Result<VideoInfo> {
         let mut client = json!({ "clientName": name, "clientVersion": version, "hl": "en" });
         if let Some(sdk) = sdk { client["androidSdkVersion"] = json!(sdk); }
         let body = json!({ "context": { "client": client }, "videoId": video_id, "contentCheckOk": true, "racyCheckOk": true });
-        let mut req = net::client().post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false");
+        let mut req = net::client()
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .timeout(std::time::Duration::from_secs(8));
         if let Some((cid, ua)) = client_headers(&name, &version) {
             req = req
                 .header("X-YouTube-Client-Name", cid)
@@ -298,6 +303,122 @@ pub async fn video_info(video_id: &str) -> Result<VideoInfo> {
         }
     }
     Err(playability_err.unwrap_or(last_err))
+}
+
+/// Fast native InnerTube adaptive stream lookup (avoids 15-30s yt-dlp cold start when direct URLs are returned).
+pub async fn adaptive_pair(video_id: &str, max_h: u32) -> Option<(String, String, Vec<(String, String)>)> {
+    for (name, version, sdk) in clients() {
+        let mut client = json!({ "clientName": name, "clientVersion": version, "hl": "en" });
+        if let Some(sdk) = sdk { client["androidSdkVersion"] = json!(sdk); }
+        let body = json!({ "context": { "client": client }, "videoId": video_id, "contentCheckOk": true, "racyCheckOk": true });
+        let mut req = net::client().post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false");
+        let mut headers = Vec::new();
+        if let Some((cid, ua)) = client_headers(&name, &version) {
+            req = req
+                .header("X-YouTube-Client-Name", cid)
+                .header("X-YouTube-Client-Version", &version)
+                .header("User-Agent", &ua);
+            headers.push(("User-Agent".to_string(), ua));
+        }
+        let Ok(r) = req.timeout(std::time::Duration::from_secs(10)).json(&body).send().await else { continue };
+        if !r.status().is_success() { continue; }
+        let Ok(player) = r.json::<Value>().await else { continue };
+        let Some(formats) = player["streamingData"]["adaptiveFormats"].as_array() else { continue };
+        let vf = formats.iter()
+            .filter(|f| f["url"].as_str().is_some_and(|u| u.starts_with("http")))
+            .filter(|f| f["mimeType"].as_str().is_some_and(|m| m.starts_with("video/mp4") && m.contains("avc1")))
+            .filter(|f| f["height"].as_u64().is_some_and(|h| h as u32 <= max_h))
+            .max_by_key(|f| (f["height"].as_u64().unwrap_or(0), f["bitrate"].as_u64().unwrap_or(0)));
+        let af = formats.iter()
+            .filter(|f| f["url"].as_str().is_some_and(|u| u.starts_with("http")))
+            .filter(|f| f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/mp4") && m.contains("mp4a")))
+            .max_by_key(|f| {
+                let disp = f["audioTrack"]["displayName"].as_str().unwrap_or("").to_lowercase();
+                let is_orig = if disp.contains("original") || f["audioTrack"]["audioIsDefault"].as_bool() == Some(true) && !disp.contains("dub") { 2i64 } else if disp.is_empty() { 1 } else { 0 };
+                (is_orig, f["bitrate"].as_u64().unwrap_or(0) as i64)
+            });
+        if let (Some(v), Some(a)) = (vf, af) {
+            if let (Some(vu), Some(au)) = (v["url"].as_str(), a["url"].as_str()) {
+                return Some((vu.to_string(), au.to_string(), headers));
+            }
+        }
+    }
+    None
+}
+
+/// Fast native InnerTube HLS manifest lookup (avoids 15-30s yt-dlp cold start when IOS client provides hlsManifestUrl).
+pub async fn hls_stream(video_id: &str) -> Option<(String, Option<f64>, Vec<(String, String)>)> {
+    let ios_ver = clients()
+        .into_iter()
+        .find(|(n, _, _)| n == "IOS")
+        .map(|(_, v, _)| v)
+        .unwrap_or_else(|| "20.10.3".to_string());
+    let body = json!({
+        "context": { "client": { "clientName": "IOS", "clientVersion": ios_ver, "hl": "en" } },
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    });
+    let mut req = net::client()
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .timeout(std::time::Duration::from_secs(8));
+    let mut headers = Vec::new();
+    if let Some((cid, ua)) = client_headers("IOS", &ios_ver) {
+        req = req
+            .header("X-YouTube-Client-Name", cid)
+            .header("X-YouTube-Client-Version", &ios_ver)
+            .header("User-Agent", &ua);
+        headers.push(("User-Agent".to_string(), ua));
+    }
+    let r = req.json(&body).send().await.ok()?;
+    if !r.status().is_success() { return None; }
+    let player = r.json::<Value>().await.ok()?;
+    if playability_error(&player).is_some() { return None; }
+    let hls_url = player["streamingData"]["hlsManifestUrl"]
+        .as_str()
+        .filter(|u| u.starts_with("https://"))?
+        .to_string();
+    let duration = player["videoDetails"]["lengthSeconds"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|&d| d > 0.0);
+    Some((hls_url, duration, headers))
+}
+
+/// Fast native InnerTube original audio stream URL for ASR transcription.
+pub async fn adaptive_audio(video_id: &str) -> Option<(String, Vec<(String, String)>)> {
+    for (name, version, sdk) in clients() {
+        let mut client = json!({ "clientName": name, "clientVersion": version, "hl": "en" });
+        if let Some(sdk) = sdk { client["androidSdkVersion"] = json!(sdk); }
+        let body = json!({ "context": { "client": client }, "videoId": video_id, "contentCheckOk": true, "racyCheckOk": true });
+        let mut req = net::client()
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .timeout(std::time::Duration::from_secs(8));
+        let mut headers = Vec::new();
+        if let Some((cid, ua)) = client_headers(&name, &version) {
+            req = req
+                .header("X-YouTube-Client-Name", cid)
+                .header("X-YouTube-Client-Version", &version)
+                .header("User-Agent", &ua);
+            headers.push(("User-Agent".to_string(), ua));
+        }
+        let Ok(r) = req.json(&body).send().await else { continue };
+        if !r.status().is_success() { continue; }
+        let Ok(player) = r.json::<Value>().await else { continue };
+        let Some(formats) = player["streamingData"]["adaptiveFormats"].as_array() else { continue };
+        let af = formats.iter()
+            .filter(|f| f["url"].as_str().is_some_and(|u| u.starts_with("https://")))
+            .filter(|f| f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/mp4") && m.contains("mp4a")))
+            .max_by_key(|f| {
+                let disp = f["audioTrack"]["displayName"].as_str().unwrap_or("").to_lowercase();
+                let is_orig = if disp.contains("original") || f["audioTrack"]["audioIsDefault"].as_bool() == Some(true) && !disp.contains("dub") { 2i64 } else if disp.is_empty() { 1 } else { 0 };
+                (is_orig, f["bitrate"].as_u64().unwrap_or(0) as i64)
+            });
+        if let Some(au) = af.and_then(|f| f["url"].as_str()) {
+            return Some((au.to_string(), headers));
+        }
+    }
+    None
 }
 
 fn is_zh_hans(lang: &str) -> bool {
@@ -439,16 +560,27 @@ async fn fetch_hls_vtt(playlist_url: &str, body: &str) -> Vec<Segment> {
     if entries.is_empty() { return vec![]; }
     let mut ordered: Vec<(usize, f64, String)> = futures_util::stream::iter(entries.into_iter().enumerate())
         .map(|(idx, (cum_start, seg_url))| async move {
-            let text = match tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                net::client().get(&seg_url).send(),
-            ).await {
-                Ok(Ok(r)) if r.status().is_success() => r.text().await.unwrap_or_default(),
-                _ => String::new(),
-            };
+            let mut text = String::new();
+            for attempt in 0..3u64 {
+                if attempt > 0 { tokio::time::sleep(std::time::Duration::from_millis(300 * attempt)).await; }
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    net::client().get(&seg_url).send(),
+                ).await {
+                    Ok(Ok(r)) if r.status().is_success() => {
+                        if let Ok(t) = r.text().await {
+                            text = t;
+                            break;
+                        }
+                    }
+                    Ok(Ok(r)) if r.status().as_u16() == 429 || r.status().is_server_error() => {}
+                    Ok(Ok(_)) => break,
+                    _ => {}
+                }
+            }
             (idx, cum_start, text)
         })
-        .buffer_unordered(48)
+        .buffer_unordered(16)
         .collect()
         .await;
     ordered.sort_by_key(|(idx, _, _)| *idx);
@@ -469,22 +601,32 @@ async fn fetch_hls_vtt(playlist_url: &str, body: &str) -> Vec<Segment> {
 }
 
 pub async fn fetch_track(track: &Track) -> Result<Vec<Segment>> {
-    let base = Regex::new(r"&fmt=[^&]*").unwrap().replace_all(&track.base_url, "").to_string();
+    static FMT_RE: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r"&fmt=[^&]*").unwrap());
+    let base = FMT_RE.replace_all(&track.base_url, "").to_string();
     let urls = if base.contains("hls_playlist") || base.contains(".m3u8") || !base.contains('?') {
         vec![base]
     } else {
         vec![format!("{base}&fmt=json3"), base]
     };
     for url in urls {
-        if let Ok(r) = net::client().get(&url).send().await {
-            if !r.status().is_success() { continue; }
-            if let Ok(body) = r.text().await {
-                let segs = if body.trim_start().starts_with("#EXTM3U") {
-                    fetch_hls_vtt(&url, &body).await
-                } else {
-                    transcript::parse_youtube(&body)
-                };
-                if !segs.is_empty() { return Ok(segs); }
+        for attempt in 0..2u64 {
+            if attempt > 0 { tokio::time::sleep(std::time::Duration::from_millis(600)).await; }
+            match tokio::time::timeout(std::time::Duration::from_secs(12), net::client().get(&url).send()).await {
+                Ok(Ok(r)) if r.status().is_success() => {
+                    if let Ok(body) = r.text().await {
+                        if body.trim().is_empty() { continue; }
+                        let segs = if body.trim_start().starts_with("#EXTM3U") {
+                            fetch_hls_vtt(&url, &body).await
+                        } else {
+                            transcript::parse_youtube(&body)
+                        };
+                        if !segs.is_empty() { return Ok(segs); }
+                    }
+                    break;
+                }
+                Ok(Ok(r)) if r.status().as_u16() == 429 || r.status().is_server_error() => {}
+                Ok(Ok(_)) => break,
+                _ => {}
             }
         }
     }
@@ -535,7 +677,7 @@ mod tests {
         let tw_only = vec![t("en", false), t("zh-TW", false), t("zh-Hant", false)];
         assert!(official_chinese(&tw_only, "en", "zh-CN").is_none());
         assert_eq!(official_chinese(&tw_only, "en", "zh-TW").unwrap().language, "zh-TW");
-        let seg = |s: f64, e: f64, x: &str| Segment { start: s, end: e, text: x.into() };
+        let seg = |s: f64, e: f64, x: &str| Segment { start: s, end: e, text: x.into(), words: None };
         let orig = vec![seg(0.0, 4.0, "Hello there."), seg(4.0, 9.0, "How are you?"), seg(9.0, 12.0, "Fine.")];
         let zh = vec![seg(0.2, 2.0, "你好"), seg(2.0, 3.8, "呀。"), seg(4.5, 8.0, "你好吗？")];
         assert_eq!(align(&orig, &zh), vec![Some("你好呀。".into()), Some("你好吗？".into()), None]);

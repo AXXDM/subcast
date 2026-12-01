@@ -49,11 +49,20 @@ pub struct Episode {
     pub watched_override: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct WordTiming {
+    pub s: f64,
+    pub e: f64,
+    pub w: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Segment {
     pub start: f64,
     pub end: f64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<Vec<WordTiming>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

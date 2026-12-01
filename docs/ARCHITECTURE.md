@@ -30,7 +30,12 @@
   - **Qwen3-ASR 0.6B（默认推荐）**：通过 [CrispASR](https://github.com/CrispStrobe/CrispASR)（MIT，ggml，Metal/CUDA/Vulkan）运行 `cstr/qwen3-asr-0.6b-GGUF` 的 q8_0（~960MB）。识别程序（~19MB）按平台从 GitHub Release 按需下载。它按 ~30 秒一段输出，再按句拆分、按字数分配时间。中英文都准、自带标点（qiaomu-clipper 也把它列为中文首选）。
   - **Whisper**（large-v3-turbo / small / base）：whisper.cpp 经 `whisper-rs` 编进本程序，以 `--asr-worker` 子进程运行（崩溃不拖垮主程序），支持语言最多、可实时逐句显示。
   - 模型优先从 hf-mirror.com 下载，失败回退 huggingface.co。
-  - TODO：Qwen3 分支的音频解码目前在主进程（spawn_blocking）里做，应改走 `--asr-worker` 的解码模式，避免坏文件拖垮主程序。
+  - Qwen3 和云端分支用 `decode_16k_isolated` 解码：子进程 `--asr-worker --decode <in> <out.wav>` 写出 16 kHz WAV，主进程只读回 PCM。坏文件只会结束子进程。子进程起不来时（测试环境）才在本进程解码。
+  - 每种音频来源都先过 `decodable_audio`（ops.rs）：symphonia 解不了，就用 ffmpeg 转成 16 kHz WAV 再识别。播放、指纹和缓存仍用原文件。
+  - HE-AAC（SBR/PS）也走 ffmpeg：symphonia 只解 AAC-LC 核心，频宽减半，识别变差。判断见 `is_he_aac`：配置写明对象类型 5/29，或核心采样率 ≤24 kHz。
+- **可播放目录**：`offline::playable_roots` 列出 WebView 经 asset 协议播放的全部目录。`src-tauri` 的 `asset_scope` 测试要求它们都在 `tauri.conf.json` 的 `assetProtocol.scope` 里。新增可播放目录时先加到这个列表。
+- **本地视频走本机 HTTP**：缓存或下载的视频经 `hlsproxy::local_file`（回环 `/f/<id>`，支持 Range，只服务 `playable_roots` 里登记过的文件）播放，不走 `asset://`。WKWebView 经 asset 协议播 MP4 时 `audioTracks` 为 0，有画面没声音（0.3.20 实测）。本地视频播放几秒后仍没有音轨，就自动改用在线流。
+- **播放健康日志**（`src/lib/playbackLog.ts`）：每次播放记下尝试过的路径、最终出声的路径、首次出声耗时、错误码；转写记下首句和完成耗时。只存在本机 localStorage（最近 120 条）。设置 › 网络诊断 里「复制播放日志」导出。
 - **音频解码**：播客 mp3/m4a/aac 用 `symphonia` + 重采样，无需 ffmpeg；YouTube 音频用 yt-dlp 取 m4a（按需下载 yt-dlp 独立程序）。
 - **字幕对齐（align.rs，0.3.0）**：播客常会重新剪辑、换广告，字幕所用的音频和你此刻播放的可能不是同一个文件。正文相同，只是在广告处整段平移。
   - 字幕记下它对应的音频（blob `audio-ref`：字节数、时长、chromaprint 声音指纹，转写时算，随共享字幕上传）。

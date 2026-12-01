@@ -50,8 +50,20 @@ pub struct PreparedClip {
 pub struct CueOverlay {
     pub start: f64,
     pub end: f64,
+    #[serde(default)]
+    pub x: i32,
     pub y: i32,
     pub png_base64: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipAnalysis {
+    pub has_burned_subtitles: bool,
+    pub frames: Vec<String>,
+    pub best_frame: usize,
+    pub silences: Vec<(f64, f64)>,
+    pub subject_track: Vec<(f64, f64)>,
 }
 
 /// The output canvas and where the picture goes on it (computed by the dialog, which draws the overlays to match).
@@ -733,15 +745,82 @@ pub fn pan_expr(points: &[(f64, f64)]) -> Option<String> {
     Some(format!("clip(if(lt(t,{:.3}),{:.4},{e}),0,1)", points[0].0, points[0].1))
 }
 
+/// Single-pass RGB decode at `fps=1/TRACK_STEP, scale=480:270` extracting both `subject_track` and `has_burned_subtitles`.
+pub async fn analyze_video_single_pass(ffmpeg: &Path, path: &Path, lead: f64, duration: f64) -> (bool, Vec<(f64, f64)>) {
+    const W: usize = 480;
+    const H: usize = 270;
+    let mut cmd = ffmpeg_cmd(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{:.3}", lead.max(0.0)), "-t", &format!("{duration:.3}"), "-i"]).arg(path)
+        .args(["-an", "-vf", &format!("fps=1/{TRACK_STEP},scale={W}:{H}"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(40), cmd.output()).await else {
+        return (false, vec![]);
+    };
+    let frame_bytes = W * H * 3;
+    let frames_raw: Vec<&[u8]> = out.stdout.chunks_exact(frame_bytes).collect();
+    if frames_raw.is_empty() {
+        return (false, vec![]);
+    }
+
+    // 1. Subject tracking: downsample each 480x270 RGB frame by 5x -> 96x54 in memory.
+    let mut samples: Vec<(f64, Option<f64>)> = Vec::with_capacity(frames_raw.len());
+    let mut small = vec![0u8; TRACK_W * TRACK_H * 3];
+    for (k, f) in frames_raw.iter().enumerate() {
+        for y in 0..TRACK_H {
+            let sy = y * 5 + 2;
+            for x in 0..TRACK_W {
+                let sx = x * 5 + 2;
+                let si = (sy * W + sx) * 3;
+                let di = (y * TRACK_W + x) * 3;
+                small[di] = f[si];
+                small[di + 1] = f[si + 1];
+                small[di + 2] = f[si + 2];
+            }
+        }
+        samples.push((k as f64 * TRACK_STEP, subject_x(&small, TRACK_W, TRACK_H)));
+    }
+    let track = smooth_track(&samples, duration);
+
+    // 2. Burned-in subtitle detection: pick up to 6 evenly spaced frames, convert bottom 35% (95 rows -> 96) to luma.
+    let bh = (H * 35 / 100).max(1);
+    let y0 = H - bh;
+    let sample_n = frames_raw.len().min(6);
+    let mut gray_bufs: Vec<Vec<u8>> = Vec::with_capacity(sample_n);
+    for i in 0..sample_n {
+        let idx = if sample_n == 1 { 0 } else { i * (frames_raw.len() - 1) / (sample_n - 1) };
+        let f = frames_raw[idx];
+        let mut g = Vec::with_capacity(W * bh);
+        for y in y0..H {
+            for x in 0..W {
+                let p = (y * W + x) * 3;
+                // BT.601 integer luma
+                let l = ((77 * f[p] as u32 + 150 * f[p + 1] as u32 + 29 * f[p + 2] as u32) >> 8) as u8;
+                g.push(l);
+            }
+        }
+        gray_bufs.push(g);
+    }
+    let gray_refs: Vec<&[u8]> = gray_bufs.iter().map(|v| v.as_slice()).collect();
+    let burned = decide_burned_subtitles(&gray_refs, W, bh);
+
+    (burned, track)
+}
+
+/// Fast path when opening a clip: reads already-cached sidecar analyses if present, otherwise only probes
+/// video dimensions/duration (<40 ms) so the clip preview opens immediately without waiting for analysis.
 async fn finish_prepared(ffmpeg: &Path, dest: &Path, fallback_dur: f64, cached: bool) -> PreparedClip {
     let lead = read_lead(dest);
     let meta_path = dest.with_extension("meta.json");
     let frames_path = dest.with_extension("frames.json");
     let silence_path = dest.with_extension("silence.json");
+    let track_path = dest.with_extension("track3.json");
 
-    let (meta_raw, frames_raw) = tokio::join!(
+    let (meta_raw, frames_raw, silence_raw, track_raw) = tokio::join!(
         tokio::fs::read_to_string(&meta_path),
         tokio::fs::read_to_string(&frames_path),
+        tokio::fs::read_to_string(&silence_path),
+        tokio::fs::read_to_string(&track_path),
     );
     let cached_meta = meta_raw.ok().and_then(|raw| serde_json::from_str::<CachedMeta>(&raw).ok());
     let cached_frames = frames_raw
@@ -749,70 +828,27 @@ async fn finish_prepared(ffmpeg: &Path, dest: &Path, fallback_dur: f64, cached: 
         .and_then(|raw| serde_json::from_str::<CachedFrames>(&raw).ok())
         .filter(|cf| !cf.frames.is_empty());
 
-    let (duration, width, height, need_burned) = if let Some(ref m) = cached_meta {
-        (m.duration, m.width, m.height, false)
+    let (duration, width, height, has_burned_subtitles) = if let Some(ref m) = cached_meta {
+        (m.duration, m.width, m.height, m.has_burned_subtitles)
     } else {
         let (d, w, h, _) = probe_video_meta(ffmpeg, dest, fallback_dur).await;
-        (d, w, h, true)
+        (d, w, h, false)
     };
-
-    let clip_dur = (duration - lead).max(0.1);
-    // "track3": made with TRACK_MOVE / TRACK_HOLD / TRACK_EASE; an older track is redone.
-    let track_path = dest.with_extension("track3.json");
-    let (has_burned_subtitles, (frames, best_frame), silences, subject_track) = tokio::join!(
-        async {
-            if let Some(m) = cached_meta {
-                m.has_burned_subtitles
-            } else {
-                let burned = detect_burned_subtitles(ffmpeg, dest, duration).await;
-                if need_burned {
-                    let _ = tokio::fs::write(&meta_path, serde_json::to_string(&CachedMeta {
-                        duration, width, height, has_burned_subtitles: burned,
-                    }).unwrap_or_default()).await;
-                }
-                burned
-            }
-        },
-        async {
-            if let Some(cf) = cached_frames {
-                let best = cf.best_frame.min(cf.frames.len() - 1);
-                (cf.frames, best)
-            } else {
-                let res = extract_candidate_frames(ffmpeg, dest, duration).await;
-                if !res.0.is_empty() {
-                    let _ = tokio::fs::write(&frames_path, serde_json::to_string(&CachedFrames {
-                        frames: res.0.clone(), best_frame: res.1,
-                    }).unwrap_or_default()).await;
-                }
-                res
-            }
-        },
-        async {
-            let cached = tokio::fs::read_to_string(&silence_path).await.ok()
-                .and_then(|raw| serde_json::from_str::<Vec<(f64, f64)>>(&raw).ok());
-            match cached {
-                Some(s) => s,
-                None => {
-                    let s = detect_silences(ffmpeg, dest, lead, clip_dur).await;
-                    // Only a found result is kept: an empty one may be a failed run.
-                    if !s.is_empty() { let _ = tokio::fs::write(&silence_path, serde_json::to_string(&s).unwrap_or_default()).await; }
-                    s
-                }
-            }
-        },
-        async {
-            let cached = tokio::fs::read_to_string(&track_path).await.ok()
-                .and_then(|raw| serde_json::from_str::<Vec<(f64, f64)>>(&raw).ok());
-            match cached {
-                Some(t) => t,
-                None => {
-                    let t = track_subject(ffmpeg, dest, lead, clip_dur).await;
-                    if !t.is_empty() { let _ = tokio::fs::write(&track_path, serde_json::to_string(&t).unwrap_or_default()).await; }
-                    t
-                }
-            }
+    let (frames, best_frame) = match cached_frames {
+        Some(cf) => {
+            let best = cf.best_frame.min(cf.frames.len() - 1);
+            (cf.frames, best)
         }
-    );
+        None => (Vec::new(), 0),
+    };
+    let silences = silence_raw
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<(f64, f64)>>(&raw).ok())
+        .unwrap_or_default();
+    let subject_track = track_raw
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<(f64, f64)>>(&raw).ok())
+        .unwrap_or_default();
 
     PreparedClip {
         path: dest.to_string_lossy().into_owned(),
@@ -827,6 +863,86 @@ async fn finish_prepared(ffmpeg: &Path, dest: &Path, fallback_dur: f64, cached: 
         silences,
         subject_track,
     }
+}
+
+/// Runs single-pass frame analysis (burned subtitles + subject tracking + 5 cover frames) and silence detection
+/// in the background after the clip dialog is already open, caching all results to sidecar JSON files.
+pub async fn analyze_prepared(data: &Path, path: &Path, lead: f64, duration: f64) -> Result<ClipAnalysis> {
+    if !path.is_file() { bail!("找不到视频片段"); }
+    let cancel = AtomicBool::new(false);
+    let ffmpeg = ensure_ffmpeg(data, &cancel, |_, _| {}).await?;
+    let meta_path = path.with_extension("meta.json");
+    let frames_path = path.with_extension("frames.json");
+    let silence_path = path.with_extension("silence.json");
+    let track_path = path.with_extension("track3.json");
+
+    let (meta_raw, frames_raw, silence_raw, track_raw) = tokio::join!(
+        tokio::fs::read_to_string(&meta_path),
+        tokio::fs::read_to_string(&frames_path),
+        tokio::fs::read_to_string(&silence_path),
+        tokio::fs::read_to_string(&track_path),
+    );
+    let cached_meta = meta_raw.ok().and_then(|raw| serde_json::from_str::<CachedMeta>(&raw).ok());
+    let cached_frames = frames_raw.ok().and_then(|raw| serde_json::from_str::<CachedFrames>(&raw).ok()).filter(|cf| !cf.frames.is_empty());
+    let cached_silence = silence_raw.ok().and_then(|raw| serde_json::from_str::<Vec<(f64, f64)>>(&raw).ok());
+    let cached_track = track_raw.ok().and_then(|raw| serde_json::from_str::<Vec<(f64, f64)>>(&raw).ok());
+
+    let clip_dur = duration.max(0.1);
+    let total_dur = lead + clip_dur;
+
+    let ((has_burned_subtitles, subject_track), (frames, best_frame), silences) = tokio::join!(
+        async {
+            if let (Some(m), Some(t)) = (&cached_meta, &cached_track) {
+                (m.has_burned_subtitles, t.clone())
+            } else {
+                let (burned, track) = analyze_video_single_pass(&ffmpeg, path, lead, clip_dur).await;
+                if cached_meta.is_none() {
+                    let (d, w, h, _) = probe_video_meta(&ffmpeg, path, total_dur).await;
+                    let _ = tokio::fs::write(&meta_path, serde_json::to_string(&CachedMeta {
+                        duration: d, width: w, height: h, has_burned_subtitles: burned,
+                    }).unwrap_or_default()).await;
+                }
+                if !track.is_empty() && cached_track.is_none() {
+                    let _ = tokio::fs::write(&track_path, serde_json::to_string(&track).unwrap_or_default()).await;
+                }
+                (burned, track)
+            }
+        },
+        async {
+            if let Some(cf) = cached_frames {
+                let best = cf.best_frame.min(cf.frames.len() - 1);
+                (cf.frames, best)
+            } else {
+                let res = extract_candidate_frames(&ffmpeg, path, total_dur).await;
+                if !res.0.is_empty() {
+                    let _ = tokio::fs::write(&frames_path, serde_json::to_string(&CachedFrames {
+                        frames: res.0.clone(), best_frame: res.1,
+                    }).unwrap_or_default()).await;
+                }
+                res
+            }
+        },
+        async {
+            match cached_silence {
+                Some(s) => s,
+                None => {
+                    let s = detect_silences(&ffmpeg, path, lead, clip_dur).await;
+                    if !s.is_empty() {
+                        let _ = tokio::fs::write(&silence_path, serde_json::to_string(&s).unwrap_or_default()).await;
+                    }
+                    s
+                }
+            }
+        }
+    );
+
+    Ok(ClipAnalysis {
+        has_burned_subtitles,
+        frames,
+        best_frame,
+        silences,
+        subject_track,
+    })
 }
 
 /// Parses FFmpeg stderr progress line `... time=HH:MM:SS.xx ...` into seconds.
@@ -1147,6 +1263,81 @@ pub fn build_montage_graph(durations: &[f64], transition: Option<&str>) -> (Stri
     (graph, acc.max(0.5), td)
 }
 
+/// Fast stream-copy cut from a local MP4 (`downloads/`, `video-cache/`, or covering parent clip) with exact `.lead`.
+async fn local_copy_segment(
+    ffmpeg: &Path,
+    src: &Path,
+    start: f64,
+    end: f64,
+    dest: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(f64),
+) -> Result<()> {
+    let search_from = (start - 16.0).max(0.0);
+    let span = (start - search_from + 0.5).max(1.0);
+    let mut cmd = ffmpeg_cmd(ffmpeg);
+    cmd.args([
+        "-v", "info", "-skip_frame", "nokey", "-copyts", "-select_streams", "v:0",
+        "-ss", &format!("{search_from:.3}"), "-t", &format!("{span:.3}"), "-i",
+    ]).arg(src)
+        .args(["-vf", "showinfo", "-f", "null", "-"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let kf_opt = if start <= 0.05 {
+        Some(0.0)
+    } else if let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await {
+        let text = String::from_utf8_lossy(&out.stderr);
+        let mut best: Option<f64> = None;
+        for line in text.lines() {
+            if let Some(i) = line.find("pts_time:") {
+                let tok = line[i + 9..].trim_start().split_whitespace().next().unwrap_or("");
+                if let Ok(t) = tok.parse::<f64>() {
+                    if t <= start + 0.05 && best.is_none_or(|b| t > b) {
+                        best = Some(t);
+                    }
+                }
+            }
+        }
+        best
+    } else {
+        None
+    };
+
+    if let Some(kf) = kf_opt {
+        let dur = (end - kf).max(0.5);
+        let tmp = dest.with_extension("part.mp4");
+        let _ = tokio::fs::remove_file(&tmp).await;
+        let args = vec![
+            "-y".into(),
+            "-noaccurate_seek".into(),
+            "-ss".into(), format!("{kf:.3}"),
+            "-i".into(), src.to_string_lossy().into_owned(),
+            "-t".into(), format!("{dur:.3}"),
+            "-map".into(), "0:v:0".into(),
+            "-map".into(), "0:a:0?".into(),
+            "-c".into(), "copy".into(),
+            "-avoid_negative_ts".into(), "make_zero".into(),
+            "-movflags".into(), "+faststart".into(),
+            tmp.to_string_lossy().into_owned(),
+        ];
+        if run_ffmpeg_with_progress(ffmpeg, None, &args, dur, cancel, &mut on_progress).await.is_ok() {
+            let meta = probe_video_detail(ffmpeg, &tmp, dur).await;
+            if meta.is_web_ready() {
+                tokio::fs::rename(&tmp, dest).await?;
+                tokio::fs::write(dest.with_extension("lead"), format!("{:.3}", (start - kf).max(0.0))).await?;
+                return Ok(());
+            }
+        }
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+
+    // Fallback when keyframe copy didn't produce a web-ready MP4: fast hardware normalize.
+    let dur = (end - start).max(0.5);
+    normalize_mp4(ffmpeg, src, dest, Some((start, dur)), dur, cancel, on_progress).await?;
+    let _ = tokio::fs::remove_file(dest.with_extension("lead")).await;
+    Ok(())
+}
+
 /// Several stretches of one video cut together in order (a montage): each is fetched (and cached) on its own,
 /// then joined with one encode. Burned-in subtitle detection and frames come from the joined file.
 pub async fn prepare_montage(
@@ -1154,6 +1345,7 @@ pub async fn prepare_montage(
     video_id: &str,
     ranges: &[(f64, f64)],
     transition: Option<&str>,
+    local_source: Option<&Path>,
     cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(&str, f64, &str),
 ) -> Result<PreparedClip> {
@@ -1180,7 +1372,7 @@ pub async fn prepare_montage(
     let mut paths = Vec::new();
     for (k, &(a, b)) in ranges.iter().enumerate() {
         let base = k as f64 / n;
-        let part = prepare_segment(data, video_id, a, b, cancel.clone(), |stage, p, m| {
+        let part = prepare_segment(data, video_id, a, b, local_source, cancel.clone(), |stage, p, m| {
             if stage != "done" { on_progress("download", (base + p / n) * 0.85, m); }
         }).await?;
         paths.push((PathBuf::from(part.path), part.lead, part.duration));
@@ -1216,12 +1408,13 @@ pub async fn prepare_montage(
     Ok(finish_prepared(&ffmpeg, &dest, final_total, false).await)
 }
 
-/// Fetches (or reuses cached) `[start, end]` raw H.264 clip for `video_id`.
+/// Fetches (or reuses cached / local video) `[start, end]` raw H.264 clip for `video_id`.
 pub async fn prepare_segment(
     data: &Path,
     video_id: &str,
     start: f64,
     end: f64,
+    local_source: Option<&Path>,
     cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(&str, f64, &str),
 ) -> Result<PreparedClip> {
@@ -1257,26 +1450,33 @@ pub async fn prepare_segment(
     if let Some((parent, cs, _ce)) = find_covering_cache(&dir, start_ms, end_ms) {
         let ss = (start_ms - cs) as f64 / 1000.0 + read_lead(&parent);
         on_progress("trim", 0.3, "正在从缓存片段截取…");
-        normalize_mp4(&ffmpeg, &parent, &dest, Some((ss, dur)), dur, &cancel, |p| {
+        local_copy_segment(&ffmpeg, &parent, ss, ss + dur, &dest, &cancel, |p| {
             on_progress("trim", 0.3 + p * 0.65, "正在整理视频画面…");
         }).await?;
         on_progress("done", 1.0, "片段已就绪");
         return Ok(finish_prepared(&ffmpeg, &dest, dur, true).await);
     }
 
-    // Fast path: only this stretch's bytes, over parallel connections (fastclip.rs). Falls back to yt-dlp's own
-    // section download when the format has no index or anything else goes wrong.
+    if let Some(local) = local_source.filter(|p| p.is_file()) {
+        on_progress("trim", 0.25, "正在从本地缓存截取…");
+        local_copy_segment(&ffmpeg, local, start, end, &dest, &cancel, |p| {
+            on_progress("trim", 0.25 + p * 0.70, "正在整理视频画面…");
+        }).await?;
+        on_progress("done", 1.0, "片段已就绪");
+        return Ok(finish_prepared(&ffmpeg, &dest, dur, true).await);
+    }
+
+    // Fast path: native InnerTube + 8 parallel range connections (fastclip.rs). Falls back to yt-dlp section download.
     on_progress("download", 0.1, "正在获取这一段原视频…");
-    if let Ok(bin) = asr::ytdlp(data).await {
-        let fast = crate::fastclip::fetch_section(data, &bin, &ffmpeg, video_id, start, end, &dest, cancel.clone(), |p, m| on_progress("download", 0.1 + p * 0.85, m)).await;
-        match fast {
-            Ok(()) => {
-                on_progress("done", 1.0, "片段已就绪");
-                return Ok(finish_prepared(&ffmpeg, &dest, dur, false).await);
-            }
-            Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
-            Err(e) => eprintln!("fast section download failed, using yt-dlp: {e}"),
+    let ytdlp_opt = asr::find_ytdlp(data);
+    let fast = crate::fastclip::fetch_section(data, ytdlp_opt.as_deref(), &ffmpeg, video_id, start, end, &dest, cancel.clone(), |p, m| on_progress("download", 0.1 + p * 0.85, m)).await;
+    match fast {
+        Ok(()) => {
+            on_progress("done", 1.0, "片段已就绪");
+            return Ok(finish_prepared(&ffmpeg, &dest, dur, false).await);
         }
+        Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
+        Err(e) => eprintln!("fast section download failed, using yt-dlp: {e}"),
     }
     on_progress("download", 0.15, "正在获取这一段原视频…");
     let raw = asr::with_ytdlp(data, |bin| {
@@ -1390,6 +1590,24 @@ pub fn build_filter_graph(
     has_audio: bool,
     pan: Option<&str>,
 ) -> String {
+    let cues_xy: Vec<(f64, f64, i32, i32)> = cues.iter().map(|&(s, e, y)| (s, e, 0, y)).collect();
+    build_filter_graph_xy(layout, card_bg, crop_x, frame, has_static, &cues_xy, cue_stream_y.map(|y| (0, y)), cover_mode, cover_input_idx, has_audio, pan)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_filter_graph_xy(
+    layout: &str,
+    card_bg: &str,
+    crop_x: f64,
+    frame: Option<&Frame>,
+    has_static: bool,
+    cues: &[(f64, f64, i32, i32)],
+    cue_stream_xy: Option<(i32, i32)>,
+    cover_mode: &str,
+    cover_input_idx: Option<usize>,
+    has_audio: bool,
+    pan: Option<&str>,
+) -> String {
     // The crop's left edge for an output `ow` wide: a fixed share of the slack (`crop_x`, 0 = left, 1 = right),
     // or (smart framing) centred on the speaker's place in `t`, kept inside the picture. Quoted for its commas.
     let cx = crop_x.clamp(0.0, 1.0);
@@ -1413,10 +1631,10 @@ pub fn build_filter_graph(
             };
             parts.push(format!("[0:v]{fit_box},setsar=1,pad={w}:{h}:{vx}:{vy}:color={hex}[base]", vx = f.vx, vy = f.vy));
         } else if f.fit == "card" {
-            // Background blurred at 1/8 size with fast bilinear scaling (~4x cheaper than 1/4, ~64x cheaper than full frame).
+            // Background blurred at 1/8 size + 5 fps to slash CPU blur cost (~8x faster).
             let bg = match card_bg {
                 "blur" => format!(
-                    "[bg]scale={qw}:{qh}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={qw}:{qh},boxblur=4:2,eq=brightness=-0.22:saturation=0.85,scale={w}:{h}:flags=bilinear,setsar=1[bg2]",
+                    "[bg]fps=5,scale={qw}:{qh}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={qw}:{qh},boxblur=4:2,eq=brightness=-0.22:saturation=0.85,scale={w}:{h}:flags=bilinear,setsar=1[bg2]",
                     qw = even((w / 8).max(64)), qh = even((h / 8).max(64))
                 ),
                 other => {
@@ -1445,7 +1663,7 @@ pub fn build_filter_graph(
             if card_bg == "blur" {
                 parts.push(
                     "[0:v]split[fg][bg];\
-                     [bg]scale=136:240:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=136:240,boxblur=4:2,eq=brightness=-0.22:saturation=0.85,scale=1080:1920:flags=bilinear,setsar=1[bg2];\
+                     [bg]fps=5,scale=136:240:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=136:240,boxblur=4:2,eq=brightness=-0.22:saturation=0.85,scale=1080:1920:flags=bilinear,setsar=1[bg2];\
                      [fg]scale=1080:640:force_original_aspect_ratio=decrease,setsar=1[fg2];\
                      [bg2][fg2]overlay=(W-w)/2:560+(640-h)/2[base]".into()
                 );
@@ -1478,18 +1696,18 @@ pub fn build_filter_graph(
         next_input += 1;
     }
 
-    if let Some(y) = cue_stream_y {
+    if let Some((x, y)) = cue_stream_xy {
         parts.push(format!(
-            "[{cur}][{next_input}:v]overlay=0:{y}:eof_action=pass:format=auto[vc]"
+            "[{cur}][{next_input}:v]overlay={x}:{y}:eof_action=pass:format=auto[vc]"
         ));
         cur = "vc".into();
     } else {
-        for (idx, &(s, e, y)) in cues.iter().enumerate() {
+        for (idx, &(s, e, x, y)) in cues.iter().enumerate() {
             let out_label = format!("vc{idx}");
             let start = s.max(0.0);
             let end = e.max(start + 0.05);
             parts.push(format!(
-                "[{cur}][{next_input}:v]overlay=0:{y}:enable='between(t,{start:.3},{end:.3})':eof_action=repeat:format=auto[{out_label}]"
+                "[{cur}][{next_input}:v]overlay={x}:{y}:enable='between(t,{start:.3},{end:.3})':eof_action=repeat:format=auto[{out_label}]"
             ));
             cur = out_label;
             next_input += 1;
@@ -1761,12 +1979,13 @@ async fn render_into(
     let keep = normalize_keep(&req.keep_ranges, req.duration);
     // The clip's length once cut (before speed).
     let kept_dur = if keep.is_empty() { req.duration } else { keep.iter().map(|(a, b)| b - a).sum() };
-    let cue_meta: Vec<(f64, f64, i32)> = req.cues.iter().map(|c| (c.start, c.end, c.y)).collect();
+    let cue_meta: Vec<(f64, f64, i32, i32)> = req.cues.iter().map(|c| (c.start, c.end, c.x, c.y)).collect();
     let uniform_concat = if req.cues.len() >= 2 {
+        let first_x = req.cues[0].x;
         let first_y = req.cues[0].y;
         if let Some((w, h)) = cue_dims[0] {
-            if req.cues.iter().all(|c| c.y == first_y) && cue_dims.iter().all(|d| *d == Some((w, h))) {
-                Some((first_y, w, h))
+            if req.cues.iter().all(|c| c.x == first_x && c.y == first_y) && cue_dims.iter().all(|d| *d == Some((w, h))) {
+                Some((first_x, first_y, w, h))
             } else {
                 None
             }
@@ -1777,7 +1996,7 @@ async fn render_into(
         None
     };
 
-    let cue_stream_y = if let Some((y, w, h)) = uniform_concat {
+    let cue_stream_xy = if let Some((x, y, w, h)) = uniform_concat {
         let blank = make_transparent_png(w, h);
         let times: Vec<(f64, f64)> = req.cues.iter().map(|c| (c.start, c.end)).collect();
         let script = build_cues_concat_script(&times, kept_dur.max(1.0) / speed);
@@ -1786,7 +2005,7 @@ async fn render_into(
             tokio::fs::write(work_dir.join("cues.txt"), script.as_bytes()),
         )?;
         extra_inputs.push(ExtraInput::Concat("cues.txt".into()));
-        Some(y)
+        Some((x, y))
     } else {
         for idx in 0..req.cues.len() {
             extra_inputs.push(ExtraInput::File(format!("c{idx}.png")));
@@ -1809,14 +2028,14 @@ async fn render_into(
     // The crop reads time after the speed change and the cuts, so the track goes onto that clock first.
     let pan_points: Vec<(f64, f64)> = req.pan.iter().map(|&(t, x)| (to_output_time(t, &keep, speed), x)).collect();
     let pan = pan_expr(&pan_points);
-    let filter = build_filter_graph(
+    let filter = build_filter_graph_xy(
         &req.layout,
         &req.card_bg,
         req.crop_x,
         req.frame.as_ref(),
         has_static,
         &cue_meta,
-        cue_stream_y,
+        cue_stream_xy,
         cover_mode,
         cover_input_idx,
         has_audio,
@@ -1838,7 +2057,11 @@ async fn render_into(
 
     for attempt in [use_vt, false] {
         // The clip proper (after the stream copy's lead), exactly.
-        let mut args: Vec<String> = vec!["-y".into(), "-ss".into(), format!("{:.3}", req.lead.max(0.0)), "-t".into(), format!("{:.3}", req.duration), "-i".into(), raw_path.to_string_lossy().into_owned()];
+        let mut args: Vec<String> = vec!["-y".into()];
+        if attempt && cfg!(target_os = "macos") {
+            args.extend(["-hwaccel".into(), "videotoolbox".into()]);
+        }
+        args.extend(["-ss".into(), format!("{:.3}", req.lead.max(0.0)), "-t".into(), format!("{:.3}", req.duration), "-i".into(), raw_path.to_string_lossy().into_owned()]);
         for inp in &extra_inputs {
             match inp {
                 ExtraInput::File(name) => {
@@ -2091,6 +2314,7 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
             cues: vec![CueOverlay {
                 start: 0.2,
                 end: 1.5,
+                x: 0,
                 y: 1320,
                 png_base64: minimal_rgba_png_b64(1080, 160, 255, 220, 80, 180),
             }],
@@ -2138,6 +2362,7 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
             .map(|i| CueOverlay {
                 start: i as f64 * 0.15,
                 end: i as f64 * 0.15 + 0.12,
+                x: 0,
                 y: 1236,
                 png_base64: cue_png.clone(),
             })
@@ -2309,7 +2534,7 @@ mod render_live {
     async fn montage_from_cache() {
         let data = dirs::data_dir().unwrap().join("ai.qiaomu.subcast");
         let t = std::time::Instant::now();
-        let p = prepare_montage(&data, "xgAJkGC89rM", &[(545.0, 560.0), (600.0, 615.0)], None, Arc::new(AtomicBool::new(false)), |s, p, m| eprintln!("{s} {p:.2} {m}")).await.unwrap();
+        let p = prepare_montage(&data, "xgAJkGC89rM", &[(545.0, 560.0), (600.0, 615.0)], None, None, Arc::new(AtomicBool::new(false)), |s, p, m| eprintln!("{s} {p:.2} {m}")).await.unwrap();
         eprintln!("montage took {:?}: {}x{} {:.2}s burned={} frames={}", t.elapsed(), p.width, p.height, p.duration, p.has_burned_subtitles, p.frames.len());
         assert!((p.duration - 30.0).abs() < 0.3, "{}", p.duration);
         assert_eq!((p.width, p.height), (1920, 1080));
@@ -2334,7 +2559,7 @@ mod render_live {
             base64::engine::general_purpose::STANDARD.encode(out.stdout)
         };
         let band = { let out = std::process::Command::new(&ff).args(["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=1080x120", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]).output().unwrap(); base64::engine::general_purpose::STANDARD.encode(out.stdout) };
-        let cues = (0..20).map(|k| CueOverlay { start: k as f64 * 5.0, end: k as f64 * 5.0 + 4.5, y: 1500, png_base64: band.clone() }).collect();
+        let cues = (0..20).map(|k| CueOverlay { start: k as f64 * 5.0, end: k as f64 * 5.0 + 4.5, x: 0, y: 1500, png_base64: band.clone() }).collect();
         let out = std::env::temp_dir().join("subcast-render-test.mp4");
         let _ = std::fs::remove_file(&out);
         let req = RenderRequest { lead: 0.0, speed: 1.0,

@@ -413,8 +413,9 @@ export async function extractHighlights(opts: {
   provider: Provider;
   intent?: string;
   signal?: AbortSignal;
+  onProgress?: (clips: HighlightClip[]) => void;
 }): Promise<HighlightBundle> {
-  const { ep, segments, zh, provider, intent, signal } = opts;
+  const { ep, segments, zh, provider, intent, signal, onProgress } = opts;
   const totalSec = segments[segments.length - 1]?.end ?? ep.duration ?? 0;
   const profile = durationProfile(totalSec);
   const isLocal = provider.group === "local" || provider.protocol === "cli";
@@ -475,8 +476,11 @@ export async function extractHighlights(opts: {
         tags,
       });
     }
+    if (onProgress && candidates.length && !signal?.aborted) {
+      onProgress(deduplicateHighlights(candidates, profile.countHi));
+    }
   };
-  // A few windows at a time: long episodes finish in about the time of one or two requests.
+  // Stream windows in parallel: cloud models run 6-way so long episodes populate progressively within seconds.
   const errors: unknown[] = [];
   let next = 0;
   const worker = async () => {
@@ -486,7 +490,7 @@ export async function extractHighlights(opts: {
       catch (e) { if (signal?.aborted) throw e; errors.push(e); }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(isLocal ? 1 : 3, windows.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(isLocal ? 1 : 6, windows.length) }, worker));
   if (!candidates.length && errors.length) throw errors[0];
 
   const clips = deduplicateHighlights(candidates, profile.countHi);
@@ -555,7 +559,9 @@ export async function runHighlights(
   if (useHighlights.getState().loading[ep.id]) return null;
   const settings = useStore.getState().settings;
   const provider = providerFor(settings, "chat");
+  const prevBundle = useHighlights.getState().bundles[ep.id] ?? null;
   useHighlights.setState((s) => ({
+    bundles: { ...s.bundles, [ep.id]: null },
     loading: { ...s.loading, [ep.id]: true },
     error: { ...s.error, [ep.id]: null },
     needsSetup: { ...s.needsSetup, [ep.id]: false },
@@ -563,6 +569,7 @@ export async function runHighlights(
 
   const ctl = new AbortController();
   aborts.set(ep.id, ctl);
+  const modelLabel = `${provider?.name ?? ""} · ${provider?.model ?? ""}`;
   try {
     if (!segments.length) throw new Error(t("需要先有字幕才能提取高光"));
     const ready = await llmReady("chat");
@@ -570,15 +577,40 @@ export async function runHighlights(
       const err = Object.assign(new Error(t("请先在设置里连接 AI 模型")), { setup: true });
       throw err;
     }
-    const bundle = await extractHighlights({ ep, segments, zh, provider, intent, signal: ctl.signal });
+    const bundle = await extractHighlights({
+      ep,
+      segments,
+      zh,
+      provider,
+      intent,
+      signal: ctl.signal,
+      onProgress: (clips) => {
+        useHighlights.setState((s) => ({
+          bundles: {
+            ...s.bundles,
+            [ep.id]: {
+              clips,
+              intent: intent?.trim() || undefined,
+              model: modelLabel,
+              createdAt: Date.now(),
+            },
+          },
+        }));
+      },
+    });
     useHighlights.setState((s) => ({ bundles: { ...s.bundles, [ep.id]: bundle } }));
     return bundle;
   } catch (e) {
     if (!ctl.signal.aborted) {
       const setup = Boolean((e as { setup?: boolean })?.setup) || /设置|API Key|模型/.test(String((e as Error)?.message ?? e));
       useHighlights.setState((s) => ({
+        bundles: s.bundles[ep.id]?.clips.length ? s.bundles : { ...s.bundles, [ep.id]: prevBundle },
         error: { ...s.error, [ep.id]: errorText(e) },
         needsSetup: { ...s.needsSetup, [ep.id]: setup },
+      }));
+    } else {
+      useHighlights.setState((s) => ({
+        bundles: s.bundles[ep.id]?.clips.length ? s.bundles : { ...s.bundles, [ep.id]: prevBundle },
       }));
     }
     return null;

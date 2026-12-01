@@ -34,8 +34,35 @@ fn cookies() -> Vec<tauri::webview::Cookie<'static>> {
     w.cookies().unwrap_or_default().into_iter().filter(|c| c.domain().is_some_and(ours)).collect()
 }
 
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn cookie_val<'a>(cs: &'a [tauri::webview::Cookie<'static>], name: &str) -> Option<&'a str> {
+    cs.iter()
+        .find(|c| c.name() == name && c.domain().is_some_and(|d| d.trim_start_matches('.').ends_with("youtube.com")))
+        .map(|c| c.value())
+}
+
 fn signed_in_with(cs: &[tauri::webview::Cookie<'static>]) -> bool {
-    cs.iter().any(|c| c.name() == "LOGIN_INFO" && c.domain().is_some_and(|d| d.trim_start_matches('.').ends_with("youtube.com")))
+    let now = now_unix();
+    let active = |c: &tauri::webview::Cookie<'static>| {
+        c.expires_datetime().is_none_or(|t| t.unix_timestamp() > now)
+    };
+    let has_login = cs.iter().any(|c| {
+        c.name() == "LOGIN_INFO"
+            && c.domain().is_some_and(|d| d.trim_start_matches('.').ends_with("youtube.com"))
+            && active(c)
+    });
+    let has_auth = cs.iter().any(|c| {
+        matches!(c.name(), "SAPISID" | "__Secure-3PAPISID" | "SID" | "__Secure-1PSID")
+            && c.domain().is_some_and(|d| d.trim_start_matches('.').ends_with("youtube.com"))
+            && active(c)
+    });
+    has_login && has_auth
 }
 
 /// Netscape cookie file, the format yt-dlp reads with --cookies.
@@ -43,12 +70,27 @@ fn jar_text(cs: &[tauri::webview::Cookie<'static>]) -> String {
     let mut out = String::from("# Netscape HTTP Cookie File\n");
     for c in cs {
         let Some(domain) = c.domain() else { continue };
-        let dotted = if domain.starts_with('.') { domain.to_string() } else { format!(".{domain}") };
+        let raw_domain = domain.trim_start_matches('.');
+        let host_only = c.name().starts_with("__Host-")
+            || raw_domain.starts_with("www.")
+            || raw_domain.starts_with("accounts.")
+            || raw_domain.starts_with("m.");
+        let (out_domain, include_subdomains) = if host_only {
+            (raw_domain.to_string(), false)
+        } else {
+            (format!(".{raw_domain}"), true)
+        };
         let expires = c.expires_datetime().map(|t| t.unix_timestamp().max(0)).unwrap_or(0);
         let clean = |s: &str| s.replace(['\t', '\n', '\r'], "");
-        out.push_str(&format!("{}{}\tTRUE\t{}\t{}\t{}\t{}\t{}\n",
-            if c.http_only().unwrap_or(false) { "#HttpOnly_" } else { "" }, dotted, c.path().unwrap_or("/"),
-            if c.secure().unwrap_or(false) { "TRUE" } else { "FALSE" }, expires, clean(c.name()), clean(c.value())));
+        out.push_str(&format!("{}{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            if c.http_only().unwrap_or(false) { "#HttpOnly_" } else { "" },
+            out_domain,
+            if include_subdomains { "TRUE" } else { "FALSE" },
+            c.path().unwrap_or("/"),
+            if c.secure().unwrap_or(false) { "TRUE" } else { "FALSE" },
+            expires,
+            clean(c.name()),
+            clean(c.value())));
     }
     out
 }
@@ -84,6 +126,13 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 /// the interface hears `youtube-signed-in`.
 pub fn open(app: &AppHandle) -> Result<()> {
     if let Some(w) = app.get_webview_window(LABEL) { let _ = w.set_focus(); return Ok(()); }
+    let existing = cookies();
+    let prev_login = signed_in_with(&existing).then(|| {
+        (
+            cookie_val(&existing, "LOGIN_INFO").map(str::to_string),
+            cookie_val(&existing, "SAPISID").map(str::to_string),
+        )
+    });
     let handle = app.clone();
     let mut builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(SIGN_IN.parse()?))
         .title("YouTube")
@@ -97,12 +146,22 @@ pub fn open(app: &AppHandle) -> Result<()> {
             if !matches!(p.event(), tauri::webview::PageLoadEvent::Finished) { return; }
             if !p.url().host_str().is_some_and(|h| h.ends_with("youtube.com")) { return; }
             let handle = handle.clone();
+            let prev = prev_login.clone();
             // Reading cookies waits on the web view: not from this (main-thread) callback.
             std::thread::spawn(move || {
-                if signed_in_with(&cookies()) {
-                    let _ = handle.emit("youtube-signed-in", true);
-                    let _ = w.close();
+                let cs = cookies();
+                if !signed_in_with(&cs) { return; }
+                // If cookies were already present (e.g. server-side expired re-sign-in), wait until
+                // LOGIN_INFO or SAPISID actually rotates so the sign-in window doesn't close immediately.
+                if let Some((old_li, old_sap)) = prev {
+                    let cur_li = cookie_val(&cs, "LOGIN_INFO");
+                    let cur_sap = cookie_val(&cs, "SAPISID");
+                    if cur_li == old_li.as_deref() && cur_sap == old_sap.as_deref() {
+                        return;
+                    }
                 }
+                let _ = handle.emit("youtube-signed-in", true);
+                let _ = w.close();
             });
         })
         .build()
@@ -138,15 +197,21 @@ mod tests {
     fn writes_a_netscape_jar_and_sees_the_sign_in() {
         let mut a = Cookie::new("LOGIN_INFO", "abc");
         a.set_domain(".youtube.com"); a.set_path("/"); a.set_secure(true); a.set_http_only(true);
+        let mut s = Cookie::new("SAPISID", "xyz");
+        s.set_domain(".youtube.com"); s.set_path("/"); s.set_secure(true);
         let mut b = Cookie::new("PREF", "f6=40000000");
         b.set_domain("www.youtube.com");
-        let cs = vec![a, b];
+        let mut h = Cookie::new("__Host-1PLSID", "hostval");
+        h.set_domain("youtube.com"); h.set_secure(true);
+        let cs = vec![a, s, b, h];
         assert!(signed_in_with(&cs));
         let jar = jar_text(&cs);
         assert!(jar.starts_with("# Netscape HTTP Cookie File\n"));
         assert!(jar.contains("#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tabc\n"));
-        assert!(jar.contains(".www.youtube.com\tTRUE\t/\tFALSE\t0\tPREF\tf6=40000000\n"));
+        assert!(jar.contains("www.youtube.com\tFALSE\t/\tFALSE\t0\tPREF\tf6=40000000\n"));
+        assert!(jar.contains("youtube.com\tFALSE\t/\tTRUE\t0\t__Host-1PLSID\thostval\n"));
         assert!(!signed_in_with(&cs[1..]));
+        assert!(!signed_in_with(&cs[..1]));
         assert!(ours(".google.com") && ours("accounts.google.com") && !ours("notyoutube.com"));
     }
 }

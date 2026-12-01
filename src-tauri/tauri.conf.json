@@ -15,7 +15,7 @@
       "csp": null,
       "assetProtocol": {
         "enable": true,
-        "scope": ["$APPDATA/downloads/*", "$APPDATA/audio-cache/*", "$APPDATA/clips/*", "$APPDATA/tts-cache/*", "$APPDATA/work/clips/**"]
+        "scope": ["$APPDATA/downloads/*", "$APPDATA/audio-cache/*", "$APPDATA/video-cache/*", "$APPDATA/clips/*", "$APPDATA/tts-cache/*", "$APPDATA/work/clips/**"]
       }
     }
   },
@@ -40,7 +40,9 @@
       "deb": {
         "depends": [
           "gstreamer1.0-plugins-base",
-          "gstreamer1.0-plugins-good"
+          "gstreamer1.0-plugins-good",
+          "gstreamer1.0-plugins-bad",
+          "gstreamer1.0-libav"
         ]
       }
     }

@@ -101,6 +101,12 @@ export interface Settings {
   voiceBoost?: boolean;
   /** Remove non-pinned cached audio after an episode finishes playing. */
   autoCacheClean?: boolean;
+  /** Automatically cache YouTube videos locally (played > 10 min, or when viewing highlights / clipping). */
+  autoVideoCache?: boolean;
+  /** Maximum local video cache pool size in GB (0 = unlimited, default 20). */
+  videoCacheLimitGb?: number;
+  /** Video cache resolution target ("1080" | "720"). */
+  videoCacheQuality?: 720 | 1080;
   /** Show highlights and clip-making (unset: shown). */
   clipTools?: boolean;
   /** The one-time offer to connect AI agents to SubCast was answered (or done from settings). */
@@ -516,6 +522,9 @@ export const DEFAULTS: Settings = {
   trimSilence: false,
   voiceBoost: false,
   autoCacheClean: false,
+  autoVideoCache: true,
+  videoCacheLimitGb: 20,
+  videoCacheQuality: 1080,
   uiLang: "auto",
   youtubePromo: true,
   translateShowNames: false,
@@ -618,7 +627,7 @@ export function migrate(s: Settings): Settings {
   // Translation is always on; someone who turned it off wanted the original only.
   if (out.autoTranslate === false) { out.subtitleMode = "original"; out.autoTranslate = true; }
   out.useShowNotes = true;
-  out.asrLanguage = "auto";
+  if (!out.asrLanguage) out.asrLanguage = "auto";
   if (out.quickPrompts) {
     const filtered = out.quickPrompts.filter((p) => !RETIRED_PROMPTS.has(p.id));
     out.quickPrompts = filtered.length ? filtered : null;
