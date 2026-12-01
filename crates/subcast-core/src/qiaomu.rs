@@ -495,7 +495,7 @@ pub async fn timed_transcript(audio_url: &str) -> Option<Vec<Segment>> {
         .as_array()?
         .iter()
         .filter_map(|s| {
-            Some(Segment {
+            Some(Segment { speaker: None,
                 start: s[0].as_f64()?,
                 end: s[1].as_f64()?,
                 text: s[2].as_str()?.trim().to_string(),
@@ -853,7 +853,7 @@ pub async fn podscribe_transcript(url: &str) -> Result<Vec<Segment>> {
     let segs = v["data"]["transcript"]["segments"].as_array().cloned().unwrap_or_default();
     let mut out: Vec<Segment> = segs.iter().filter_map(|s| {
         let text = s["text"].as_str()?.trim().to_string();
-        (!text.is_empty()).then(|| Segment { start: s["start_seconds"].as_f64().unwrap_or(0.0), end: 0.0, text, words: None })
+        (!text.is_empty()).then(|| Segment { speaker: None, start: s["start_seconds"].as_f64().unwrap_or(0.0), end: 0.0, text, words: None })
     }).collect();
     for i in 0..out.len() { out[i].end = out.get(i + 1).map(|n| n.start).unwrap_or(out[i].start + 8.0); }
     Ok(out)

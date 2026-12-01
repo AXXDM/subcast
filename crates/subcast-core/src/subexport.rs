@@ -445,7 +445,7 @@ mod tests {
 
     #[test]
     fn renders_all_six_formats_and_applies_timemap() {
-        let segs = vec![Segment { start: 10.0, end: 15.0, text: "Hello world. How are you?".into(), words: None }];
+        let segs = vec![Segment { speaker: None, start: 10.0, end: 15.0, text: "Hello world. How are you?".into(), words: None }];
         let zh = vec![Some("你好世界。你好吗？".to_string())];
         let cues = build_cues(&segs, Some(&zh), SubContent::Bilingual);
         let blocks = build_blocks(&segs, Some(&zh), SubContent::Bilingual);

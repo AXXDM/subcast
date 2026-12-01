@@ -34,6 +34,15 @@ import { Tooltip } from "./Tooltip";
 import { openVideoClipDialog } from "./VideoClipDialog";
 import { recordFeatureUsed } from "../lib/launchTips";
 
+/** How a transcript was made, in words. A shared one ("shared:<how>") says so and how its uploader made it. */
+function sourceLabel(src: string): string {
+  if (SOURCE_LABEL[src]) return t(SOURCE_LABEL[src]);
+  const how = src.startsWith("shared:") ? src.slice(7) : null;
+  if (how == null) return src;
+  const made = SHARED_HOW[how] ? t(SHARED_HOW[how]) : how;
+  return t("共享字幕 · {how}", { how: made });
+}
+const SHARED_HOW: Record<string, string> = { whisper: tk("本机识别"), qwen3: tk("本机识别"), cloud: tk("云端识别"), polished: tk("YouTube 字幕 · AI 补标点") };
 const SOURCE_LABEL: Record<string, string> = { youtube: tk("YouTube 字幕"), "youtube-auto": tk("YouTube 自动字幕"), "youtube-auto-polished": tk("YouTube 字幕 · 已补标点"), rss: tk("节目方文字稿"), whisper: tk("本机识别"), cloud: tk("云端识别"), qiaomu: tk("精读站原文 · 时间为估算"), "qiaomu-timed": tk("乔木精读时间轴"), podscribe: tk("Podscribe 文字稿") };
 
 export function activeIndex(segments: Segment[], time: number): number {
@@ -99,8 +108,8 @@ function onLineClick(e: React.MouseEvent, seek: () => void) {
   lineClick = window.setTimeout(() => { if (!window.getSelection()?.toString().trim()) seek(); }, 260);
 }
 
-const Row = memo(function Row({ seg, i, k, zh, active, playingActive, firstGlow, mode, origFirst, bad, retrying, onRetry, pending, onSeek, query, current, marks, reading, noted, onToggleNote, onCopyLine, onPosterLine, onAskLine, hlClass, hl, isVideo, onHlPreview, onHlClip, registerRow }: {
-  seg: Segment; i: number; k: number; zh?: string | null; active: boolean; playingActive: boolean; firstGlow?: boolean; mode: string; origFirst?: boolean; bad?: boolean; retrying?: boolean; onRetry?: (i: number) => void; pending: boolean;
+const Row = memo(function Row({ seg, voice, i, k, zh, active, playingActive, firstGlow, mode, origFirst, bad, retrying, onRetry, pending, onSeek, query, current, marks, reading, noted, onToggleNote, onCopyLine, onPosterLine, onAskLine, hlClass, hl, isVideo, onHlPreview, onHlClip, registerRow }: {
+  seg: Segment; /** The speaker's name, on the first line of each turn only. */ voice?: string; i: number; k: number; zh?: string | null; active: boolean; playingActive: boolean; firstGlow?: boolean; mode: string; origFirst?: boolean; bad?: boolean; retrying?: boolean; onRetry?: (i: number) => void; pending: boolean;
   onSeek: (t: number, i: number) => void; query: string; current: boolean; marks: LearnMarks | null; reading?: boolean; noted?: boolean;
   onToggleNote?: (i: number) => void; onCopyLine?: (i: number) => void; onPosterLine?: (i: number) => void; onAskLine?: (i: number) => void;
   /** Highlight span styling, and the clip that starts at this line (its heading is drawn above it). */
@@ -139,6 +148,7 @@ const Row = memo(function Row({ seg, i, k, zh, active, playingActive, firstGlow,
         </span>
       </Tooltip>
       <div className="line-text">
+        {voice && <span className="line-speaker">{voice}</span>}
         {origFirst ? [origEl, zhEl] : [zhEl, origEl]}
       </div>
       <div className="line-hover-acts" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()}>
@@ -802,7 +812,7 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
       />
     )}
   </>;
-  const source = SOURCE_LABEL[transcript.source] ? t(SOURCE_LABEL[transcript.source]) : transcript.source;
+  const source = sourceLabel(transcript.source);
 
   let status: React.ReactNode;
   if (polishJob) {
@@ -911,6 +921,7 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
               i={i}
               k={k}
               seg={segments[i]}
+              voice={segments[i].speaker && segments[i].speaker !== segments[i - 1]?.speaker ? segments[i].speaker : undefined}
               zh={translation?.items[i]}
               active={i === active}
               playingActive={i === active && isPlaying}
@@ -1412,6 +1423,8 @@ function AsrProgressView({
     const label = ep.duration
       ? t("正在识别 · {elapsed} / {total}", { elapsed: clock(asr.progress * ep.duration), total: clock(ep.duration) })
       : t("正在识别");
+    const liveTail = asr.live.length > 200 ? asr.live.slice(-200) : asr.live;
+    const offset = asr.live.length - liveTail.length;
     return (
       <div className="transcript">
         <div className="asr-live-bar">
@@ -1425,11 +1438,16 @@ function AsrProgressView({
           </div>
           <div className="asr-live-track" aria-hidden><div style={{ width: `${Math.max(2, pct)}%` }} /></div>
         </div>
+        {offset > 0 && (
+          <p className="live-head-note muted" style={{ fontSize: 12, margin: "4px 0 8px" }}>
+            {t("已识别 {n} 句，仅显示最近 200 句", { n: asr.live.length })}
+          </p>
+        )}
         <div className="lines">
-          {asr.live.map((s, i) => (
-            <div className="line live" key={i} role="button" tabIndex={0} onClick={() => isCurrent && onSeek(s.start)}>
+          {liveTail.map((s, i) => (
+            <div className="line live" key={offset + i} role="button" tabIndex={0} onClick={() => isCurrent && onSeek(s.start)}>
               <span className="line-time">{clock(s.start)}</span>
-              <div className="line-text"><p className="orig">{s.text}{i === asr.live.length - 1 && <span className="live-caret" aria-hidden />}</p></div>
+              <div className="line-text"><p className="orig">{s.text}{i === liveTail.length - 1 && <span className="live-caret" aria-hidden />}</p></div>
             </div>
           ))}
         </div>
@@ -1450,7 +1468,7 @@ function AsrProgressView({
   const hint = asr.stage === "download"
     ? (asr.message ? tr(asr.message) : t("先把音频取回来，马上开始听写"))
     : isQwen || isCloud
-      ? t("识别完成后会一次性显示全部文字")
+      ? t("识别出的文字会一段一段出现在这里")
       : t("识别出的文字会实时出现在这里");
   const subtitle = [engineName, hint].filter(Boolean).join(" · ");
   const dur = ep.duration ?? 0;

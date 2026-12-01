@@ -947,24 +947,35 @@ async fn youtube_audio_with(
     Err(anyhow!("没有找到下载的音频"))
 }
 
-/// Downloads a video to keep (720p H.264 with the original AAC sound, one mp4) so a saved video episode plays
+/// Downloads a video to keep (H.264 with the original AAC sound, one mp4) so a saved video episode plays
 /// from disk. Without FFmpeg to join the two streams, format 18 (360p, already one file) is the fallback.
 /// `progress` gets 0–1 from yt-dlp's own percentages (picture first, then sound).
 pub async fn youtube_video(ytdlp: &Path, ffmpeg: Option<&Path>, video_id: &str, dir: &Path, cancel: Arc<AtomicBool>, progress: impl Fn(f64) + Send + Sync + Clone + 'static) -> Result<PathBuf> {
+    youtube_video_max(ytdlp, ffmpeg, video_id, 720, dir, cancel, progress).await
+}
+
+/// Downloads a video capped at `max_h` vertical pixels (clamped 360–2160) so offline cache honors user quality.
+pub async fn youtube_video_max(ytdlp: &Path, ffmpeg: Option<&Path>, video_id: &str, max_h: u32, dir: &Path, cancel: Arc<AtomicBool>, progress: impl Fn(f64) + Send + Sync + Clone + 'static) -> Result<PathBuf> {
+    let max_h = max_h.clamp(360, 2160);
     with_bot_fallback(|extra| {
         let (c, p) = (cancel.clone(), progress.clone());
-        async move { youtube_video_with(ytdlp, ffmpeg, video_id, dir, c, &extra, p).await }
+        async move { youtube_video_with(ytdlp, ffmpeg, video_id, max_h, dir, c, &extra, p).await }
     }).await
 }
 
-async fn youtube_video_with(ytdlp: &Path, ffmpeg: Option<&Path>, video_id: &str, dir: &Path, cancel: Arc<AtomicBool>, extra: &[String], progress: impl Fn(f64)) -> Result<PathBuf> {
+async fn youtube_video_with(ytdlp: &Path, ffmpeg: Option<&Path>, video_id: &str, max_h: u32, dir: &Path, cancel: Arc<AtomicBool>, extra: &[String], progress: impl Fn(f64)) -> Result<PathBuf> {
     tokio::fs::create_dir_all(dir).await?;
     let template = dir.join(format!("{video_id}.%(ext)s"));
     warm_ytdlp(ytdlp).await;
     let mut cmd = ytdlp_command(ytdlp);
     match ffmpeg {
         // yt-dlp's format sort puts the original-language audio first, so an AI dub isn't what gets saved.
-        Some(ff) => { cmd.args(["-f", "bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=720][vcodec^=avc1]+bestaudio/best[height<=720][ext=mp4]/18/best", "--merge-output-format", "mp4", "--postprocessor-args", "ffmpeg:-movflags +faststart", "--ffmpeg-location"]).arg(ff); }
+        Some(ff) => {
+            let fmt = format!(
+                "bestvideo[height<={max_h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<={max_h}][vcodec^=avc1]+bestaudio/best[height<={max_h}][ext=mp4]/18/best"
+            );
+            cmd.args(["-f", &fmt, "--merge-output-format", "mp4", "--postprocessor-args", "ffmpeg:-movflags +faststart", "--ffmpeg-location"]).arg(ff);
+        }
         None => { cmd.args(["-f", "18/best[ext=mp4]/best"]); }
     }
     cmd.args(["--no-playlist", "--no-part", "--newline"]).args(extra).arg("-o").arg(&template);
@@ -1411,6 +1422,37 @@ pub struct AsrContext {
     pub doubao: String,
     /// Names and terms from the episode's glossary, when one was made.
     pub hotwords: Vec<String>,
+    /// Silero VAD for CrispASR (`--vad -vm`): slices start where speech starts, and music or silence between
+    /// them is skipped. None: CrispASR's fixed 30 s slices (the energy VAD in vad.rs still picks the chunks).
+    pub vad_model: Option<PathBuf>,
+}
+
+// ---- Silero VAD ------------------------------------------------------------------------------------
+
+/// ggml-org's Silero v6.2.0 for whisper.cpp/CrispASR: 885 KB, fetched once, checked against its SHA-256.
+const SILERO: (&str, &str, &str) = (
+    "ggml-org/whisper-vad",
+    "ggml-silero-v6.2.0.bin",
+    "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
+);
+
+/// The Silero VAD model, downloaded the first time (hf-mirror.com, then huggingface.co). None when it can't be
+/// had: transcription then runs without it, as before.
+pub async fn ensure_silero(data: &Path) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let (repo, file, sum) = SILERO;
+    let dest = models_dir(data).join(file);
+    let ok = |p: &Path| std::fs::read(p).ok().is_some_and(|b| hex::encode(Sha256::digest(&b)) == sum);
+    if dest.is_file() && ok(&dest) { return Some(dest); }
+    let _ = tokio::fs::create_dir_all(models_dir(data)).await;
+    let never = AtomicBool::new(false);
+    for host in ["hf-mirror.com", "huggingface.co"] {
+        let url = format!("https://{host}/{repo}/resolve/main/{file}");
+        let got = tokio::time::timeout(std::time::Duration::from_secs(30), download(&url, &dest, &never, |_, _| {})).await;
+        if matches!(got, Ok(Ok(()))) && ok(&dest) { return Some(dest); }
+        let _ = tokio::fs::remove_file(&dest).await;
+    }
+    None
 }
 
 async fn run_crispasr_one(bin: &Path, model: &Path, wav: &Path, offset: f64, samples: Option<&[f32]>, language: &str, ctx: &AsrContext, cancel: Arc<AtomicBool>, mut on_progress: impl FnMut(f64)) -> Result<Vec<Segment>> {
@@ -1425,6 +1467,10 @@ async fn run_crispasr_one(bin: &Path, model: &Path, wav: &Path, offset: f64, sam
     if !ctx.background.is_empty() { cmd.arg("--context").arg(&ctx.background); }
     let words: Vec<&str> = ctx.hotwords.iter().map(|w| w.trim()).filter(|w| !w.is_empty() && !w.contains(',')).take(60).collect();
     if !words.is_empty() { cmd.arg("--hotwords").arg(words.join(",")); }
+    if let Some(vad) = ctx.vad_model.as_ref().filter(|p| p.is_file()) {
+        // A short pause shouldn't split a sentence; a long stretch of speech is still cut near 30 s.
+        cmd.arg("--vad").arg("-vm").arg(vad).args(["-vsd", "300", "-vmsd", "30", "-vp", "120"]);
+    }
     cmd.kill_on_drop(true).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     { cmd.creation_flags(0x08000000); }
@@ -1631,12 +1677,12 @@ pub async fn run_worker(audio: &Path, model: &Path, language: &str, prompt: &str
                 match v["type"].as_str() {
                     Some("progress") => on(WorkerEvent::Progress(v["p"].as_f64().unwrap_or(0.0))),
                     Some("segment") => {
-                        let s = Segment { start: v["start"].as_f64().unwrap_or(0.0), end: v["end"].as_f64().unwrap_or(0.0), text: v["text"].as_str().unwrap_or("").trim().to_string(), words: None };
+                        let s = Segment { speaker: None, start: v["start"].as_f64().unwrap_or(0.0), end: v["end"].as_f64().unwrap_or(0.0), text: v["text"].as_str().unwrap_or("").trim().to_string(), words: None };
                         if !s.text.is_empty() { on(WorkerEvent::Segment(s.clone())); segments.push(s); }
                     }
                     Some("final_segment") => {
                         let words: Option<Vec<WordTiming>> = serde_json::from_value(v["words"].clone()).ok().filter(|w: &Vec<WordTiming>| !w.is_empty());
-                        let s = Segment { start: v["start"].as_f64().unwrap_or(0.0), end: v["end"].as_f64().unwrap_or(0.0), text: v["text"].as_str().unwrap_or("").trim().to_string(), words };
+                        let s = Segment { speaker: None, start: v["start"].as_f64().unwrap_or(0.0), end: v["end"].as_f64().unwrap_or(0.0), text: v["text"].as_str().unwrap_or("").trim().to_string(), words };
                         if !s.text.is_empty() { final_segments.push(s); }
                     }
                     Some("language") => language_out = v["language"].as_str().unwrap_or(language).to_string(),

@@ -995,9 +995,9 @@ mod tests {
     #[test]
     fn snap_opening_pause_cuts_and_geometry() {
         let segs = vec![
-            Segment { start: 0.0, end: 3.0, text: "So how do we start.".into(), words: None },
-            Segment { start: 3.1, end: 6.0, text: "We build tools cleanly.".into(), words: None },
-            Segment { start: 6.1, end: 9.0, text: "And what do you think?".into(), words: None },
+            Segment { speaker: None, start: 0.0, end: 3.0, text: "So how do we start.".into(), words: None },
+            Segment { speaker: None, start: 3.1, end: 6.0, text: "We build tools cleanly.".into(), words: None },
+            Segment { speaker: None, start: 6.1, end: 9.0, text: "And what do you think?".into(), words: None },
         ];
         assert_eq!(opening_issue(&segs, 0), Some(OpeningIssue::LeadWord("So".into())));
         assert_eq!(better_start(&segs, 0, 2), Some(1));

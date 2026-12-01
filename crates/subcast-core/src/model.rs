@@ -63,6 +63,10 @@ pub struct Segment {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<Vec<WordTiming>>,
+    /// Who speaks this line, when the source says so: WebVTT `<v Name>`, Podcasting 2.0 JSON `speaker`, or a
+    /// cloud recogniser's speaker labels. Absent otherwise (most sources): nothing is guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

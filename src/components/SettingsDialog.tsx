@@ -1,3 +1,4 @@
+import { markProxyChangedSinceLaunch } from "../lib/youtube";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { sizeMb } from "../lib/format";
 import { ask } from "../lib/confirm";
@@ -408,7 +409,7 @@ export function SettingsView() {
                     control={
                       <div className="key-row sg-proxy">
                         <input {...NO_AUTO} aria-label={t("代理")} value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder={t("留空就用系统代理")} />
-                        <button className="btn sm" onClick={async () => { try { const changed = proxy.trim() !== (settings.proxy ?? "").trim(); await saveSettings({ proxy }); notify(changed ? t("代理已保存。视频播放器重启 SubCast 后使用新代理") : t("代理已保存")); } catch (e) { notify(errorText(e)); } }}>{t("保存")}</button>
+                        <button className="btn sm" onClick={async () => { try { const changed = proxy.trim() !== (settings.proxy ?? "").trim(); await saveSettings({ proxy }); if (changed) markProxyChangedSinceLaunch(); notify(changed ? t("代理已保存。视频播放器重启 SubCast 后使用新代理") : t("代理已保存")); } catch (e) { notify(errorText(e)); } }}>{t("保存")}</button>
                       </div>
                     }
                   />

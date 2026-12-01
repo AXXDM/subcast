@@ -1238,16 +1238,28 @@ pub async fn youtube_stream(
         .await?;
         emit("resolve", 0.0);
         let lock = stream_lock(video_id);
-        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        // Cancellable as job `yt-stream:<id>`: the player gives up after 40 s (or the listener leaves the
+        // episode) and cancels it, which drops the lookup, kills its yt-dlp (kill_on_drop) and frees the
+        // per-video lock at once, so the next try isn't stuck behind a lookup nobody waits for. 60 s at most.
+        let job = format!("yt-stream:{video_id}");
+        let cancel = ctx.job(&job);
+        let lookup = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             let _one = lock.lock().await;
             asr::with_ytdlp(&ctx.data, |bin| {
                 let v = video_id.to_string();
                 async move { asr::youtube_stream_url(&bin, &v, hls, fresh).await }
             })
             .await
-        })
-        .await
-        .map_err(|_| anyhow!("获取视频地址超时，请检查网络或代理"))??
+        });
+        let cancelled = async {
+            while !cancel.load(Ordering::Relaxed) { tokio::time::sleep(std::time::Duration::from_millis(200)).await; }
+        };
+        let res = tokio::select! {
+            r = lookup => r.map_err(|_| anyhow!("获取视频地址超时，请检查网络或代理")),
+            _ = cancelled => Err(anyhow!("已取消")),
+        };
+        ctx.done_with(&job, &cancel);
+        res??
     };
 
     let expires_at = asr::streams::expiry(&url);
@@ -1281,6 +1293,23 @@ pub async fn youtube_stream(
         url
     };
     Ok(VideoStream { url: final_url, kind: "mp4", duration, expires_at })
+}
+
+/// An audio-only address for a YouTube video, for listening without the picture (a video that won't play here,
+/// screen off, >2× speed) when the episode has no podcast audio. InnerTube's original-language m4a first
+/// (~0.5 s, a fraction of the video's bandwidth); else yt-dlp's progressive MP4, whose sound plays the same in
+/// an <audio>. Both go through the loopback proxy: googlevideo sends no CORS header, wants the client's
+/// User-Agent, and the web view may not have SubCast's proxy.
+pub async fn youtube_audio_stream(ctx: &CoreCtx, video_id: &str) -> Result<String> {
+    if let Some((url, headers)) = youtube::adaptive_audio(video_id).await {
+        return hlsproxy::proxied_with_headers(&url, &headers).await;
+    }
+    let url = asr::with_ytdlp(&ctx.data, |bin| {
+        let v = video_id.to_string();
+        async move { asr::youtube_stream_url(&bin, &v, false, false).await }
+    })
+    .await?;
+    hlsproxy::proxied(&url).await
 }
 
 pub async fn prepare_youtube(ctx: &CoreCtx) -> Result<()> {
@@ -1669,6 +1698,34 @@ async fn run_staged_probes(
     Ok(Some((bytes, align::map_anchors(&anchors))))
 }
 
+/// The fingerprint of the audio the subtitles were made from: kept in the audio-ref, else fetched once from the
+/// shared library (and kept).
+async fn reference_fp(ctx: &CoreCtx, episode_id: &str, aref: &align::AudioRef) -> Result<Vec<u32>> {
+    if let Some(fp) = aref.fp.as_deref().and_then(align::decode_fp) { return Ok(fp); }
+    let fp = shared::fingerprint(aref.shared_id.as_deref().unwrap_or(""))
+        .await
+        .ok_or_else(|| anyhow!("没有拿到字幕对应音频的指纹"))?;
+    let mut a = aref.clone();
+    a.fp = Some(align::encode_fp(&fp));
+    let _ = db::set_blob(&ctx.db.lock(), episode_id, "audio-ref", &serde_json::to_string(&a).unwrap_or_default());
+    Ok(fp)
+}
+
+/// The 2-second answer for a re-cut episode (other ads than the subtitles' file): 30 s of the playing file around
+/// the playhead, read with Range requests, fingerprinted and found in the subtitles' fingerprint. A provisional
+/// map for where the listener is, sent at once; the whole-file map follows when the download finishes.
+async fn window_map(url: &str, reference: &[u32], playhead: f64) -> Option<align::TimeMap> {
+    let start = (playhead - 5.0).max(0.0);
+    let windows = [(start, start + 30.0)];
+    let (url, rt) = (url.to_string(), tokio::runtime::Handle::current());
+    let cut = tokio::task::spawn_blocking(move || clip::cut_url_windows(rt, url, &windows));
+    let (_, bytes, pcms) = tokio::time::timeout(std::time::Duration::from_secs(12), cut).await.ok()?.ok()?.ok()?;
+    let pcm = pcms.into_iter().next().filter(|p| p.len() > 16_000 * 10)?;
+    let fp = align::fingerprint_pcm(&pcm, 16_000).ok()?;
+    let pieces = align::locate_window(reference, &fp, start);
+    (!pieces.is_empty()).then(|| align::TimeMap { play_bytes: bytes, method: "window".into(), pieces })
+}
+
 pub async fn align_audio(
     ctx: &CoreCtx,
     episode_id: &str,
@@ -1735,6 +1792,14 @@ pub async fn align_audio(
                 save(&align::TimeMap::same(a.bytes));
                 return none("same");
             }
+            // Another cut, nothing local yet: align where the listener is now, before the whole file loads.
+            if has_fp && local.is_none() {
+                if let Ok(reference) = reference_fp(ctx, episode_id, a).await {
+                    if let Some(m) = window_map(&url, &reference, playhead.unwrap_or(0.0)).await {
+                        emit_align(sink, episode_id, None, None, Some(m));
+                    }
+                }
+            }
         }
         let transcript_opt = db::get_transcript(&ctx.db.lock(), episode_id)?;
         let secs_est = ep
@@ -1775,26 +1840,11 @@ pub async fn align_audio(
         let mut method: Option<&str> = None;
         let mut pieces: Vec<align::Piece> = Vec::new();
 
-        if let Some(mut a) = aref.clone().filter(|_| has_fp) {
+        if let Some(a) = aref.clone().filter(|_| has_fp) {
             let p2 = path.clone();
             let (fp_secs, play_fp) = tokio::task::spawn_blocking(move || align::fingerprint_file(&p2)).await??;
             secs = fp_secs;
-            let ref_fp = match a.fp.as_deref().and_then(align::decode_fp) {
-                Some(fp) => fp,
-                None => {
-                    let fp = shared::fingerprint(a.shared_id.as_deref().unwrap_or(""))
-                        .await
-                        .ok_or_else(|| anyhow!("没有拿到字幕对应音频的指纹"))?;
-                    a.fp = Some(align::encode_fp(&fp));
-                    let _ = db::set_blob(
-                        &ctx.db.lock(),
-                        episode_id,
-                        "audio-ref",
-                        &serde_json::to_string(&a).unwrap_or_default(),
-                    );
-                    fp
-                }
-            };
+            let ref_fp = reference_fp(ctx, episode_id, &a).await?;
             let fp_pieces = align::map_fingerprints(&ref_fp, &play_fp)?;
             let shared_secs: f64 = fp_pieces.iter().map(|p| p.ref_end - p.ref_start).sum();
             if !fp_pieces.is_empty() && shared_secs >= secs / 3.0 {
@@ -1836,6 +1886,70 @@ pub async fn align_audio(
         })
     }
     .await;
+    ctx.done_with(&job, &cancel);
+    result
+}
+
+/// Lines the subtitles up with an episode's YouTube video when they were made from its podcast audio (the
+/// "twin" video often has another intro, no ads, or a different cut). The video's own sound is fingerprinted (the
+/// saved or cached video, else YouTube's audio stream, downloaded to a work folder and deleted) and matched to the
+/// subtitles' fingerprint. The map is kept apart from the audio's (blob "tmap-video"), since the two files differ.
+/// "same" when there is nothing to line up: subtitles from the video itself, or no fingerprint to match.
+pub async fn align_video(ctx: &CoreCtx, episode_id: &str, force: bool) -> Result<Aligned> {
+    let none = |status| Ok(Aligned { status, map: None, path: None, local_bytes: 0 });
+    let (ep, aref, saved) = {
+        let conn = ctx.db.lock();
+        let ep = db::get_episode(&conn, episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+        let aref = db::get_blob(&conn, episode_id, "audio-ref").ok().flatten()
+            .and_then(|s| serde_json::from_str::<align::AudioRef>(&s).ok());
+        let saved = db::get_blob(&conn, episode_id, "tmap-video").ok().flatten()
+            .and_then(|s| serde_json::from_str::<align::TimeMap>(&s).ok());
+        (ep, aref, saved)
+    };
+    let Some(vid) = ep.video_id.clone() else { return none("same") };
+    let Some(aref) = aref.filter(|a| a.fp.is_some() || a.has_fp) else { return none("same") };
+    if let (Some(m), false) = (saved, force) {
+        return Ok(Aligned { status: if m.pieces.is_empty() { "same" } else { "aligned" }, map: Some(m).filter(|m| !m.pieces.is_empty()), path: None, local_bytes: 0 });
+    }
+    let job = format!("alv:{episode_id}");
+    if ctx.running(&job) { return none("unknown"); }
+    let cancel = ctx.job(&job);
+    let work = ctx.data.join("work").join(format!("alv-{}", uuid::Uuid::new_v4().simple()));
+    let result: Result<Aligned> = async {
+        let is_video_file = |p: &Path| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov" | "webm"))
+        };
+        let local = offline::find(&ctx.data, episode_id)
+            .map(|s| PathBuf::from(s.path))
+            .filter(|p| p.is_file() && is_video_file(p))
+            .or_else(|| offline::cached_video(&ctx.data, &vid).map(|s| PathBuf::from(s.path)).filter(|p| p.is_file()));
+        let path = match local {
+            Some(p) => p,
+            None => {
+                tokio::fs::create_dir_all(&work).await?;
+                let dest = work.join("yt-audio.m4a");
+                crate::fastclip::download_youtube_audio(&vid, &dest, &cancel, |_| {}).await?;
+                dest
+            }
+        };
+        let p2 = path.clone();
+        let (_, play_fp) = tokio::task::spawn_blocking(move || align::fingerprint_file(&p2)).await??;
+        let reference = reference_fp(ctx, episode_id, &aref).await?;
+        let pieces = align::map_fingerprints(&reference, &play_fp)?;
+        let shared_secs: f64 = pieces.iter().map(|p| p.ref_end - p.ref_start).sum();
+        if pieces.is_empty() || shared_secs < aref.secs.max(60.0) / 3.0 {
+            return Ok(Aligned { status: "failed", map: None, path: None, local_bytes: 0 });
+        }
+        // Already in step (the same cut): nothing to map, remembered as such.
+        let in_step = pieces.len() == 1 && (pieces[0].play_start - pieces[0].ref_start).abs() < 0.3;
+        let map = align::TimeMap { play_bytes: 0, method: "fingerprint".into(), pieces: if in_step { vec![] } else { pieces } };
+        let _ = db::set_blob(&ctx.db.lock(), episode_id, "tmap-video", &serde_json::to_string(&map).unwrap_or_default());
+        Ok(if in_step { Aligned { status: "same", map: None, path: None, local_bytes: 0 } } else { Aligned { status: "aligned", map: Some(map), path: None, local_bytes: 0 } })
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&work).await;
     ctx.done_with(&job, &cancel);
     result
 }
@@ -1950,6 +2064,7 @@ fn build_asr_context(ctx: &CoreCtx, ep: &Episode, language: &str) -> asr::AsrCon
             }
         },
         hotwords,
+        vad_model: None,
     }
 }
 
@@ -2011,6 +2126,8 @@ async fn run_asr_pipeline(
         };
         emit_asr(sink, &ep.id, "transcribe", 0.01, Some("正在解码音频"), None);
         let samples = asr::decode_16k_isolated(audio, work, cancel).await?;
+        // Silero VAD (885 KB, fetched once): slices start where speech does, music and silence are skipped.
+        let asr_ctx = asr::AsrContext { vad_model: asr::ensure_silero(&ctx.data).await, ..asr_ctx.clone() };
         let segments = asr::run_crispasr_stream(
             &bin,
             &model_path,
@@ -2101,6 +2218,62 @@ async fn download_episode_audio(
     })
     .await?;
     Ok(dest)
+}
+
+/// Whether the listener shares what SubCast makes (Settings, on by default).
+fn sharing_on(ctx: &CoreCtx) -> bool {
+    db::get_setting(&ctx.db.lock(), "app").ok().flatten()
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .and_then(|s| s["shareTranscripts"].as_bool())
+        .unwrap_or(true)
+}
+
+/// What goes with a transcript to the shared library: titles, length, how it was made, its language, the cached
+/// Chinese translation when most lines have one, and the audio it was timed against.
+fn upload_meta(ctx: &CoreCtx, ep: &Episode, t: &Transcript, source: &str, model: String) -> shared::UploadMeta {
+    let install = install_id(&ctx.db.lock());
+    let last_end = t.segments.last().map(|s| s.end).unwrap_or(0.0);
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, None));
+    let language = if t.language.eq_ignore_ascii_case("zh") || t.language == "auto" {
+        shared::detect_zh_script_segments(&t.segments).unwrap_or(&t.language).to_string()
+    } else {
+        t.language.clone()
+    };
+    let translation = {
+        let conn = ctx.db.lock();
+        let items: Vec<Option<String>> = t
+            .segments
+            .iter()
+            .map(|s| db::tr_get(&conn, &short_hash(&format!("{want_zh}|{}", s.text), 24)).ok().flatten())
+            .collect();
+        let filled = items.iter().filter(|i| i.is_some()).count();
+        (filled * 5 >= items.len() * 3).then(|| (want_zh.to_string(), items))
+    };
+    shared::UploadMeta {
+        title: ep.title.clone(),
+        show: ep.show_title.clone().unwrap_or_default(),
+        duration: ep.duration.unwrap_or(0.0).max(last_end).max(1.0),
+        source: source.into(),
+        model,
+        language,
+        install,
+        translation,
+        audio: audio_ref(ctx, &ep.id),
+    }
+}
+
+/// Shares YouTube auto captions an LLM gave punctuation and sentence breaks (`youtube-auto-polished`), as
+/// source `polished`: the next listener of this video gets readable subtitles without spending tokens.
+/// Ranked below a real transcription on the server. Returns the server's action; "" when sharing is off.
+pub async fn share_polished(ctx: &CoreCtx, episode_id: &str, model: &str) -> Result<String> {
+    let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    let t = db::get_transcript(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("还没有字幕"))?;
+    if t.source != "youtube-auto-polished" { return Err(anyhow!("只分享补过标点的 YouTube 字幕")); }
+    let keys = shared::keys(&ep);
+    if keys.is_empty() || !sharing_on(ctx) { return Ok(String::new()); }
+    let model = if model.trim().is_empty() { "llm".to_string() } else { model.trim().chars().take(100).collect() };
+    let meta = upload_meta(ctx, &ep, &t, "polished", model);
+    shared::upload(&keys, meta, &t.segments).await
 }
 
 pub async fn transcribe(
@@ -2214,45 +2387,8 @@ pub async fn transcribe(
     match result {
         Ok((t, engine_label, model_name)) => {
             if !share_keys.is_empty() {
-                let (share_on, install) = {
-                    let conn = ctx.db.lock();
-                    let on = db::get_setting(&conn, "app")
-                        .ok()
-                        .flatten()
-                        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
-                        .and_then(|s| s["shareTranscripts"].as_bool())
-                        .unwrap_or(true);
-                    (on, install_id(&conn))
-                };
-                if share_on {
-                    let last_end = t.segments.last().map(|s| s.end).unwrap_or(0.0);
-                    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, None));
-                    let upload_lang = if t.language.eq_ignore_ascii_case("zh") || t.language == "auto" {
-                        shared::detect_zh_script_segments(&t.segments).unwrap_or(&t.language).to_string()
-                    } else {
-                        t.language.clone()
-                    };
-                    let translation = {
-                        let conn = ctx.db.lock();
-                        let items: Vec<Option<String>> = t
-                            .segments
-                            .iter()
-                            .map(|s| db::tr_get(&conn, &short_hash(&format!("{want_zh}|{}", s.text), 24)).ok().flatten())
-                            .collect();
-                        let filled = items.iter().filter(|i| i.is_some()).count();
-                        (filled * 5 >= items.len() * 3).then(|| (want_zh.to_string(), items))
-                    };
-                    let meta = shared::UploadMeta {
-                        title: ep.title.clone(),
-                        show: ep.show_title.clone().unwrap_or_default(),
-                        duration: ep.duration.unwrap_or(0.0).max(last_end).max(1.0),
-                        source: engine_label.into(),
-                        model: model_name,
-                        language: upload_lang,
-                        install,
-                        translation,
-                        audio: audio_ref(ctx, &ep.id),
-                    };
+                if sharing_on(ctx) {
+                    let meta = upload_meta(ctx, &ep, &t, engine_label, model_name);
                     let segs = t.segments.clone();
                     if wait_share {
                         if let Ok(Ok(action)) =
@@ -3439,7 +3575,7 @@ mod library_search_tests {
             episode_id: "e1".into(),
             source: "youtube".into(),
             language: "en".into(),
-            segments: vec![Segment { start: 120.0, end: 130.0, text: "Inference cost is dropping by 10x every year".into(), words: None }],
+            segments: vec![Segment { speaker: None, start: 120.0, end: 130.0, text: "Inference cost is dropping by 10x every year".into(), words: None }],
         }).unwrap();
         db::set_blob(&conn, "e2", "summary", "本期重点拆解了 Agent 产品的推理成本与毛利率变化。").unwrap();
         db::set_blob(&conn, "_app", "notes", r#"[{"id":"n1","episodeId":"e2","time":42,"summary":"推理成本决定商业模式","zh":"推理成本下降后 Agent 才能真正跑通","orig":""}]"#).unwrap();

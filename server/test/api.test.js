@@ -151,6 +151,19 @@ describe('episodes and versions', () => {
     assert.equal((await lookup(keys)).json.id, qwen.json.id);
   });
 
+  test('polished YouTube captions are accepted and rank below a qwen3 transcription', async () => {
+    const keys = ['yt:PolIshed_01'];
+    const pol = await post(makeUpload({ keys, seed: 31, source: 'polished', model: 'deepseek-chat' }));
+    assert.equal(pol.status, 200);
+    assert.equal(pol.json.stored, true);
+    assert.equal((await lookup(keys)).json.source, 'polished');
+    const qwen = await post(makeUpload({ keys, seed: 32, source: 'qwen3', model: 'qwen3-asr-0.6b' }));
+    assert.equal(qwen.json.rank, 1);
+    assert.equal((await lookup(keys)).json.id, qwen.json.id);
+    const bad = await post(makeUpload({ keys, seed: 33, source: 'youtube-auto', model: 'x' }));
+    assert.equal(bad.status, 400);
+  });
+
   test('near-duplicates count as votes and can upgrade the translation in place', async () => {
     assert.ok(similarity(computeSketch(makeSegments({ seed: 21 })), computeSketch(makeSegments({ seed: 21, noise: 0.01 }))) >= 0.9);
     assert.ok(similarity(computeSketch(makeSegments({ seed: 21 })), computeSketch(makeSegments({ seed: 21, noise: 0.3 }))) < 0.9);

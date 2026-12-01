@@ -191,6 +191,8 @@ export async function polishTranscriptPunctuation(
   const results: Segment[][] = windows.map((w) => w);
   let next = 0;
   let done = 0;
+  /** Windows the model actually rewrote (a failed one keeps its original lines). */
+  let polishedWindows = 0;
   const parallel = provider.group === "local" || provider.protocol === "cli" ? 2 : 6;
 
   const worker = async () => {
@@ -212,7 +214,7 @@ export async function polishTranscriptPunctuation(
         const lines = parseLines(raw);
         if (lines) {
           const mapped = mapLinesToSegments(lines, win);
-          if (mapped) results[idx] = mapped;
+          if (mapped) { results[idx] = mapped; polishedWindows++; }
         }
       } catch (e) {
         if (signal?.aborted) throw e;
@@ -229,5 +231,11 @@ export async function polishTranscriptPunctuation(
 
   const merged = results.flat();
   const nextSource = transcript.source === "youtube-auto" ? "youtube-auto-polished" : transcript.source;
-  return api.saveTranscript(ep.id, nextSource, transcript.language, merged);
+  const saved = await api.saveTranscript(ep.id, nextSource, transcript.language, merged);
+  // Share it, so the next listener of this video gets readable lines without spending tokens: only when nearly
+  // every window was rewritten (a half-polished copy would rank above the raw captions for everyone).
+  if (nextSource === "youtube-auto-polished" && polishedWindows >= windows.length * 0.9) {
+    void api.sharePolished(ep.id, provider.model).catch(() => {});
+  }
+  return saved;
 }

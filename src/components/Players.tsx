@@ -13,7 +13,7 @@ import { BrowserAccess } from "./BrowserAccess";
 import { SleepTimerPopover } from "./SleepTimerPopover";
 import { Tooltip } from "./Tooltip";
 import { clock } from "../lib/format";
-import { isYouTubeEmbedUnreachable, loadYouTube, markYouTubeEmbedUnreachable } from "../lib/youtube";
+import { hasProxyChangedSinceLaunch, isYouTubeEmbedUnreachable, loadYouTube, markYouTubeEmbedUnreachable } from "../lib/youtube";
 import { offerPlayer, saveLocalCheckpoint, useStore, withdrawPlayer } from "../store";
 import { useClipTools } from "../lib/clipTools";
 import { subtitleModeFor, subtitleModePatch } from "../lib/settings";
@@ -206,12 +206,13 @@ const isValidDuration = (d: number) => Number.isFinite(d) && d > 0;
 /** The audio element lives at the app root so playback continues while browsing. */
 export function AudioEngine() {
   const current = useStore((s) => s.current);
-  const { rate, trimSilence, voiceBoost, showSkips } = useStore(
+  const { rate, trimSilence, voiceBoost, showSkips, proxy } = useStore(
     useShallow((s) => ({
       rate: s.settings.playbackRate,
       trimSilence: !!s.settings.trimSilence,
       voiceBoost: !!s.settings.voiceBoost,
       showSkips: s.settings.showSkips,
+      proxy: s.settings.proxy,
     })),
   );
   const ref = useRef<HTMLAudioElement>(null);
@@ -229,7 +230,7 @@ export function AudioEngine() {
   const [chosen, setChosen] = useState<{ id: string; src?: string } | null>(null);
   const rawSrc = audio ? (chosen?.id === audio.id ? chosen.src : playable(audio)) : undefined;
   const needsWebAudio = trimSilence || voiceBoost;
-  const needsProxy = !!rawSrc && !isLoopbackOrLocal(rawSrc) && (needsWebAudio || rawSrc.startsWith("http://"));
+  const needsProxy = !!rawSrc && !isLoopbackOrLocal(rawSrc) && (needsWebAudio || rawSrc.startsWith("http://") || hasProxyChangedSinceLaunch());
   const [corsProxy, setCorsProxy] = useState<{ orig: string; proxy: string } | null>(null);
   const src = rawSrc && needsProxy && corsProxy?.orig === rawSrc ? corsProxy.proxy : rawSrc;
   const setSrc = (s?: string) => audio && setChosen({ id: audio.id, src: s });
@@ -237,7 +238,7 @@ export function AudioEngine() {
   /** Subtitle time to carry over to the new file (its first time updates say 0 before it has loaded). */
   const carry = useRef<number | null>(null);
   /** What a failed load has tried for this episode: one retry of the address, then SubCast's own route to it. */
-  const tries = useRef({ id: "", retried: false, routed: false });
+  const tries = useRef({ id: "", retried: false, routed: false, renewed: false });
 
   const safePlay = (el: HTMLAudioElement) => {
     void el.play().catch((err: any) => {
@@ -260,7 +261,7 @@ export function AudioEngine() {
     if (prev?.id !== audio?.id) {
       window.clearTimeout(retryTimer.current);
       retryTimer.current = undefined;
-      tries.current = { id: audio?.id ?? "", retried: false, routed: false };
+      tries.current = { id: audio?.id ?? "", retried: false, routed: false, renewed: false };
       carry.current = null;
       resume.current = false;
       outroDone.current = "";
@@ -297,7 +298,7 @@ export function AudioEngine() {
       setCorsProxy({ orig: rawSrc, proxy });
     }).catch(() => {});
     return () => { dead = true; };
-  }, [needsProxy, rawSrc, audio?.id]);
+  }, [needsProxy, rawSrc, audio?.id, proxy]);
 
   // Once a MediaElementAudioSourceNode attaches, <audio> routes through AudioContext permanently;
   // when turning off all Web Audio effects, cleanly remount <audio> carrying position & play state.
@@ -671,7 +672,7 @@ export function AudioEngine() {
       onError={(e) => {
         const el = e.currentTarget;
         const remote = audio.audioUrl;
-        if (tries.current.id !== audio.id) tries.current = { id: audio.id, retried: false, routed: false };
+        if (tries.current.id !== audio.id) tries.current = { id: audio.id, retried: false, routed: false, renewed: false };
         const st = useStore.getState();
         /** Carries on from where it was, playing again if it was. */
         const again = (next?: string) => {
@@ -705,12 +706,32 @@ export function AudioEngine() {
           );
           return;
         }
-        waiting(false);
-        st.set({ playing: false });
-        // Pressing play again starts over (the element reloads: see the handle).
-        tries.current = { id: "", retried: false, routed: false };
-        plog.fail("audio", audio.id, `error ${el.error?.code ?? "?"}`);
-        st.notify(t("音频加载失败：{why}。可以在 设置 › 高级功能 › 网络诊断 检查网络或代理", { why: mediaProblem(el.error?.code) }));
+        /** Nothing worked: stop, and say where to look. */
+        const giveUp = () => {
+          if (useStore.getState().current?.id !== audio.id) return;
+          waiting(false);
+          useStore.getState().set({ playing: false });
+          // Pressing play again starts over (the element reloads: see the handle).
+          tries.current = { id: "", retried: false, routed: false, renewed: false };
+          plog.fail("audio", audio.id, `error ${el.error?.code ?? "?"}`);
+          useStore.getState().notify(t("音频加载失败：{why}。可以在 设置 › 高级功能 › 网络诊断 检查网络或代理", { why: mediaProblem(el.error?.code) }));
+        };
+        // Signed audio addresses expire (a paused episode resumed the next day answers 403/410): fetch the feed
+        // again once, and carry on from the same place if it gives the episode a new address.
+        if (!tries.current.renewed && audio.showId && audio.showId !== "single") {
+          tries.current.renewed = true;
+          plog.step("audio", audio.id, "renew");
+          void api.refreshShow(audio.showId).then(() => api.getEpisode(audio.id)).then((fresh) => {
+            const now = useStore.getState();
+            if (now.current?.id !== audio.id) return;
+            if (!fresh?.audioUrl || fresh.audioUrl === remote) { giveUp(); return; }
+            tries.current = { id: audio.id, retried: true, routed: false, renewed: true };
+            now.set({ current: { ...now.current, audioUrl: fresh.audioUrl } });
+            again(fresh.audioUrl);
+          }, giveUp);
+          return;
+        }
+        giveUp();
       }}
     />
   );
@@ -729,6 +750,14 @@ const SLOW_AFTER = 8_000;
 const EMBED_START_WAIT = 20_000;
 /** An embedded player asked to play that hasn't started after this long gets its direct stream resolved in advance. */
 const PREWARM_AFTER = 6_000;
+/** A direct-stream lookup the player stops waiting for after STREAM_WAIT: the backend lookup is cancelled too
+ *  (job `yt-stream:<id>`), so its yt-dlp dies and the next try isn't queued behind it. */
+function streamLookup(videoId: string, mode: StreamMode, fresh = false) {
+  return withTimeout(api.youtubeStream(videoId, mode, fresh), STREAM_WAIT).catch((e) => {
+    void api.cancelJob(`yt-stream:${videoId}`).catch(() => {});
+    throw e;
+  });
+}
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => reject(new Error(t("获取视频地址超时，请检查网络或代理"))), ms);
@@ -763,7 +792,11 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+      // Leaving the episode: a lookup still running for it is no longer wanted.
+      if (ep.videoId) void api.cancelJob(`yt-stream:${ep.videoId}`).catch(() => {});
+    };
   }, []);
   /** The WebView itself can't reach YouTube (the embed's script never loaded): the stream then has to come
    *  through the app's loopback proxy, which uses SubCast's own network settings. */
@@ -812,7 +845,7 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
     // Play was pressed (or it was playing): the direct stream picks up where the embed left off.
     const wanted = () => { const s = useStore.getState(); return s.current?.id === ep.id && (!!s.loadingSince || s.playWhenReady === ep.id || s.playing); };
     try {
-      const stream = await withTimeout(api.youtubeStream(ep.videoId!, mode), STREAM_WAIT);
+      const stream = await streamLookup(ep.videoId!, mode);
       if (!mounted.current) return;
       plan.current = mode === "native-hls" ? ["proxy-hls", "mp4"] : mode === "proxy-hls" ? ["mp4"] : [];
       playingMode.current = mode; loadedOnce.current = false;
@@ -853,7 +886,7 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
     const resume = mine() && (s.playing || !!s.loadingSince || s.playWhenReady === ep.id);
     if (mine()) waiting(true);
     setFallingBack(t("视频没能播放，正在换一种方式…"));
-    void withTimeout(api.youtubeStream(ep.videoId!, mode, refreshingSame), STREAM_WAIT).then(
+    void streamLookup(ep.videoId!, mode, refreshingSame).then(
       (stream) => {
         fetching.current = false;
         if (!mounted.current) return;
@@ -959,6 +992,14 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
     window.addEventListener("subcast-original-audio", on);
     return () => window.removeEventListener("subcast-original-audio", on);
   }, [ep.videoId, native, localVideo]);
+  // Subtitles made from the podcast audio, played against its YouTube video: line them up with the video.
+  const hasSubtitles = useJobs((s) => !!s.transcripts[ep.id]?.segments.length);
+  const isCurrent = useStore((s) => s.current?.id === ep.id && !!s.current.videoId);
+  useEffect(() => {
+    if (!hasSubtitles || !isCurrent) return;
+    const timer = window.setTimeout(() => void alignCurrent(), 1500);
+    return () => window.clearTimeout(timer);
+  }, [ep.id, hasSubtitles, isCurrent]);
   // Have yt-dlp ready before it is needed: a first fallback would otherwise start with a 35 MB download.
   useEffect(() => { void api.prepareYoutube().catch(() => {}); }, []);
   const watchOnYouTube = () => {
@@ -1280,7 +1321,7 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError, onQuality }: { ep: E
       };
 
       const s0 = useStore.getState();
-      const startAt = s0.current?.id === ep.id ? s0.time : ep.progress;
+      const startAt = toPlay(mapOf(ep.id), s0.current?.id === ep.id ? s0.time : ep.progress);
       // Guard against hung iframe initialization where YT.Player never calls onReady.
       readyTimeout = window.setTimeout(() => {
         if (!disposed && !playerRef.current) {
@@ -1304,7 +1345,9 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError, onQuality }: { ep: E
             pushQuality(true);
             handle = {
               episodeId: ep.id,
-              seek: (t: number) => { player.seekTo(t, true); if (player.getPlayerState?.() !== 1) requestPlay(); },
+              // Subtitle time in, the video's own time out (a twin video may have another cut: timemap.ts).
+              seek: (t: number) => { player.seekTo(toPlay(mapOf(ep.id), t), true); if (player.getPlayerState?.() !== 1) requestPlay(); },
+              seekRaw: (t: number) => { player.seekTo(Math.max(0, t), true); if (player.getPlayerState?.() !== 1) requestPlay(); },
               // Buffering or still starting counts as playing: pressing the button then must pause, not ask
               // to play again (which made pause look dead while the video loaded or an ad ran).
               toggle: () => {
@@ -1361,8 +1404,8 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError, onQuality }: { ep: E
               player.setPlaybackRate?.(Math.min(2, useStore.getState().settings.playbackRate));
               applyVolume();
             }
-            if (e.data === 2) { const t = player.getCurrentTime(); void api.setProgress(ep.id, t); notePlaybackProgress(ep, t, player.getDuration?.() ?? ep.duration); }
-            if (e.data === 0) { markEnded(ep, player.getDuration?.() ?? player.getCurrentTime()); if (!consumeEndOfEpisodeSleepTimer()) void playNext(); }
+            if (e.data === 2) { const t = toContent(mapOf(ep.id), player.getCurrentTime()).at; void api.setProgress(ep.id, t); notePlaybackProgress(ep, t, player.getDuration?.() ?? ep.duration); }
+            if (e.data === 0) { markEnded(ep, toContent(mapOf(ep.id), player.getDuration?.() ?? player.getCurrentTime()).at); if (!consumeEndOfEpisodeSleepTimer()) void playNext(); }
           },
           onPlaybackQualityChange: () => pushQuality(false),
           onError: (e: any) => {
@@ -1393,7 +1436,7 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError, onQuality }: { ep: E
       window.clearTimeout(bufferWatch);
       offVolume?.();
       window.clearInterval(timer);
-      try { if (started) void api.setProgress(ep.id, player?.getCurrentTime?.() ?? 0); player?.destroy?.(); } catch { /* already gone */ }
+      try { if (started) void api.setProgress(ep.id, toContent(mapOf(ep.id), player?.getCurrentTime?.() ?? 0).at); player?.destroy?.(); } catch { /* already gone */ }
       if (handle) withdrawPlayer(handle);
     };
   }, [ep.id]);
@@ -1535,6 +1578,12 @@ function NativeVideo({ ep, src, kind, isLocal, onFullscreen, onFail, onLoaded, o
     }
     const handle = {
       seek: (t: number) => {
+        const clamped = Math.max(0, toPlay(mapOf(ep.id), t));
+        if (el.readyState === 0) pendingSeek.current = clamped;
+        else el.currentTime = clamped;
+        void el.play().catch(() => {});
+      },
+      seekRaw: (t: number) => {
         const clamped = Math.max(0, t);
         if (el.readyState === 0) pendingSeek.current = clamped;
         else el.currentTime = clamped;
@@ -1605,7 +1654,7 @@ function NativeVideo({ ep, src, kind, isLocal, onFullscreen, onFail, onLoaded, o
       offVolume();
       hls?.destroy?.();
       hlsRef.current = null;
-      if (el.currentTime > 0) void api.setProgress(ep.id, el.currentTime);
+      if (el.currentTime > 0) void api.setProgress(ep.id, toContent(mapOf(ep.id), el.currentTime).at);
       withdrawPlayer(handle);
     };
   }, [src, ep.id]);
@@ -1620,7 +1669,7 @@ function NativeVideo({ ep, src, kind, isLocal, onFullscreen, onFail, onLoaded, o
           el.playbackRate = rate;
           const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined;
           // Where it actually is now (after the embed played a while, or mid-play on a fresh address), not where the page opened.
-          const at = pendingSeek.current ?? (s.current?.id === ep.id ? s.time : ep.progress);
+          const at = pendingSeek.current ?? toPlay(mapOf(ep.id), s.current?.id === ep.id ? s.time : ep.progress);
           pendingSeek.current = null;
           if (at > 2 && (!dur || at < dur - 2)) el.currentTime = at;
           if (s.current?.id === ep.id && (s.playing || s.playWhenReady === ep.id)) void el.play().catch(() => {});
@@ -1634,8 +1683,8 @@ function NativeVideo({ ep, src, kind, isLocal, onFullscreen, onFail, onLoaded, o
         onPlay={(e) => { setStarted(true); setPaused(false); useStore.getState().set({ playing: true }); if (e.currentTarget.readyState < 3) waiting(true); }}
         onWaiting={() => waiting(true)}
         onPlaying={() => { setPaused(false); waiting(false); plog.sound("video", ep.id); }}
-        onPause={(e) => { setPaused(true); waiting(false); useStore.getState().set({ playing: false }); void api.setProgress(ep.id, e.currentTarget.currentTime); notePlaybackProgress(ep, e.currentTarget.currentTime, (Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : 0) || ep.duration); }}
-        onEnded={(e) => { setPaused(false); markEnded(ep, Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : e.currentTarget.currentTime); if (!consumeEndOfEpisodeSleepTimer()) void playNext(); }} />
+        onPause={(e) => { setPaused(true); waiting(false); useStore.getState().set({ playing: false }); const at = toContent(mapOf(ep.id), e.currentTarget.currentTime).at; void api.setProgress(ep.id, at); notePlaybackProgress(ep, at, (Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : 0) || ep.duration); }}
+        onEnded={(e) => { setPaused(false); markEnded(ep, toContent(mapOf(ep.id), Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : e.currentTarget.currentTime).at); if (!consumeEndOfEpisodeSleepTimer()) void playNext(); }} />
       <div className="video-shield" onClick={() => toggleVideo(ep)} onDoubleClick={onFullscreen} />
       <PlayHint ep={ep} show={!started} onClick={() => toggleVideo(ep)} />
       {started && paused && <span className="paused-mark" onClick={() => toggleVideo(ep)}><Play size={22} fill="currentColor" /></span>}

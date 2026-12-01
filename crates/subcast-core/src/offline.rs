@@ -192,7 +192,7 @@ pub async fn cache_video(
         let p_yt = progress.clone();
         let got = asr::with_ytdlp(data, |bin| {
             let (v, t, c, f, py) = (video_id.to_string(), tmp.clone(), cancel.clone(), Some(ffmpeg.clone()), p_yt.clone());
-            async move { asr::youtube_video(&bin, f.as_deref(), &v, &t, c, move |p| py(Some(p))).await }
+            async move { asr::youtube_video_max(&bin, f.as_deref(), &v, max_h, &t, c, move |p| py(Some(p))).await }
         }).await;
         match got {
             Ok(file) => {
@@ -278,6 +278,14 @@ pub fn trim_cache(data: &Path, limit: u64, keep: &str) {
 pub fn clear_cache(data: &Path) -> Result<()> {
     let d = cache_dir(data);
     if d.is_dir() { std::fs::remove_dir_all(&d)?; }
+    Ok(())
+}
+
+/// Drops one episode's cached audio (finished and auto-clean is on); the rest of the cache stays.
+pub fn remove_cached(data: &Path, episode_id: &str) -> Result<()> {
+    for s in list_cached(data) {
+        if s.episode_id == episode_id { std::fs::remove_file(&s.path)?; }
+    }
     Ok(())
 }
 

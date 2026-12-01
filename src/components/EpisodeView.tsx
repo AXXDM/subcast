@@ -878,22 +878,31 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
     if (activeIsAudioOnly) setAudioMode(true);
   }, [activeIsAudioOnly]);
   const saved = useOffline((s) => !!s.saved[ep.id]);
-  const both = !!ep.videoId && (!!ep.audioUrl || saved);
+  // Every video has a sound-only way: the podcast's audio, a saved copy, or YouTube's own audio stream.
+  const both = !!ep.videoId;
   const showVideo = !!ep.videoId && !audioMode;
   const ytPromo = useStore((s) => s.settings.youtubePromo);
   const epShow = useStore((s) => s.shows.find((x) => x.id === ep.showId));
   const showAlias = useStore((s) => (ep.showId && ep.showId !== "single" ? s.settings.showAliases?.[ep.showId]?.trim() : undefined));
   const showDisplay = showAlias || (ep.showTitle ? showName(ep.showTitle) : "");
   const ytChannel = showLinks(epShow?.feedUrl).youtube;
-  const switchTo = (audio: boolean, why?: string) => {
+  const switchTo = async (audio: boolean, why?: string) => {
+    const s0 = useStore.getState();
+    const wanted = s0.current?.id === ep.id && (s0.playing || !!s0.loadingSince || s0.playWhenReady === ep.id);
+    // No podcast audio and no saved copy: YouTube's own audio stream, fetched now (it expires, so not stored).
+    let audioUrl = ep.audioUrl;
+    if (audio && !audioUrl && !saved && ep.videoId) {
+      try { audioUrl = await api.youtubeAudioStream(ep.videoId); }
+      catch (e) { s0.notify(t("没能取到这个视频的音频：{why}", { why: errorText(e) })); return; }
+    }
     const s = useStore.getState();
-    const t = s.current?.id === ep.id ? s.time : ep.progress;
+    const at = s.current?.id === ep.id ? s.time : ep.progress;
     setAudioMode(audio);
     // Another episode is playing (this page was only opened): switch this page, leave the player alone.
     if (s.current?.id !== ep.id) return;
-    // Keep playing if actively playing or still starting up.
-    const wanted = s.playing || !!s.loadingSince || s.playWhenReady === ep.id;
-    s.set({ current: audio ? { ...ep, videoId: undefined, progress: t } : { ...ep, progress: t }, time: t, player: null, playing: false, loadingSince: null });
+    // The time map belongs to the file that played (the podcast audio or the video): the other one gets its own.
+    s.set({ current: audio ? { ...ep, videoId: undefined, audioUrl, progress: at } : { ...ep, progress: at }, time: at, player: null, playing: false, loadingSince: null, align: null });
+    // Keep playing if it was playing or starting up.
     if (wanted) playSoon(ep.id);
     if (why) s.notify(why);
   };
@@ -903,7 +912,7 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
   const videoOverlay = useMemo(() => <SubtitleOverlay ep={ep} />, [ep.id]);
   const switchRef = useRef(switchTo);
   switchRef.current = switchTo;
-  const onUnplayable = useMemo(() => () => switchRef.current(true, t("这个视频无法在应用内播放，已切换为音频")), [ep.id]);
+  const onUnplayable = useMemo(() => () => void switchRef.current(true, t("这个视频无法在应用内播放，已切换为音频")), [ep.id]);
 
   return (
     <div className="episode">
@@ -997,8 +1006,8 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
           </div>
           {both && (
             <div className="media-switch seg-control" role="radiogroup" aria-label={t("播放方式")}>
-              <button role="radio" aria-checked={!audioMode} className={!audioMode ? "on" : ""} onClick={() => audioMode && switchTo(false)}>{t("视频")}</button>
-              <button role="radio" aria-checked={audioMode} className={audioMode ? "on" : ""} onClick={() => !audioMode && switchTo(true)}>{t("仅音频")}</button>
+              <button role="radio" aria-checked={!audioMode} className={!audioMode ? "on" : ""} onClick={() => audioMode && void switchTo(false)}>{t("视频")}</button>
+              <button role="radio" aria-checked={audioMode} className={audioMode ? "on" : ""} onClick={() => !audioMode && void switchTo(true)}>{t("仅音频")}</button>
             </div>
           )}
           {showVideo ? (
@@ -1008,7 +1017,7 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
                 <span className="big-play"><Play size={28} fill="currentColor" /></span>
               </div>
             ) : (
-              <VideoSlot ep={ep} overlay={videoOverlay} onUnplayable={ep.audioUrl || saved ? onUnplayable : undefined} />
+              <VideoSlot ep={ep} overlay={videoOverlay} onUnplayable={onUnplayable} />
             )
           ) : (
             <div className="audio-stage">

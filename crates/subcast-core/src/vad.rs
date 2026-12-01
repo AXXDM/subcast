@@ -336,7 +336,7 @@ pub fn align_sentences_to_audio(
             });
             w_prev = w_next;
         }
-        out.push(Segment {
+        out.push(Segment { speaker: None,
             start: chunk_start + rel_s,
             end: chunk_start + rel_e,
             text: p,

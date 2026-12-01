@@ -88,7 +88,7 @@ export function setBlobMutatedHook(fn: (episodeId: string, kind: string) => void
 }
 
 export interface WordTiming { s: number; e: number; w: string }
-export interface Segment { start: number; end: number; text: string; words?: WordTiming[] }
+export interface Segment { start: number; end: number; text: string; words?: WordTiming[]; /** Who speaks, when the source says so. */ speaker?: string }
 export interface Transcript { episodeId: string; source: string; language: string; segments: Segment[] }
 export interface SearchResult { title: string; author: string; cover?: string; feedUrl: string; genre?: string; episodes?: number; /** "youtube" for a YouTube channel; absent for an Apple Podcasts show. */ source?: "youtube" }
 export interface ModelInfo { id: string; name: string; sizeMb: number; note: string; installed: boolean; /** Another app's copy, used in place (no download). */ from?: string | null }
@@ -260,13 +260,20 @@ export const api = {
   clearVideoCache: () => invoke<void>("clear_video_cache"),
   trimVideoCache: (keepVideoId?: string) => invoke<void>("trim_video_cache", { keepVideoId: keepVideoId ?? null }),
   alignAudio: (episodeId: string, force: boolean, model?: string, playhead?: number) => invoke<Aligned>("align_audio", { episodeId, force, model, playhead }),
+  /** Lines podcast-made subtitles up with the episode's YouTube video. */
+  alignVideo: (episodeId: string, force: boolean) => invoke<Aligned>("align_video", { episodeId, force }),
   saveTimeMap: (episodeId: string, map: TimeMap) => invoke<void>("save_time_map", { episodeId, map }),
   listAudioCache: () => invoke<Saved[]>("list_audio_cache"),
   /** A loopback address that fetches an episode's audio through SubCast (app 0.3.8+; older apps reject it). */
   audioStream: (url: string) => invoke<string>("audio_stream", { url }),
   /** Loopback HTTP address for a cached video: WKWebView plays it with sound, unlike asset://. */
   localMediaUrl: (path: string) => invoke<string>("local_media_url", { path }),
-  clearAudioCache: () => invoke<void>("clear_audio_cache"),
+  /** Audio-only loopback address for a YouTube video with no podcast audio. */
+  youtubeAudioStream: (videoId: string) => invoke<string>("youtube_audio_stream", { videoId }),
+  /** Shares YouTube captions an LLM polished (source "polished"); "" when sharing is off. */
+  sharePolished: (episodeId: string, model: string) => invoke<string>("share_polished", { episodeId, model }),
+  /** The whole audio cache, or one episode's cached audio. */
+  clearAudioCache: (episodeId?: string) => invoke<void>("clear_audio_cache", { episodeId: episodeId ?? null }),
   openDataFolder: (kind: "downloads" | "video-cache" | "models" | "data" | "tts-cache" | "tts-models") => invoke<void>("open_data_folder", { kind }),
   revealDownload: (episodeId: string) => invoke<void>("reveal_download", { episodeId }),
   clearTemp: () => invoke<void>("clear_temp"),

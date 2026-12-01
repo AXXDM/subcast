@@ -271,7 +271,7 @@ const dict: Record<string, string> = {
   "正在获取音频": "Fetching audio",
   "正在识别 · {elapsed} / {total}": "Transcribing · {elapsed} / {total}",
   "正在识别": "Transcribing",
-  "识别完成后会一次性显示全部文字": "The full text appears once transcription finishes",
+  "识别出的文字会一段一段出现在这里": "Lines appear here chunk by chunk as they're recognized",
   "识别出的文字会实时出现在这里": "Transcribed text appears here as it's recognized",
   "这集还没有字幕": "This episode has no subtitles yet",
   "用{name}生成，音频会上传到该服务，速度更快。生成后自动翻译成中文。": "Generated with {name}: audio is uploaded to that service, which is faster. The result is translated into Chinese automatically.",
@@ -2738,6 +2738,17 @@ const dict: Record<string, string> = {
   "搜索文稿": "Search transcript",
   "切换直连播放": "Switch to direct stream",
   "视频缓冲超时": "Video buffering timed out",
+  "没能取到这个视频的音频：{why}": "Could not get audio for this video: {why}",
+  "共享字幕 · {how}": "Shared transcript · {how}",
+  "YouTube 字幕 · AI 补标点": "YouTube captions · AI punctuated",
+  "字幕已按视频重新对齐": "Subtitles realigned to the video",
+  "还没有字幕": "No subtitles yet",
+  "只分享补过标点的 YouTube 字幕": "Only punctuated YouTube captions can be shared here",
+  "已识别 {n} 句，仅显示最近 200 句": "Recognized {n} lines, showing latest 200",
+  "本地与云端字幕识别全面升级为流式边出边看，新增 Silero VAD 语音切片、长视频说话人区分与 AI 整理字幕共享回传": "Upgraded local & cloud ASR to live streaming previews with Silero VAD segmentation, long-video speaker diarization, and shared AI-polished caption upload",
+  "音频与本地流媒体代理全面加固：修复代理热切换与音频过期续链、优化停顿自愈与单集缓存清理、降低无特效 Web Audio 内存占用": "Hardened audio playback & local streaming proxy: fixed proxy hot-switching and expired audio URL renewal, improved stall recovery and single-episode cache clearing, and reduced idle Web Audio overhead",
+  "YouTube 视频播放提速与稳定增强：支持 HLS/原生直连快路径与纯音频兜底、同名播客与视频孪生声纹对齐，以及设置页一键播放诊断日志": "Faster, more reliable YouTube video playback: HLS/native direct fast paths with audio-only fallback, twin podcast-video voiceprint alignment, and one-click playback diagnostics in Settings",
+  "修复 YouTube 字幕断句重切与重复滚动行、WebVTT/SRV3 逐词时间、多语种静音幻觉过滤、HLS 首帧卡顿、双倍偏移跳转与 Linux 视频解码依赖缺失": "Fixed YouTube caption re-segmentation and rolling duplicate lines, WebVTT/SRV3 word timings, multilingual silence hallucination filtering, HLS first-frame stalls, double-offset seeks, and missing Linux GStreamer video codecs",
 };
 
 export default dict;

@@ -997,7 +997,7 @@ mod tests {
                 episode_id: "ep_up".into(),
                 source: "asr".into(),
                 language: "zh".into(),
-                segments: vec![Segment { start: 0.0, end: 2.0, text: "hello".into(), words: None }],
+                segments: vec![Segment { speaker: None, start: 0.0, end: 2.0, text: "hello".into(), words: None }],
             },
         )
         .unwrap();
@@ -1104,7 +1104,7 @@ mod tests {
                 episode_id: "single_vid1".into(),
                 source: "youtube".into(),
                 language: "en".into(),
-                segments: vec![Segment { start: 0.0, end: 2.0, text: "hi".into(), words: None }],
+                segments: vec![Segment { speaker: None, start: 0.0, end: 2.0, text: "hi".into(), words: None }],
             },
         )
         .unwrap();

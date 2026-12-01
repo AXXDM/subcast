@@ -86,6 +86,12 @@ export async function clearAudioCache() {
   useOffline.setState({ cached: {} });
 }
 
+/** Drops one finished episode's cached audio, leaving the others. */
+export async function clearCachedEpisode(id: string) {
+  await api.clearAudioCache(id);
+  useOffline.setState((s) => { const cached = { ...s.cached }; delete cached[id]; return { cached }; });
+}
+
 const drop = (map: Record<string, number | null>, id: string) => { const n = { ...map }; delete n[id]; return n; };
 
 export async function downloadEpisode(ep: Episode) {

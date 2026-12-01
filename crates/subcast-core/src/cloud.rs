@@ -144,7 +144,7 @@ async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, samples_slice:
                                 let we = offset + w["end_time"].as_f64().unwrap_or(0.0) / 1000.0;
                                 Some(WordTiming { s: ws, e: we.max(ws + 0.02), w: wt })
                             }).collect();
-                            Some(Segment {
+                            Some(Segment { speaker: None,
                                 start: offset + u["start_time"].as_f64().unwrap_or(0.0) / 1000.0,
                                 end: offset + u["end_time"].as_f64().unwrap_or(0.0) / 1000.0,
                                 text,
@@ -172,7 +172,7 @@ async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, samples_slice:
                                 .filter(|w| w.e > st + 0.01 && w.s < en - 0.01)
                                 .cloned()
                                 .collect();
-                            Some(Segment { start: st, end: en, text, words: (!words.is_empty()).then_some(words) })
+                            Some(Segment { speaker: None, start: st, end: en, text, words: (!words.is_empty()).then_some(words) })
                         }).collect());
                     }
                     let text = v["text"].as_str().unwrap_or("").trim().to_string();

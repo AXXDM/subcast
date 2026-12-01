@@ -63,6 +63,15 @@ fn parse_vtt_inline_words(raw: &str, cue_end: f64) -> Option<Vec<WordTiming>> {
     Some(words)
 }
 
+/// The voice of a WebVTT cue (`<v Name>` or `<v.class Name>`), if it names one.
+fn vtt_voice(raw: &str) -> Option<String> {
+    static VOICE: once_cell::sync::Lazy<Regex> =
+        once_cell::sync::Lazy::new(|| Regex::new(r"<v(?:\.[^\s>]*)?\s+([^>]+)>").unwrap());
+    let name = strip_tags(VOICE.captures(raw)?.get(1)?.as_str());
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// WebVTT and SRT share the `start --> end` cue line.
 pub fn parse_cues(body: &str) -> Vec<Segment> {
     let mut out = Vec::new();
@@ -84,7 +93,7 @@ pub fn parse_cues(body: &str) -> Vec<Segment> {
         });
         let text = strip_tags(&raw_body);
         if !text.is_empty() {
-            out.push(Segment { start, end, text, words });
+            out.push(Segment { speaker: vtt_voice(&raw_body), start, end, text, words });
         }
     }
     out
@@ -101,7 +110,8 @@ pub fn parse_podcast_json(body: &str) -> Vec<Segment> {
                     let text = s["body"].as_str()?.trim().to_string();
                     let start = s["startTime"].as_f64()?;
                     let end = s["endTime"].as_f64().unwrap_or(start + 2.0);
-                    (!text.is_empty()).then_some(Segment { start, end, text, words: None })
+                    let speaker = s["speaker"].as_str().map(str::trim).filter(|x| !x.is_empty()).map(String::from);
+                    (!text.is_empty()).then_some(Segment { speaker, start, end, text, words: None })
                 })
                 .collect()
         })
@@ -135,7 +145,7 @@ pub fn parse_youtube(body: &str) -> Vec<Segment> {
                             words.push(WordTiming { s: *ws, e: we, w: w.clone() });
                         }
                     }
-                    out.push(Segment {
+                    out.push(Segment { speaker: None,
                         start: t / 1000.0,
                         end: (t + d) / 1000.0,
                         text,
@@ -192,7 +202,7 @@ pub fn parse_youtube(body: &str) -> Vec<Segment> {
             } else {
                 None
             };
-            out.push(Segment { start: s, end, text, words });
+            out.push(Segment { speaker: None, start: s, end, text, words });
         }
     }
     out
@@ -321,7 +331,9 @@ pub fn resegment(segments: Vec<Segment>) -> Vec<Segment> {
                 let cur_dur = effective_end - c.start;
                 let too_long = cur_chars > max_len || s.end - c.start > max_secs;
                 let pause_break = !punctuated && gap > 0.65 && (cur_dur >= 4.0 || cur_chars >= 25);
-                if (punctuated && ends_sentence(&c.text) && cur_dur > 1.2) || gap > 2.0 || pause_break || too_long {
+                // A new voice always starts a new line: a sentence is never split across two speakers' labels.
+                let new_voice = s.speaker.is_some() && s.speaker != c.speaker;
+                if (punctuated && ends_sentence(&c.text) && cur_dur > 1.2) || gap > 2.0 || pause_break || too_long || new_voice {
                     out.push(cur.take().unwrap());
                     cur = Some(s);
                 } else {
@@ -448,7 +460,7 @@ pub fn split_timed(text: &str, start: f64, end: f64) -> Vec<Segment> {
     let mut t = start;
     parts.into_iter().map(|p| {
         let d = span * p.chars().count() as f64 / total as f64;
-        let s = Segment { start: t, end: t + d, text: p, words: None };
+        let s = Segment { speaker: None, start: t, end: t + d, text: p, words: None };
         t += d;
         s
     }).collect()
@@ -460,6 +472,8 @@ mod tests {
     #[test]
     fn vtt() {
         let s = parse_cues("WEBVTT\n\n00:00:01.000 --> 00:00:03.500\n<v Joe>Hello there.\n\n2\n00:01:02,000 --> 00:01:04,000\nNext");
+        assert_eq!(s[0].speaker.as_deref(), Some("Joe"));
+        assert_eq!(s[1].speaker, None);
         assert_eq!(s.len(), 2);
         assert_eq!(s[0].text, "Hello there.");
         assert!((s[1].start - 62.0).abs() < 1e-6);
@@ -489,9 +503,9 @@ mod tests {
     #[test]
     fn merge() {
         let segs = vec![
-            Segment { start: 0.0, end: 2.0, text: "so what we found".into(), words: None },
-            Segment { start: 2.0, end: 4.0, text: "is that it works".into(), words: None },
-            Segment { start: 10.0, end: 12.0, text: "next idea".into(), words: None },
+            Segment { speaker: None, start: 0.0, end: 2.0, text: "so what we found".into(), words: None },
+            Segment { speaker: None, start: 2.0, end: 4.0, text: "is that it works".into(), words: None },
+            Segment { speaker: None, start: 10.0, end: 12.0, text: "next idea".into(), words: None },
         ];
         let m = resegment(segs);
         assert_eq!(m.len(), 2);
@@ -544,7 +558,25 @@ mod tests {
         let parts = split_sentences_abbrev_safe("Dr. Smith met Mr. Musk in the U.S. yesterday. It was great!");
         assert_eq!(parts.len(), 2, "{parts:?}");
         assert_eq!(parts[0], "Dr. Smith met Mr. Musk in the U.S. yesterday.");
-        let rep = vec![Segment { start: 0.0, end: 5.0, text: "然后然后然后然后然后然后然后然后".into(), words: None }];
+        let rep = vec![Segment { speaker: None, start: 0.0, end: 5.0, text: "然后然后然后然后然后然后然后然后".into(), words: None }];
         assert!(clean(rep).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod speaker_tests {
+    use super::*;
+
+    #[test]
+    fn speakers_come_from_vtt_and_podcast_json_and_split_lines() {
+        let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v.host Ann Lee>So what happened\n\n00:00:02.100 --> 00:00:03.000\n<v Bob>We shipped it.";
+        let segs = resegment(parse_cues(vtt));
+        assert_eq!(segs.len(), 2, "{segs:?}");
+        assert_eq!(segs[0].speaker.as_deref(), Some("Ann Lee"));
+        assert_eq!(segs[1].speaker.as_deref(), Some("Bob"));
+        let json = r#"{"segments":[{"startTime":0,"endTime":1,"body":"Hi","speaker":"Host"},{"startTime":1,"endTime":2,"body":"there"}]}"#;
+        let j = parse_podcast_json(json);
+        assert_eq!(j[0].speaker.as_deref(), Some("Host"));
+        assert_eq!(j[1].speaker, None);
     }
 }

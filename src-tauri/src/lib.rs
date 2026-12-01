@@ -796,6 +796,30 @@ fn save_time_map(state: State<'_, AppState>, episode_id: String, map: align::Tim
 }
 
 /// A loopback address for an episode's audio, for when the web view can't load the original (see hlsproxy).
+/// Lines subtitles made from the podcast audio up with the episode's YouTube video (see ops::align_video).
+#[tauri::command]
+async fn align_video(state: State<'_, AppState>, episode_id: String, force: bool) -> Res<ops::Aligned> {
+    guard::guarded(async move {
+        ops::align_video(&state.ctx, &episode_id, force).await.map_err(e)
+    }).await
+}
+
+/// Shares polished YouTube captions with the shared library (see ops::share_polished).
+#[tauri::command]
+async fn share_polished(state: State<'_, AppState>, episode_id: String, model: String) -> Res<String> {
+    guard::guarded(async move {
+        ops::share_polished(&state.ctx, &episode_id, &model).await.map_err(e)
+    }).await
+}
+
+/// An audio-only loopback address for a YouTube video (see ops::youtube_audio_stream).
+#[tauri::command]
+async fn youtube_audio_stream(state: State<'_, AppState>, video_id: String) -> Res<String> {
+    guard::guarded(async move {
+        ops::youtube_audio_stream(&state.ctx, &video_id).await.map_err(e)
+    }).await
+}
+
 /// A loopback HTTP address for a local media file (a cached video): WKWebView plays it with sound, unlike
 /// `asset://` (see hlsproxy::local_file). Only files under the app's playable folders are served.
 #[tauri::command]
@@ -823,8 +847,11 @@ fn list_audio_cache(state: State<'_, AppState>) -> Vec<offline::Saved> {
 }
 
 #[tauri::command(async)]
-fn clear_audio_cache(state: State<'_, AppState>) -> Res<()> {
-    offline::clear_cache(&state.ctx.data).map_err(e)
+fn clear_audio_cache(state: State<'_, AppState>, episode_id: Option<String>) -> Res<()> {
+    match episode_id {
+        Some(id) => offline::remove_cached(&state.ctx.data, &id).map_err(e),
+        None => offline::clear_cache(&state.ctx.data).map_err(e),
+    }
 }
 
 #[tauri::command]
@@ -1505,7 +1532,7 @@ pub fn run() {
             download_model, delete_model, get_blob, set_blob, get_settings, set_settings, set_api_key, has_api_key, llm_chat, translate_texts, shared_transcript, shared_exists, shared_guide, share_guide, asr_elsewhere, log_listen, listening_stats, rescan_models, youtube_subscriptions, youtube_subscriptions_from_cookies, extract_takeout_zip, open_privacy_settings, export_opml, local_agents, probe_agent, agent_models, warm_agent, share_translation, ui_ready, ui_check, refresh_config, youtube_stream, prepare_youtube, youtube_sign_in, youtube_signed_in, youtube_sign_out, network_check, youtube_tracks, use_youtube_track, youtube_channel_feed, qiaomu_detail, official_transcript_doc, preview_show, list_models, tts_speak, cached_show, save_image, learn_clip, save_text, export_anki, set_menu_labels,
             app_update_check, app_update_download, app_update_install,
             shadow_start, shadow_stop, shadow_clear, shadow_ready, shadow_hear, open_mic_settings,
-            download_episode, list_downloads, delete_download, clear_downloads, list_video_cache, cache_video, clear_video_cache, trim_video_cache, align_audio, save_time_map, list_audio_cache, audio_stream, local_media_url, clear_audio_cache, storage_info, open_data_folder, reveal_download, clear_temp, full_notes, tts_synthesize, tts_system_voices, clear_tts_cache, local_tts_status, local_tts_install, local_tts_delete,
+            download_episode, list_downloads, delete_download, clear_downloads, list_video_cache, cache_video, clear_video_cache, trim_video_cache, align_audio, save_time_map, list_audio_cache, audio_stream, local_media_url, youtube_audio_stream, share_polished, align_video, clear_audio_cache, storage_info, open_data_folder, reveal_download, clear_temp, full_notes, tts_synthesize, tts_system_voices, clear_tts_cache, local_tts_status, local_tts_install, local_tts_delete,
             video_clip_env, video_clip_warm, video_clip_prepare, video_clip_analyze, video_clip_render, retranscribe_clip, reveal_file,
             db_data_version, cli_status, cli_install, mcp_targets, mcp_connect, mcp_disconnect,
             sync_status, sync_webdav_test, sync_run,

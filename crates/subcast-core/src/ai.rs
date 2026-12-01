@@ -909,7 +909,7 @@ mod tests {
     #[test]
     fn batches_split_by_lines_chars_and_gaps() {
         let segs = (0..5)
-            .map(|i| Segment { start: i as f64, end: i as f64 + 1.0, text: format!("Line {i}"), words: None })
+            .map(|i| Segment { speaker: None, start: i as f64, end: i as f64 + 1.0, text: format!("Line {i}"), words: None })
             .collect::<Vec<_>>();
         let done = vec![None, Some("完成".into()), None, None, None];
         let bs = batches(&segs, &done, BatchShape { lines: 2, chars: 1000, before: 1, after: 1 });
@@ -934,7 +934,7 @@ mod tests {
 
     #[test]
     fn transcript_for_model_falls_back_to_original_when_over_limit() {
-        let segs = vec![Segment { start: 65.0, end: 70.0, text: "hello world".into(), words: None }];
+        let segs = vec![Segment { speaker: None, start: 65.0, end: 70.0, text: "hello world".into(), words: None }];
         let zh = vec![Some("你好世界".repeat(20))];
         let out = transcript_for_model(&segs, Some(&zh), 30);
         assert!(out.starts_with("[01:05] hello world"));

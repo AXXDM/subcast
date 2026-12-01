@@ -677,7 +677,7 @@ mod tests {
         let tw_only = vec![t("en", false), t("zh-TW", false), t("zh-Hant", false)];
         assert!(official_chinese(&tw_only, "en", "zh-CN").is_none());
         assert_eq!(official_chinese(&tw_only, "en", "zh-TW").unwrap().language, "zh-TW");
-        let seg = |s: f64, e: f64, x: &str| Segment { start: s, end: e, text: x.into(), words: None };
+        let seg = |s: f64, e: f64, x: &str| Segment { speaker: None, start: s, end: e, text: x.into(), words: None };
         let orig = vec![seg(0.0, 4.0, "Hello there."), seg(4.0, 9.0, "How are you?"), seg(9.0, 12.0, "Fine.")];
         let zh = vec![seg(0.2, 2.0, "你好"), seg(2.0, 3.8, "呀。"), seg(4.5, 8.0, "你好吗？")];
         assert_eq!(align(&orig, &zh), vec![Some("你好呀。".into()), Some("你好吗？".into()), None]);
