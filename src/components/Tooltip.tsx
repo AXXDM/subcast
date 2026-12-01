@@ -1,6 +1,6 @@
 // Bespoke frosted-glass tooltip rendered via portal so hover hints appear quickly,
 // never clip inside overflow containers, and match SubCast's visual system.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 interface TipPos {
@@ -25,6 +25,7 @@ export function Tooltip({
   children: ReactNode;
 }) {
   const anchorRef = useRef<HTMLSpanElement>(null);
+  const tipRef = useRef<HTMLSpanElement>(null);
   const timerRef = useRef<number | undefined>(undefined);
   const [pos, setPos] = useState<TipPos | null>(null);
 
@@ -33,6 +34,10 @@ export function Tooltip({
     timerRef.current = undefined;
     setPos(null);
   };
+
+  useEffect(() => {
+    if (disabled) hide();
+  }, [disabled]);
 
   const measureAndShow = () => {
     if (disabled || !label) return;
@@ -45,6 +50,22 @@ export function Tooltip({
     const y = below ? rect.bottom + 7 : rect.top - 7;
     setPos({ x, y, below });
   };
+
+  useLayoutEffect(() => {
+    if (!pos || !tipRef.current || !anchorRef.current) return;
+    const tipRect = tipRef.current.getBoundingClientRect();
+    const anchorRect = anchorRef.current.getBoundingClientRect();
+    const pad = 10;
+    const half = tipRect.width / 2;
+    const clampedX = tipRect.width + pad * 2 >= window.innerWidth
+      ? window.innerWidth / 2
+      : Math.max(pad + half, Math.min(pos.x, window.innerWidth - pad - half));
+    const nextBelow = !pos.below && pos.y - tipRect.height < pad ? true : pos.below;
+    const nextY = nextBelow !== pos.below ? anchorRect.bottom + 7 : pos.y;
+    if (Math.abs(clampedX - pos.x) > 0.5 || nextBelow !== pos.below) {
+      setPos({ x: clampedX, y: nextY, below: nextBelow });
+    }
+  }, [pos]);
 
   const scheduleShow = () => {
     if (disabled || !label) return;
@@ -83,6 +104,7 @@ export function Tooltip({
       {pos &&
         createPortal(
           <span
+            ref={tipRef}
             role="tooltip"
             className={`ui-tip${pos.below ? " below" : ""}`}
             style={{ left: pos.x, top: pos.y }}

@@ -394,24 +394,22 @@ export function MiniPlayer() {
   const [focused, setFocused] = useState(false);
   const [sleepOpen, setSleepOpen] = useState(false);
   const [pinned, setPinned] = useState<boolean>(readMiniPinned);
-  const [{ pos, custom }, setPosState] = useState(readMiniPos);
+  const [posState, setPosState] = useState(readMiniPos);
+  const { pos, custom } = posState;
+  const [dragLivePos, setDragLivePos] = useState<{ left: number; bottom: number } | null>(null);
   const [draggingPos, setDraggingPos] = useState(false);
+  const miniRef = useRef<HTMLDivElement>(null);
   const orbRef = useRef<HTMLButtonElement>(null);
   const collapseTimer = useRef<number | undefined>(undefined);
   const justDragged = useRef(false);
-  const dragSession = useRef<{
-    startX: number;
-    startY: number;
-    orbLeft: number;
-    orbBottom: number;
-    orbW: number;
-    orbH: number;
-    inset: number;
-    side: "left" | "right";
-    moved: boolean;
-  } | null>(null);
+  const dragStartedExpanded = useRef(false);
+  const dragCleanup = useRef<(() => void) | null>(null);
 
-  useEffect(() => () => window.clearTimeout(collapseTimer.current), []);
+  useEffect(() => () => {
+    window.clearTimeout(collapseTimer.current);
+    dragCleanup.current?.();
+    document.body.classList.remove("mini-dragging");
+  }, []);
 
   useEffect(() => {
     const onResize = () => {
@@ -428,11 +426,12 @@ export function MiniPlayer() {
 
   if (!current || (view.kind === "episode" && view.id === current.id) || (current.videoId && floatingId === current.id)) return null;
 
-  const expanded = pinned || hovered || focused || dragRatio != null || sleepOpen;
+  const expanded = pinned || hovered || focused || dragRatio != null || sleepOpen || (draggingPos && dragStartedExpanded.current);
   // On another episode's page with the right panel open, clear the splitter panel unless user placed a custom pos.
   const effectiveEdgeX = !custom && pos.side === "right" && view.kind === "episode" && panelOpen ? panel + 20 : pos.edgeX;
-  const clampedEdgeX = Math.max(12, Math.min(effectiveEdgeX, Math.max(12, window.innerWidth - 72)));
-  const clampedBottomY = Math.max(12, Math.min(pos.bottomY, Math.max(12, window.innerHeight - 72)));
+  const estW = expanded ? Math.min(476, Math.max(44, window.innerWidth - 24)) : 44;
+  const clampedEdgeX = Math.max(12, Math.min(effectiveEdgeX, Math.max(12, window.innerWidth - estW - 12)));
+  const clampedBottomY = Math.max(12, Math.min(pos.bottomY, Math.max(12, window.innerHeight - (expanded ? 64 : 56))));
 
   const togglePinned = () => {
     const next = !pinned;
@@ -452,60 +451,75 @@ export function MiniPlayer() {
   };
 
   const startPosDrag = (e: React.PointerEvent<HTMLElement>) => {
-    if (e.button !== 0 || !orbRef.current) return;
-    e.stopPropagation();
-    const r = orbRef.current.getBoundingClientRect();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    dragSession.current = {
+    if (e.button !== 0 || !miniRef.current) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest(".mini-seek, .mini-skips button, .sleep-pop, .pop-card, [role='dialog'], [role='menu'], input, textarea, select, [contenteditable]")) return;
+    dragCleanup.current?.();
+    const r = miniRef.current.getBoundingClientRect();
+    const MARGIN = 12;
+    const session = {
       startX: e.clientX,
       startY: e.clientY,
-      orbLeft: r.left,
-      orbBottom: window.innerHeight - r.bottom,
-      orbW: r.width || 44,
-      orbH: r.height || 44,
-      inset: expanded ? 7 : 0,
-      side: pos.side,
+      boxLeft: r.left,
+      boxBottom: window.innerHeight - r.bottom,
+      boxW: r.width || 44,
+      boxH: r.height || 44,
+      lastLeft: r.left,
+      lastBottom: window.innerHeight - r.bottom,
       moved: false,
     };
-  };
+    dragStartedExpanded.current = expanded;
 
-  const movePosDrag = (e: React.PointerEvent<HTMLElement>) => {
-    const d = dragSession.current;
-    if (!d) return;
-    const dx = e.clientX - d.startX;
-    const dy = e.clientY - d.startY;
-    if (!d.moved && Math.hypot(dx, dy) < 5) return;
-    if (!d.moved) {
-      d.moved = true;
-      setDraggingPos(true);
-    }
-    const orbLeft = Math.max(12, Math.min(d.orbLeft + dx, Math.max(12, window.innerWidth - d.orbW - 16)));
-    const orbBottom = Math.max(12, Math.min(d.orbBottom - dy, Math.max(12, window.innerHeight - d.orbH - 16)));
-    const edgeX = d.side === "left" ? Math.max(12, orbLeft - d.inset) : Math.max(12, window.innerWidth - (orbLeft + d.orbW + d.inset));
-    setPosState({ pos: { side: d.side, edgeX: Math.round(edgeX), bottomY: Math.round(orbBottom - d.inset) }, custom: true });
-  };
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - session.startX;
+      const dy = ev.clientY - session.startY;
+      if (!session.moved && Math.hypot(dx, dy) < 5) return;
+      if (!session.moved) {
+        session.moved = true;
+        window.getSelection()?.removeAllRanges();
+        setDraggingPos(true);
+        document.body.classList.add("mini-dragging");
+      }
+      ev.preventDefault();
+      const nextLeft = Math.max(MARGIN, Math.min(session.boxLeft + dx, Math.max(MARGIN, window.innerWidth - session.boxW - MARGIN)));
+      const nextBottom = Math.max(MARGIN, Math.min(session.boxBottom - dy, Math.max(MARGIN, window.innerHeight - session.boxH - MARGIN)));
+      session.lastLeft = nextLeft;
+      session.lastBottom = nextBottom;
+      setDragLivePos({ left: Math.round(nextLeft), bottom: Math.round(nextBottom) });
+    };
 
-  const endPosDrag = (e: React.PointerEvent<HTMLElement>) => {
-    const d = dragSession.current;
-    if (!d) return;
-    dragSession.current = null;
-    if (!d.moved) return;
-    justDragged.current = true;
-    window.setTimeout(() => { justDragged.current = false; }, 120);
-    setDraggingPos(false);
-    if (orbRef.current) {
-      const r = orbRef.current.getBoundingClientRect();
-      const centerX = r.left + r.width / 2;
-      const nextSide: "left" | "right" = centerX < window.innerWidth / 2 ? "left" : "right";
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      window.removeEventListener("blur", onEnd);
+      document.body.classList.remove("mini-dragging");
+      if (dragCleanup.current === cleanup) dragCleanup.current = null;
+    };
+
+    const onEnd = () => {
+      cleanup();
+      if (!session.moved) return;
+      justDragged.current = true;
+      window.setTimeout(() => { justDragged.current = false; }, 160);
+      const boxCenterX = session.lastLeft + session.boxW / 2;
+      const nextSide: "left" | "right" = boxCenterX < window.innerWidth / 2 ? "left" : "right";
       const nextEdgeX = nextSide === "left"
-        ? Math.max(12, Math.round(r.left - d.inset))
-        : Math.max(12, Math.round(window.innerWidth - r.right - d.inset));
-      const nextBottomY = Math.max(12, Math.round(window.innerHeight - r.bottom - d.inset));
+        ? Math.max(MARGIN, Math.round(session.lastLeft))
+        : Math.max(MARGIN, Math.round(window.innerWidth - (session.lastLeft + session.boxW)));
+      const nextBottomY = Math.max(MARGIN, Math.round(session.lastBottom));
       const finalPos: MiniPos = { side: nextSide, edgeX: nextEdgeX, bottomY: nextBottomY };
       setPosState({ pos: finalPos, custom: true });
       writeMiniPos(finalPos);
-    }
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+      setDragLivePos(null);
+      setDraggingPos(false);
+    };
+
+    dragCleanup.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+    window.addEventListener("blur", onEnd);
   };
 
   const ratioFrom = (el: HTMLDivElement, clientX: number) => {
@@ -541,15 +555,20 @@ export function MiniPlayer() {
     s.set({ current: null, playing: false, player: null, loadingSince: null });
   };
 
-  const posStyle: React.CSSProperties = {
-    bottom: `${clampedBottomY}px`,
-    ...(pos.side === "left" ? { left: `${clampedEdgeX}px`, right: "auto" } : { right: `${clampedEdgeX}px`, left: "auto" }),
-  };
+  const orbDisabled = !player && !loading && !current.videoId;
+  const posStyle: React.CSSProperties = dragLivePos
+    ? { left: `${dragLivePos.left}px`, right: "auto", bottom: `${dragLivePos.bottom}px` }
+    : {
+        bottom: `${clampedBottomY}px`,
+        ...(pos.side === "left" ? { left: `${clampedEdgeX}px`, right: "auto" } : { right: `${clampedEdgeX}px`, left: "auto" }),
+      };
 
   return (
     <div
+      ref={miniRef}
       className={`mini${expanded ? " expanded" : ""}${playing ? " is-playing" : ""}${pinned ? " is-pinned" : ""}${pos.side === "left" ? " from-left" : ""}${draggingPos ? " is-dragging" : ""}`}
       style={posStyle}
+      onPointerDown={startPosDrag}
       onMouseEnter={() => { window.clearTimeout(collapseTimer.current); setHovered(true); }}
       onMouseLeave={() => {
         window.clearTimeout(collapseTimer.current);
@@ -566,17 +585,22 @@ export function MiniPlayer() {
             <div
               className="mini-grip"
               role="presentation"
-              onPointerDown={startPosDrag}
-              onPointerMove={movePosDrag}
-              onPointerUp={endPosDrag}
-              onPointerCancel={endPosDrag}
               onDoubleClick={resetPos}
             >
               <GripVertical size={13} />
             </div>
           </Tooltip>
           <Tooltip label={t("回到这一集")} side="top" disabled={!expanded || draggingPos}>
-            <div className="mini-meta" role="button" tabIndex={expanded ? 0 : -1} onClick={() => openEpisode(current)} onKeyDown={(e) => e.key === "Enter" && openEpisode(current)}>
+            <div
+              className="mini-meta"
+              role="button"
+              tabIndex={expanded ? 0 : -1}
+              onClick={() => {
+                if (justDragged.current) { justDragged.current = false; return; }
+                openEpisode(current);
+              }}
+              onKeyDown={(e) => e.key === "Enter" && openEpisode(current)}
+            >
               <p className="ep-name"><ZhText text={current.title} /></p>
               <div className="mini-sub">
                 {current.showTitle && current.showId !== "single" && <span className="meta-line clamp1">{showName(current.showTitle)}</span>}
@@ -632,21 +656,18 @@ export function MiniPlayer() {
         </div>
       </div>
 
-      <Tooltip label={loading ? t("正在加载…（点击取消）") : `${playing ? t("暂停") : t("播放")} · ${current.title}`} shortcut={loading ? undefined : "Space"} side="top" disabled={draggingPos}>
+      <Tooltip label={loading ? t("正在加载…（点击取消）") : expanded ? (playing ? t("暂停") : t("播放")) : `${playing ? t("暂停") : t("播放")} · ${current.title}`} shortcut={loading ? undefined : "Space"} side="top" disabled={draggingPos}>
         <button
           ref={orbRef}
           type="button"
-          className={`mini-orb${loading ? " loading" : ""}`}
-          disabled={!player && !loading && !current.videoId}
+          className={`mini-orb${loading ? " loading" : ""}${orbDisabled ? " is-disabled" : ""}`}
+          aria-disabled={orbDisabled || undefined}
           aria-busy={!!loading}
           aria-label={loading ? t("正在加载…（点击取消）") : playing ? t("暂停") : t("播放")}
-          onPointerDown={startPosDrag}
-          onPointerMove={movePosDrag}
-          onPointerUp={endPosDrag}
-          onPointerCancel={endPosDrag}
           onDoubleClick={(e) => { e.stopPropagation(); openEpisode(current); }}
           onClick={() => {
             if (justDragged.current) { justDragged.current = false; return; }
+            if (orbDisabled) return;
             if (current.videoId && !player) openEpisode(current);
             else pressPlay();
           }}
