@@ -626,7 +626,7 @@ async fn youtube_audio_with(
     // format 18 (360p mp4), and finally any audio stream so live/premiere broadcasts never fail on format selection.
     cmd.args([
         "-f",
-        "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp4]/234/233/18/bestaudio/best",
+        "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp4]/234/233/18/bestaudio/best[acodec!=none]",
         "--match-filter",
         "!is_live",
         "-N",
@@ -1440,7 +1440,13 @@ mod scan_tests {
         for src in found {
             let name = src.file_name().unwrap().to_string_lossy().to_string();
             let Some(engine) = engine_of(&name) else { continue };
-            if looks_like_model(&src, engine) { std::os::unix::fs::symlink(&src, models_dir(&data).join(&name)).unwrap(); }
+            if looks_like_model(&src, engine) {
+                let dest = models_dir(&data).join(&name);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&src, &dest).unwrap();
+                #[cfg(windows)]
+                std::fs::hard_link(&src, &dest).or_else(|_| std::os::windows::fs::symlink_file(&src, &dest)).unwrap();
+            }
         }
         let list = list_models(&data);
         let medium = list.iter().find(|m| m.id == "file:ggml-medium.bin").expect("found model listed");
