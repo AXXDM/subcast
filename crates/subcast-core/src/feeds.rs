@@ -49,9 +49,14 @@ fn lookup_feed_apple(feed_url: &str) -> Option<i64> {
 fn normalize_feed_scheme(url: &str) -> String {
     let trimmed = url.trim();
     let lower = trimmed.to_ascii_lowercase();
-    for scheme in ["feed://", "podcast://", "pcast://", "itpc://"] {
+    for scheme in ["feed://", "feeds://", "podcast://", "podcasts://", "pcast://", "itpc://"] {
         if lower.starts_with(scheme) {
-            return format!("https://{}", &trimmed[scheme.len()..]);
+            let rest = trimmed[scheme.len()..].trim();
+            let rest_lower = rest.to_ascii_lowercase();
+            if rest_lower.starts_with("http://") || rest_lower.starts_with("https://") {
+                return rest.to_string();
+            }
+            return format!("https://{rest}");
         }
     }
     trimmed.to_string()
@@ -70,7 +75,7 @@ fn is_xyzfm_blocked(body: &str) -> bool {
     lower.contains("403 forbidden") || body.contains("403 · 无法访问") || body.contains("访问受限") // i18n-ignore (xyzfm HTML 403 block page markers)
 }
 
-fn extract_xyz_pid(s: &str) -> Option<String> {
+pub fn extract_xyz_pid(s: &str) -> Option<String> {
     for pat in [
         r"xiaoyuzhoufm\.com/podcast/([0-9a-fA-F]{24})",
         r"media\.xyzcdn\.net/([0-9a-fA-F]{24})",
@@ -146,6 +151,9 @@ pub async fn resolve(input: &str) -> Result<Source> {
             return Ok(Source::YouTubeVideo(id));
         }
     }
+    if let Some(c) = re(r"/(?:yt-rss|youtube-channel|youtube/channel)/(UC[A-Za-z0-9_-]{22})(?:\.xml)?(?:[/?#]|$)").captures(&url) {
+        return Ok(Source::Feed(channel_feed(&c[1])));
+    }
     if url.contains("youtube.com") {
         if let Some(c) = re(r"[?&]list=([A-Za-z0-9_-]+)").captures(&url) {
             return Ok(Source::Feed(format!("https://www.youtube.com/feeds/videos.xml?playlist_id={}", &c[1])));
@@ -212,11 +220,20 @@ pub async fn resolve(input: &str) -> Result<Source> {
         }
         return Err(anyhow!("这档节目没有公开 RSS（可能是 Apple 独家）"));
     }
+    if let Some(c) = re(r"(?i)xiaoyuzhoufm\.com/podcast/([0-9a-fA-F]{24})").captures(&url) {
+        return Ok(Source::Xiaoyuzhou(format!(
+            "https://www.xiaoyuzhoufm.com/podcast/{}",
+            c[1].to_ascii_lowercase()
+        )));
+    }
     if url.contains("xiaoyuzhoufm.com/podcast/") {
         return Ok(Source::Xiaoyuzhou(url));
     }
     if url.contains("xiaoyuzhoufm.com/episode/") {
         return Ok(Source::XiaoyuzhouEpisode(url));
+    }
+    if let Some(c) = re(r"(?i)ximalaya\.com/album/(\d+)(?:[/?#]|$)").captures(&url) {
+        return Ok(Source::Feed(format!("https://www.ximalaya.com/album/{}.xml", &c[1])));
     }
     // A direct feed is downloaded again by fetch_show. Probing it here made Discover's + wait twice.
     if is_direct_feed(&url) {
@@ -235,12 +252,45 @@ pub async fn resolve(input: &str) -> Result<Source> {
     if looks_like_xml {
         return Ok(Source::Feed(url));
     }
-    if let Some(c) = re(r#"<link[^>]+type="application/(?:rss|atom)\+xml"[^>]*href="([^"]+)""#).captures(&body) {
-        let href = crate::transcript::decode_entities(&c[1]);
-        let abs = reqwest::Url::parse(&url)?.join(&href)?;
-        return Ok(Source::Feed(abs.to_string()));
+    if let Some(src) = discover_source_from_html(&body, &url) {
+        return Ok(src);
     }
     Err(anyhow!("没有识别出订阅源。支持 YouTube 频道/视频、Apple Podcasts、小宇宙和 RSS 链接"))
+}
+
+fn discover_html_feed(html: &str, base_url: &str) -> Option<String> {
+    let base = reqwest::Url::parse(base_url).ok()?;
+    for pat in [
+        r#"(?i)<link[^>]+type=["']application/(?:rss|atom)\+xml["'][^>]*href=["']([^"']+)["']"#,
+        r#"(?i)<link[^>]+href=["']([^"']+)["'][^>]*type=["']application/(?:rss|atom)\+xml["']"#,
+    ] {
+        if let Some(c) = re(pat).captures(html) {
+            let href = crate::transcript::decode_entities(&c[1]);
+            if let Ok(abs) = base.join(href.trim()) {
+                return Some(abs.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn discover_source_from_html(html: &str, base_url: &str) -> Option<Source> {
+    if let Some(feed) = discover_html_feed(html, base_url) {
+        return Some(Source::Feed(feed));
+    }
+    if let Some(c) = re(r"(?i)xiaoyuzhoufm\.com/podcast/([0-9a-fA-F]{24})").captures(html) {
+        return Some(Source::Xiaoyuzhou(format!(
+            "https://www.xiaoyuzhoufm.com/podcast/{}",
+            c[1].to_ascii_lowercase()
+        )));
+    }
+    if let Some(c) = re(r#"(?i)podcasts\.apple\.com/[^\s"'<>]+/id(\d+)"#).captures(html) {
+        return Some(Source::Feed(format!("https://podcasts.apple.com/podcast/id{}", &c[1])));
+    }
+    if let Some(c) = re(r"youtube\.com/channel/(UC[A-Za-z0-9_-]{22})").captures(html) {
+        return Some(Source::Feed(channel_feed(&c[1])));
+    }
+    None
 }
 
 /// True when `url` is the feed itself (RSS/Atom), not an HTML page that merely links one.
@@ -885,6 +935,48 @@ pub async fn xiaoyuzhou_episode(url: &str) -> Result<Episode> {
     Ok(ep)
 }
 
+const PODCAST_CLIENT_UA: &str = "AppleCoreMedia/1.0.0.21A342 (iPhone; U; CPU OS 17_0 like Mac OS X)";
+
+async fn get_text_with_ua(url: &str, ua: &str) -> Result<String> {
+    let res = net::client()
+        .get(url)
+        .header(reqwest::header::USER_AGENT, ua)
+        .send()
+        .await
+        .map_err(net::describe)?;
+    if !res.status().is_success() {
+        return Err(anyhow!("请求失败（{}）：{}", res.status().as_u16(), url));
+    }
+    Ok(res.text().await?)
+}
+
+async fn fetch_feed_text(feed_url: &str) -> Result<String> {
+    let first = net::get_text(feed_url).await;
+    if first.is_ok() {
+        return first;
+    }
+    let mut candidates = vec![(feed_url.to_string(), first)];
+    if feed_url.to_ascii_lowercase().starts_with("http://") {
+        let https_url = format!("https://{}", &feed_url[7..]);
+        let second = net::get_text(&https_url).await;
+        if second.is_ok() {
+            return second;
+        }
+        candidates.push((https_url, second));
+    }
+    for (url, res) in &candidates {
+        if let Err(err) = res {
+            let msg = err.to_string();
+            if !is_xyzfm_feed(url) && (msg.contains("403") || msg.contains("406")) {
+                if let Ok(xml) = get_text_with_ua(url, PODCAST_CLIENT_UA).await {
+                    return Ok(xml);
+                }
+            }
+        }
+    }
+    candidates.into_iter().next().unwrap().1
+}
+
 pub async fn fetch_show(feed_url: &str, kind: &str) -> Result<(Show, Vec<Episode>)> {
     if kind == "xiaoyuzhou" {
         return xiaoyuzhou_show(feed_url).await;
@@ -892,7 +984,7 @@ pub async fn fetch_show(feed_url: &str, kind: &str) -> Result<(Show, Vec<Episode
     if feed_url.contains("podcasts.apple.com/") && re(r"/id\d+").is_match(feed_url) {
         return apple_podcast_show(feed_url).await;
     }
-    let res = match net::get_text(feed_url).await {
+    let res = match fetch_feed_text(feed_url).await {
         Ok(xml) => {
             if is_xyzfm_blocked(&xml) {
                 if let Some(aid) = lookup_feed_apple(feed_url) {
@@ -1006,7 +1098,13 @@ async fn inline_youtube_avatar(url: &str) -> Option<String> {
 /// The channel's own picture, as a data URL the webview can show. None keeps the video thumbnail already on the show.
 pub async fn youtube_channel_avatar(feed_url: &str) -> Option<String> {
     let id = youtube_channel_id_from_feed(feed_url)?;
-    let html = net::get_text(&format!("https://www.youtube.com/channel/{id}")).await.ok()?;
+    let html = tokio::time::timeout(
+        Duration::from_secs(4),
+        net::get_text(&format!("https://www.youtube.com/channel/{id}")),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let url = og_image(&html)?;
     inline_youtube_avatar(&url).await
 }
@@ -1139,9 +1237,129 @@ async fn search_apple(term: &str, country: &str) -> Result<Vec<SearchResult>> {
         .collect())
 }
 
+pub fn normalize_show_title(s: &str) -> String {
+    let replaced = s
+        .trim()
+        .replace(['\u{201C}', '\u{201D}', '\u{2018}', '\u{2019}', '「', '」', '《', '》'], "\"")
+        .replace(['｜', '|'], "|")
+        .replace(['：', ':'], ":")
+        .replace(['—', '–'], "-")
+        .replace('＆', "&");
+    let trimmed = replaced.trim().trim_matches(|c: char| c == '"' || c == '\'');
+    trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+pub async fn find_show_by_exact_title(title: &str) -> Result<Option<String>> {
+    let target = normalize_show_title(title);
+    if target.is_empty() {
+        return Ok(None);
+    }
+    let q = urlencoding::encode(title.trim());
+    let fetch_country = |country: &str| {
+        let url = format!("https://itunes.apple.com/search?media=podcast&entity=podcast&limit=10&country={country}&term={q}");
+        async move {
+            let res = net::client()
+                .get(url)
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await?;
+            res.json::<serde_json::Value>().await
+        }
+    };
+    let (cn, us) = tokio::join!(fetch_country("CN"), fetch_country("US"));
+    let mut first_err: Option<anyhow::Error> = None;
+    for res in [cn, us] {
+        match res {
+            Ok(v) => {
+                for r in v["results"].as_array().into_iter().flatten() {
+                    let Some(cname) = r["collectionName"].as_str() else { continue };
+                    if normalize_show_title(cname) != target {
+                        continue;
+                    }
+                    let cid = r["collectionId"].as_i64();
+                    let raw_feed = r["feedUrl"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                    match (raw_feed, cid) {
+                        (Some(f), Some(id)) if is_xyzfm_feed(f) => {
+                            return Ok(Some(format!("https://podcasts.apple.com/podcast/id{id}")));
+                        }
+                        (Some(f), Some(id)) => {
+                            let clean = normalize_feed_scheme(f);
+                            remember_feed_apple(&clean, id);
+                            return Ok(Some(clean));
+                        }
+                        (Some(f), None) => return Ok(Some(normalize_feed_scheme(f))),
+                        (None, Some(id)) => {
+                            return Ok(Some(format!("https://podcasts.apple.com/podcast/id{id}")));
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+            Err(e) if first_err.is_none() => first_err = Some(e.into()),
+            Err(_) => {}
+        }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn resolves_youtube_proxy_and_ximalaya_and_xiaoyuzhou_urls() {
+        let yt_id = "UCLA_DiR1FfKNvjuUpBHmylQ";
+        let expected_yt = channel_feed(yt_id);
+        for url in [
+            "https://proxy.example.com/yt-rss/UCLA_DiR1FfKNvjuUpBHmylQ",
+            "https://proxy.example.com/youtube-channel/UCLA_DiR1FfKNvjuUpBHmylQ.xml",
+            "https://rsshub.example.com/youtube/channel/UCLA_DiR1FfKNvjuUpBHmylQ?limit=20",
+        ] {
+            let Source::Feed(got) = resolve(url).await.unwrap() else { panic!("expected feed for {url}"); };
+            assert_eq!(got, expected_yt);
+        }
+        let Source::Feed(xm) = resolve("https://www.ximalaya.com/album/74194808").await.unwrap() else {
+            panic!("expected ximalaya feed");
+        };
+        assert_eq!(xm, "https://www.ximalaya.com/album/74194808.xml");
+
+        let Source::Xiaoyuzhou(xyz) = resolve("http://xiaoyuzhoufm.com/podcast/626B46EA9CBBF0451CF5A962?utm=share").await.unwrap() else {
+            panic!("expected xiaoyuzhou source");
+        };
+        assert_eq!(xyz, "https://www.xiaoyuzhoufm.com/podcast/626b46ea9cbbf0451cf5a962");
+    }
+
+    #[test]
+    fn reversed_link_and_embedded_html_discovery() {
+        let html_fwd = r#"<link rel="alternate" type="application/rss+xml" href="/feed.xml?a=1&amp;b=2">"#;
+        assert_eq!(
+            discover_html_feed(html_fwd, "https://pod.example.com/show/").as_deref(),
+            Some("https://pod.example.com/feed.xml?a=1&b=2")
+        );
+        let html_rev = r#"<link href='https://pod.example.com/atom.xml' type='application/atom+xml' rel='alternate'>"#;
+        assert_eq!(
+            discover_html_feed(html_rev, "https://pod.example.com/").as_deref(),
+            Some("https://pod.example.com/atom.xml")
+        );
+        let html_xyz = r#"<a href="https://www.xiaoyuzhoufm.com/podcast/626b46ea9cbbf0451cf5a962">小宇宙</a>"#;
+        let Some(Source::Xiaoyuzhou(u)) = discover_source_from_html(html_xyz, "https://pod.example.com/") else {
+            panic!("expected xiaoyuzhou fallback");
+        };
+        assert_eq!(u, "https://www.xiaoyuzhoufm.com/podcast/626b46ea9cbbf0451cf5a962");
+    }
+
+    #[test]
+    fn normalize_show_title_handles_punctuation_quotes_and_spaces() {
+        assert_eq!(normalize_show_title("  「张小珺Jùn｜商业访谈录」 "), "张小珺jùn|商业访谈录");
+        assert_eq!(normalize_show_title("“Lex   Fridman：Podcast”"), "lex fridman:podcast");
+        assert_eq!(normalize_show_title("  No   Priors｜AI "), "no priors|ai");
+    }
     #[test]
     fn rss_with_transcript() {
         let xml = r#"<?xml version="1.0"?><rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><title>Show</title><itunes:image href="https://x/c.jpg"/>

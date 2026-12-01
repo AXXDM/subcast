@@ -3,34 +3,215 @@
 // "订阅" for everything picked; shows already subscribed are skipped. Nothing starts checked: an account can
 // follow hundreds of channels, so the list has a filter and the user picks what they want.
 import { useEffect, useRef, useState } from "react";
-import { Check, FileUp, Loader2, Search, Youtube } from "lucide-react";
+import { AlertTriangle, Check, FileUp, Loader2, RotateCw, Search, Youtube } from "lucide-react";
 import { TextField } from "./TextField";
 import { invoke } from "@tauri-apps/api/core";
-import { api, errorText, needsBrowserAccess, rawErrorText } from "../lib/api";
+import { api, errorText, needsBrowserAccess, rawErrorText, type SearchResult } from "../lib/api";
 import { BrowserAccess, browserName } from "./BrowserAccess";
 import { useStore } from "../store";
 import { t, IS_MAC } from "../lib/i18n";
 import { scheduleAutoSync } from "../lib/sync";
-import { sameFeed } from "../lib/picks";
+import { findSubscribedShow, sameFeed, xiaoyuzhouPodcastId, youtubeChannelId } from "../lib/picks";
 import { useNameMatch } from "../lib/zh";
 
-export interface ImportItem { input: string; title: string; thumb?: string; source: "youtube" | "opml" | "csv" | "newpipe" | "freetube" }
+export interface ImportItem {
+  input: string;
+  title: string;
+  htmlUrl?: string;
+  thumb?: string;
+  source: "youtube" | "opml" | "csv" | "newpipe" | "freetube";
+}
+
+interface FailedImport {
+  item: ImportItem;
+  reason: string;
+  rawReason: string;
+  resolved?: boolean;
+}
+
+interface AltSearchState {
+  loading?: boolean;
+  error?: string;
+  results?: SearchResult[];
+  subscribing?: string;
+  subscribed?: string;
+}
 
 const ytChannel = (id: string) => `https://www.youtube.com/channel/${id}`;
+const xyzShow = (pid: string) => `https://www.xiaoyuzhoufm.com/podcast/${pid}`;
+const sleep = (ms: number) => new Promise<void>((r) => window.setTimeout(r, ms));
+
+const OVERSEAS_HOSTS_RE =
+  /(?:youtube\.com|fireside\.fm|anchor\.fm|megaphone\.fm|firstory\.me|typlog\.io|substack\.com|simplecast\.com|libsyn\.com|buzzsprout\.com)/i;
+
+function decodeEntities(raw: string): string {
+  return raw
+    .replace(/&#(\d+);/g, (m, d) => {
+      const code = Number(d);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : m;
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (m, h) => {
+      const code = parseInt(h, 16);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : m;
+    })
+    .replace(/&quot;/g, "\"")
+    .replace(/&apos;|&#0?39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&");
+}
+
+function sanitizeOpmlXml(raw: string): string {
+  return raw.replace(
+    /&(?!(?:amp|lt|gt|quot|apos|nbsp|#\d+|#x[0-9a-fA-F]+);)/g,
+    "&amp;",
+  );
+}
+
+function normalizeScheme(raw: string): string {
+  const trimmed = raw.trim();
+  const m = trimmed.match(/^(?:feeds?|itpc|pcast|podcasts?):\/\/(.*)$/i);
+  if (!m) return trimmed;
+  const rest = m[1].trim();
+  if (/^https?:\/\//i.test(rest)) return rest;
+  return `https://${rest}`;
+}
+
+function extractYoutubeId(url: string): string | undefined {
+  return (
+    youtubeChannelId(url) ??
+    url.match(/[?&]channel_id=(UC[A-Za-z0-9_-]{22})(?:[&#]|$)/i)?.[1] ??
+    url.match(/\/(?:yt-rss|youtube-channel|youtube\/channel)\/(UC[A-Za-z0-9_-]{22})(?:\.xml)?(?:[/?#]|$)/i)?.[1] ??
+    url.match(/youtube\.com\/channel\/(UC[A-Za-z0-9_-]{22})(?:[/?#]|$)/i)?.[1]
+  );
+}
+
+function canonicalizeOpmlUrl(rawXml: string, rawHtml: string): { input: string; htmlUrl?: string } | null {
+  const xml = rawXml ? normalizeScheme(rawXml) : "";
+  const html = rawHtml ? normalizeScheme(rawHtml) : "";
+  const primary = xml || html;
+  if (!primary) return null;
+
+  const xyzPid = xiaoyuzhouPodcastId(xml) ?? xiaoyuzhouPodcastId(html);
+  const ytId = extractYoutubeId(xml) ?? extractYoutubeId(html);
+  const xmMatch = primary.match(/ximalaya\.com\/album\/(\d+)(?:\.xml)?(?:[/?#]|$)/i);
+
+  let input = primary;
+  if (xyzPid) {
+    input = xyzShow(xyzPid);
+  } else if (ytId) {
+    input = ytChannel(ytId);
+  } else if (xmMatch) {
+    input = `https://www.ximalaya.com/album/${xmMatch[1]}.xml`;
+  }
+
+  const htmlUrl = html && html !== input ? html : undefined;
+  return { input, htmlUrl };
+}
+
+function attrMapFromElement(el: Element): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (let i = 0; i < el.attributes.length; i++) {
+    const a = el.attributes[i];
+    map[a.name.toLowerCase()] = decodeEntities(a.value).trim();
+  }
+  return map;
+}
+
+function extractOutlinesFromOpml(text: string): Record<string, string>[] {
+  const parser = new DOMParser();
+  const xmlDoc = parser.parseFromString(text, "text/xml");
+  if (!xmlDoc.querySelector("parsererror")) {
+    const nodes = [...xmlDoc.querySelectorAll("outline")];
+    if (nodes.length) return nodes.map(attrMapFromElement);
+  }
+  const sanitized = sanitizeOpmlXml(text);
+  const retryDoc = parser.parseFromString(sanitized, "text/xml");
+  if (!retryDoc.querySelector("parsererror")) {
+    const nodes = [...retryDoc.querySelectorAll("outline")];
+    if (nodes.length) return nodes.map(attrMapFromElement);
+  }
+  const htmlDoc = parser.parseFromString(text, "text/html");
+  const htmlNodes = [...htmlDoc.querySelectorAll("outline")];
+  if (htmlNodes.length) return htmlNodes.map(attrMapFromElement);
+
+  const out: Record<string, string>[] = [];
+  const tagRe = /<outline\b([^>]*?)>/gi;
+  const attrRe = /([a-zA-Z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  for (const m of text.matchAll(tagRe)) {
+    const map: Record<string, string> = {};
+    for (const a of m[1].matchAll(attrRe)) {
+      map[a[1].toLowerCase()] = decodeEntities(a[2] ?? a[3] ?? "").trim();
+    }
+    out.push(map);
+  }
+  return out;
+}
+
+function hostOf(input: string): string {
+  try {
+    const u = input.includes("://") ? input : `https://${input}`;
+    return new URL(u).hostname.toLowerCase();
+  } catch {
+    return "_unknown";
+  }
+}
+
+function isTransientError(msg: string): boolean {
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes("429") ||
+    lower.includes("502") ||
+    lower.includes("503") ||
+    lower.includes("timeout") ||
+    lower.includes("timed out") ||
+    lower.includes("network") ||
+    lower.includes("econnreset") ||
+    lower.includes("connection") ||
+    msg.includes("超时") || // i18n-ignore (matches backend error text)
+    msg.includes("网络") || // i18n-ignore (matches backend error text)
+    msg.includes("连接") // i18n-ignore (matches backend error text)
+  );
+}
+
+function isTimeoutReason(reason: string): boolean {
+  const lower = reason.toLowerCase();
+  return (
+    lower.includes("timeout") ||
+    lower.includes("timed out") ||
+    reason.includes("超时") || // i18n-ignore (matches backend error text)
+    reason.includes("网络") || // i18n-ignore (matches backend error text)
+    reason.includes("连接") // i18n-ignore (matches backend error text)
+  );
+}
 
 /** Every subscription a file holds, whatever app wrote it. */
 export function parseImport(name: string, text: string): ImportItem[] {
   const out: ImportItem[] = [];
-  const push = (x: ImportItem) => { if (x.input && !out.some((o) => o.input === x.input)) out.push(x); };
-  const trimmed = text.trim();
-  if (trimmed.startsWith("<")) {
+  const push = (x: ImportItem) => {
+    if (x.input && !out.some((o) => sameFeed(o.input, x.input))) out.push(x);
+  };
+  const trimmed = text.replace(/^\uFEFF/, "").trim();
+  if (trimmed.startsWith("<") || /<opml[\s>]|<outline[\s>]/i.test(trimmed)) {
     // OPML: Xiaoyuzhou, Pocket Casts, Overcast, Apple Podcasts (macOS), Invidious…
-    const doc = new DOMParser().parseFromString(trimmed, "text/xml");
-    doc.querySelectorAll("outline[xmlUrl], outline[xmlurl]").forEach((o) => {
-      const url = o.getAttribute("xmlUrl") ?? o.getAttribute("xmlurl") ?? "";
-      const id = url.match(/channel_id=(UC[\w-]{22})/)?.[1];
-      push({ input: id ? ytChannel(id) : url, title: o.getAttribute("title") || o.getAttribute("text") || url, source: "opml" });
-    });
+    for (const attrs of extractOutlinesFromOpml(trimmed)) {
+      const kind = (attrs.type ?? "").toLowerCase();
+      const rawXml =
+        attrs.xmlurl ||
+        attrs.rssurl ||
+        attrs.feedurl ||
+        (kind === "rss" || kind === "atom" ? attrs.url ?? "" : "");
+      const rawHtml = attrs.htmlurl ?? "";
+      const resolved = canonicalizeOpmlUrl(rawXml, rawHtml);
+      if (!resolved) continue;
+      push({
+        input: resolved.input,
+        htmlUrl: resolved.htmlUrl,
+        title: attrs.title || attrs.text || resolved.input,
+        source: "opml",
+      });
+    }
     return out;
   }
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
@@ -72,7 +253,9 @@ export function ImportPanel({ onDone }: { onDone?: () => void }) {
   const [busy, setBusy] = useState<Browser | "file" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [denied, setDenied] = useState(false);
-  const [progress, setProgress] = useState<{ done: number; total: number; failed: number } | null>(null);
+  const [progress, setProgress] = useState<{ done: number; total: number; ok: number } | null>(null);
+  const [failures, setFailures] = useState<FailedImport[]>([]);
+  const [altSearch, setAltSearch] = useState<Record<string, AltSearchState>>({});
   const [browser, setBrowser] = useState<Browser>("chrome");
   const [query, setQuery] = useState("");
   const matches = useNameMatch();
@@ -82,38 +265,258 @@ export function ImportPanel({ onDone }: { onDone?: () => void }) {
   const offer = (list: ImportItem[]) => {
     setItems(list);
     setPicked(new Set());
+    setFailures([]);
+    setAltSearch({});
     setQuery("");
     if (!list.length) setError(t("文件里没有找到订阅"));
   };
   const fromBrowser = async () => {
-    setBusy(browser); setError(null); setDenied(false); setItems(null);
+    setBusy(browser); setError(null); setDenied(false); setItems(null); setFailures([]);
     try {
       const ch = await invoke<{ id: string; title: string; thumbnail: string }[]>("youtube_subscriptions", { browser });
       offer(ch.map((c) => ({ input: ytChannel(c.id), title: c.title, thumb: c.thumbnail, source: "youtube" })));
     } catch (e) { if (needsBrowserAccess(rawErrorText(e))) setDenied(true); else setError(errorText(e)); } finally { setBusy(null); }
   };
   const fromFile = async (f: File) => {
-    setBusy("file"); setError(null); setItems(null);
+    setBusy("file"); setError(null); setItems(null); setFailures([]);
     try { offer(parseImport(f.name, await f.text())); } catch (e) { setError(errorText(e)); } finally { setBusy(null); }
   };
-  const go = async () => {
-    const list = (items ?? []).filter((x) => picked.has(x.input));
-    let done = 0, failed = 0;
-    setProgress({ done, total: list.length, failed });
-    const queue = [...list];
-    await Promise.all(Array.from({ length: 3 }, async () => {
-      for (let x = queue.shift(); x; x = queue.shift()) {
-        try { await api.addSubscription(x.input); } catch { failed++; }
-        done++; setProgress({ done, total: list.length, failed });
+
+  const runImportBatch = async (list: ImportItem[], fromRetry = false) => {
+    if (!list.length) return;
+    let done = 0;
+    let ok = 0;
+    const nextFailures: FailedImport[] = [];
+    setProgress({ done: 0, total: list.length, ok: 0 });
+
+    const pending = [...list];
+    const hostInFlight = new Set<string>();
+    const takeNext = (): ImportItem | undefined => {
+      const idx = pending.findIndex((item) => !hostInFlight.has(hostOf(item.input)));
+      if (idx < 0) return undefined;
+      return pending.splice(idx, 1)[0];
+    };
+
+    const workers = Array.from({ length: Math.min(4, list.length) }, async () => {
+      while (pending.length > 0) {
+        const x = takeNext();
+        if (!x) {
+          await sleep(120);
+          continue;
+        }
+        const host = hostOf(x.input);
+        hostInFlight.add(host);
+        let succeeded = false;
+        try {
+          try {
+            await api.addSubscription(x.input, { htmlUrl: x.htmlUrl, title: x.title });
+          } catch (err) {
+            if (isTransientError(rawErrorText(err))) {
+              await sleep(1200);
+              await api.addSubscription(x.input, { htmlUrl: x.htmlUrl, title: x.title });
+            } else {
+              throw err;
+            }
+          }
+          succeeded = true;
+          ok++;
+        } catch (err) {
+          nextFailures.push({ item: x, reason: errorText(err), rawReason: rawErrorText(err) });
+        } finally {
+          if (host.includes("ximalaya.com") || host.includes("xiaoyuzhoufm.com")) {
+            await sleep(200);
+          }
+          hostInFlight.delete(host);
+          done++;
+          if (succeeded && (ok === 1 || done % 4 === 0)) {
+            void useStore.getState().reloadShows();
+          }
+          setProgress({ done, total: list.length, ok });
+        }
       }
-    }));
+    });
+
+    await Promise.all(workers);
     await useStore.getState().reloadShows();
-    if (done - failed > 0) scheduleAutoSync();
-    useStore.getState().notify(failed ? t("已导入 {n} 个，{f} 个没有成功", { n: done - failed, f: failed }) : t("已导入 {n} 个订阅", { n: done }));
-    setProgress(null); setItems(null);
+    if (ok > 0) scheduleAutoSync();
+    setProgress(null);
+
+    if (!nextFailures.length) {
+      setFailures([]);
+      setItems(null);
+      useStore.getState().notify(t("已导入 {n} 个订阅", { n: ok }));
+      onDone?.();
+      return;
+    }
+
+    if (fromRetry) {
+      setFailures((prev) => {
+        const failedMap = new Map(nextFailures.map((f) => [f.item.input, f]));
+        return prev
+          .filter((f) => f.resolved || failedMap.has(f.item.input))
+          .map((f) => failedMap.get(f.item.input) ?? f);
+      });
+    } else {
+      setFailures(nextFailures);
+      setItems(null);
+    }
+    if (ok > 0) {
+      useStore.getState().notify(t("已导入 {n} 个，{f} 个没有成功", { n: ok, f: nextFailures.length }));
+    }
+  };
+
+  const go = () => runImportBatch((items ?? []).filter((x) => picked.has(x.input)));
+
+  const retryFailed = () => {
+    const list = failures.filter((f) => !f.resolved).map((f) => f.item);
+    void runImportBatch(list, true);
+  };
+
+  const searchAlternative = async (item: ImportItem) => {
+    const key = item.input;
+    setAltSearch((prev) => ({ ...prev, [key]: { loading: true } }));
+    try {
+      const results = (await api.searchPodcasts(item.title)).slice(0, 3);
+      setAltSearch((prev) => ({ ...prev, [key]: { results } }));
+    } catch (e) {
+      setAltSearch((prev) => ({ ...prev, [key]: { error: errorText(e) } }));
+    }
+  };
+
+  const subscribeAlternative = async (failedItem: ImportItem, candidate: SearchResult) => {
+    const key = failedItem.input;
+    setAltSearch((prev) => ({
+      ...prev,
+      [key]: { ...prev[key], subscribing: candidate.feedUrl, error: undefined },
+    }));
+    try {
+      await api.addSubscription(candidate.feedUrl, { title: candidate.title });
+      await useStore.getState().reloadShows();
+      scheduleAutoSync();
+      setAltSearch((prev) => ({
+        ...prev,
+        [key]: { ...prev[key], subscribing: undefined, subscribed: candidate.feedUrl },
+      }));
+      setFailures((prev) =>
+        prev.map((f) => (f.item.input === key ? { ...f, resolved: true } : f)),
+      );
+      useStore.getState().notify(t("已订阅「{name}」", { name: candidate.title }));
+    } catch (e) {
+      setAltSearch((prev) => ({
+        ...prev,
+        [key]: { ...prev[key], subscribing: undefined, error: errorText(e) },
+      }));
+    }
+  };
+
+  const finishFailures = () => {
+    setFailures([]);
+    setAltSearch({});
+    setItems(null);
     onDone?.();
   };
+
   useEffect(() => { setError(null); setDenied(false); }, [browser]);
+
+  if (failures.length > 0) {
+    const unresolved = failures.filter((f) => !f.resolved);
+    const overseasTimeouts = unresolved.filter(
+      (f) => OVERSEAS_HOSTS_RE.test(f.item.input) && isTimeoutReason(f.rawReason),
+    ).length;
+    return (
+      <div className="import">
+        <div className="import-list-head">
+          <p className="small muted">
+            {unresolved.length
+              ? t("{n} 个订阅导入失败，可以重试或搜索替代源", { n: unresolved.length })
+              : t("所有失败项已处理")}
+          </p>
+        </div>
+        {overseasTimeouts >= 2 && (
+          <div className="import-proxy-tip small">
+            <AlertTriangle size={14} />
+            <span>{t("多个海外播客请求超时，请检查代理设置后重试，或点右侧「搜替代源」寻找镜像源。")}</span>
+          </div>
+        )}
+        <div className="import-list">
+          {failures.map(({ item, reason, resolved }) => {
+            const alt = altSearch[item.input];
+            return (
+              <div key={item.input} className={`import-fail-block ${resolved ? "resolved" : ""}`}>
+                <div className="import-fail-row">
+                  <div className="import-fail-info">
+                    <span className="clamp1">{item.title}</span>
+                    <span className="small muted clamp1">
+                      {resolved ? t("已通过替代源订阅") : reason}
+                    </span>
+                  </div>
+                  {resolved ? (
+                    <span className="sub-done"><Check size={12} /> {t("已订阅")}</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn sm ghost"
+                      disabled={progress != null || alt?.loading}
+                      onClick={() => void searchAlternative(item)}
+                    >
+                      {alt?.loading ? <Loader2 size={12} className="spin" /> : <Search size={12} />}
+                      {" "}{t("搜替代源")}
+                    </button>
+                  )}
+                </div>
+                {alt?.error && <p className="error-text small import-alt-msg">{alt.error}</p>}
+                {alt?.results && !alt.results.length && (
+                  <p className="muted small import-alt-msg">{t("没有找到替代源")}</p>
+                )}
+                {alt?.results && alt.results.length > 0 && (
+                  <div className="import-alt-list">
+                    {alt.results.map((cand) => {
+                      const already = findSubscribedShow(cand, shows) != null || alt.subscribed === cand.feedUrl;
+                      const busyCand = alt.subscribing === cand.feedUrl;
+                      return (
+                        <div key={cand.feedUrl} className="import-alt-item">
+                          {cand.cover ? <img src={cand.cover} alt="" loading="lazy" /> : <span className="import-ph">{cand.title.slice(0, 1)}</span>}
+                          <div className="import-alt-meta">
+                            <span className="clamp1 small">{cand.title}</span>
+                            {cand.author && <span className="clamp1 small muted">{cand.author}</span>}
+                          </div>
+                          <button
+                            type="button"
+                            className={`btn sm ${already ? "ghost" : "primary"}`}
+                            disabled={already || busyCand || !!alt.subscribing}
+                            onClick={() => void subscribeAlternative(item, cand)}
+                          >
+                            {busyCand ? <Loader2 size={12} className="spin" /> : already ? <Check size={12} /> : null}
+                            {" "}{already ? t("已订阅") : t("订阅")}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        <div className="modal-foot">
+          {progress && (
+            <span className="small muted">
+              <Loader2 size={13} className="spin" /> {t("正在导入 {done} / {total}（成功 {ok}）", { done: progress.done, total: progress.total, ok: progress.ok })}
+            </span>
+          )}
+          <div className="spacer" />
+          <button type="button" className="btn ghost" onClick={finishFailures} disabled={progress != null}>
+            {t("完成")}
+          </button>
+          {unresolved.length > 0 && (
+            <button type="button" className="btn primary" onClick={retryFailed} disabled={progress != null}>
+              <RotateCw size={13} /> {t("重试失败的 {n} 个", { n: unresolved.length })}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   if (items?.length) {
     const fresh = items.filter((x) => !has(x.input));
@@ -155,7 +558,7 @@ export function ImportPanel({ onDone }: { onDone?: () => void }) {
           {!shown.length && <p className="muted small list-empty">{t("没有名字里带「{q}」的", { q: query.trim() })}</p>}
         </div>
         <div className="modal-foot">
-          {progress ? <span className="small muted"><Loader2 size={13} className="spin" /> {t("正在订阅 {done} / {total}", { done: progress.done, total: progress.total })}</span>
+          {progress ? <span className="small muted"><Loader2 size={13} className="spin" /> {t("正在导入 {done} / {total}（成功 {ok}）", { done: progress.done, total: progress.total, ok: progress.ok })}</span>
             : !picked.size && <span className="small muted">{(items.every((x) => x.source === "youtube") ? t("勾选想订阅的频道") : t("勾选想订阅的节目"))}</span>}
           <div className="spacer" />
           <button className="btn ghost" onClick={() => setItems(null)} disabled={progress != null}>{t("返回")}</button>

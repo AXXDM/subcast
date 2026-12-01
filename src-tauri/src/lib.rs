@@ -95,9 +95,21 @@ async fn youtube_channel_feed(state: State<'_, AppState>, video_id: String) -> R
 }
 
 #[tauri::command]
-async fn add_subscription(state: State<'_, AppState>, input: String) -> Res<ops::Added> {
+async fn add_subscription(
+    state: State<'_, AppState>,
+    input: String,
+    html_url: Option<String>,
+    title: Option<String>,
+) -> Res<ops::Added> {
     guard::guarded(async move {
-        ops::add_subscription(&state.ctx, &input).await.map_err(e)
+        ops::add_subscription_with_fallback(
+            &state.ctx,
+            &input,
+            html_url.as_deref(),
+            title.as_deref(),
+        )
+        .await
+        .map_err(e)
     }).await
 }
 

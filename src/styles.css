@@ -1632,6 +1632,18 @@ body.tape-seek .seek::-webkit-slider-thumb { border-radius: 3px; width: 12px; he
 .manage-meta { font-size: 11.5px; color: var(--muted); }
 .manage-names .clamp1 { flex: none; }
 .import-row input[type="checkbox"] { flex: none; accent-color: var(--accent); }
+.import-proxy-tip { display: flex; align-items: flex-start; gap: 8px; padding: 9px 12px; border: 1px solid color-mix(in srgb, var(--warn) 40%, var(--line)); border-radius: 10px; background: color-mix(in srgb, var(--warn) 10%, transparent); color: var(--text); line-height: 1.5; }
+.import-proxy-tip svg { flex: none; margin-top: 2px; color: var(--warn); }
+.import-fail-block { display: flex; flex-direction: column; gap: 8px; padding: 9px 10px; border-bottom: 1px solid var(--line); }
+.import-fail-block:last-child { border-bottom: 0; }
+.import-fail-block.resolved { opacity: 0.72; }
+.import-fail-row { display: flex; align-items: center; gap: 10px; }
+.import-fail-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 13.5px; }
+.import-alt-msg { margin: 0; padding-left: 2px; }
+.import-alt-list { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px; border-radius: 8px; background: var(--soft); }
+.import-alt-item { display: flex; align-items: center; gap: 8px; }
+.import-alt-item img, .import-alt-item .import-ph { flex: none; width: 26px; height: 26px; border-radius: 50%; object-fit: cover; background: var(--line); display: grid; place-items: center; font-size: 11px; }
+.import-alt-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .side-head-actions { display: inline-flex; align-items: center; gap: 2px; }
 .sidebar.rail .side-manage { display: none; }
 /* Full screen: the control strip sits on the dark gradient, not on a card. */

@@ -323,15 +323,15 @@ pub async fn with_channel_avatar(mut show: Show, existing: Option<String>) -> Sh
         return show;
     }
     if let Ok(Some(avatar)) =
-        tokio::time::timeout(std::time::Duration::from_secs(8), feeds::youtube_channel_avatar(&show.feed_url)).await
+        tokio::time::timeout(std::time::Duration::from_secs(4), feeds::youtube_channel_avatar(&show.feed_url)).await
     {
         show.cover = Some(avatar);
     }
     show
 }
 
-pub async fn add_subscription(ctx: &CoreCtx, input: &str) -> Result<Added> {
-    match fetch_input(ctx, input).await? {
+async fn persist_fetched(ctx: &CoreCtx, fetched: Fetched) -> Result<Added> {
+    match fetched {
         Fetched::Single(ep) => Ok(Added { show: None, episode: Some(ep) }),
         Fetched::Show(mut show, mut eps) => {
             let mut existing_cover = None;
@@ -354,6 +354,68 @@ pub async fn add_subscription(ctx: &CoreCtx, input: &str) -> Result<Added> {
             Ok(Added { show: Some(show), episode: None })
         }
     }
+}
+
+pub async fn add_subscription_with_fallback(
+    ctx: &CoreCtx,
+    input: &str,
+    html_url: Option<&str>,
+    title: Option<&str>,
+) -> Result<Added> {
+    // L1/L2 primary fetch (20s timeout)
+    let primary_res = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        fetch_input(ctx, input),
+    )
+    .await;
+    let (primary_err, primary_timed_out) = match primary_res {
+        Ok(Ok(fetched)) => return persist_fetched(ctx, fetched).await,
+        Ok(Err(e)) => (e, false),
+        Err(_) => (anyhow!("请求超时，请检查网络或稍后重试"), true),
+    };
+
+    // L3 htmlUrl fallback (15s timeout, if distinct from input)
+    if let Some(html) = html_url.map(str::trim).filter(|s| !s.is_empty() && *s != input.trim()) {
+        if let Ok(Ok(fetched)) = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            fetch_input(ctx, html),
+        )
+        .await
+        {
+            return persist_fetched(ctx, fetched).await;
+        }
+    }
+
+    // L4 exact show title lookup fallback (10s lookup + 15s fetch)
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(Ok(Some(alt_url))) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            feeds::find_show_by_exact_title(t),
+        )
+        .await
+        {
+            if alt_url.trim() != input.trim() {
+                if let Ok(Ok(fetched)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    fetch_input(ctx, &alt_url),
+                )
+                .await
+                {
+                    return persist_fetched(ctx, fetched).await;
+                }
+            }
+        }
+    }
+
+    if primary_timed_out {
+        Err(anyhow!("请求超时，请检查网络或稍后重试"))
+    } else {
+        Err(primary_err)
+    }
+}
+
+pub async fn add_subscription(ctx: &CoreCtx, input: &str) -> Result<Added> {
+    add_subscription_with_fallback(ctx, input, None, None).await
 }
 
 pub fn known_show_id(input: &str) -> Option<String> {
