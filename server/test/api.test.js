@@ -375,7 +375,7 @@ describe('transport', () => {
       });
       assert.equal(r.status, 204, origin);
       assert.equal(r.headers['access-control-allow-origin'], origin);
-      assert.equal(r.headers['access-control-allow-methods'], 'GET, POST');
+      assert.equal(r.headers['access-control-allow-methods'], 'GET, POST, PUT, DELETE');
       assert.match(r.headers['access-control-allow-headers'], /Content-Type/);
       assert.match(r.headers['access-control-allow-headers'], /Content-Encoding/);
       assert.match(r.headers.vary, /Origin/);
@@ -600,7 +600,7 @@ describe('schema migration', () => {
     const store = new Store(dir);
     const cols = store.db.prepare('PRAGMA table_info(versions)').all().map((c) => c.name);
     for (const c of ['audio_bytes', 'audio_etag', 'audio_secs', 'fp_algo', 'fp']) assert.ok(cols.includes(c), c);
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 3);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 4);
     store.close();
     const reopened = new Store(dir);
     reopened.close();
@@ -637,7 +637,7 @@ describe('schema migration', () => {
     old.close();
 
     const store = new Store(dir);
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 3);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 4);
     assert.equal(store.guide(['yt:migV2ToV301'], 'zh-CN'), null);
     assert.equal(store.guide(['yt:migV2ToV301'], 'zh-TW').lang, 'zh-TW');
     assert.equal(store.lookup(['yt:migV2ToV301'], 'zh-CN'), null);

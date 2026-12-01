@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync, gunzipSync } from 'node:zlib';
@@ -77,6 +77,23 @@ CREATE TABLE IF NOT EXISTS guides (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sync_spaces (
+  space_id TEXT PRIMARY KEY,
+  auth_hash TEXT NOT NULL,
+  snapshot BLOB,
+  snapshot_size INTEGER NOT NULL DEFAULT 0,
+  total_bytes INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_episodes (
+  space_id TEXT NOT NULL REFERENCES sync_spaces(space_id) ON DELETE CASCADE,
+  ep_id TEXT NOT NULL,
+  payload BLOB NOT NULL,
+  size INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (space_id, ep_id)
+) WITHOUT ROWID;
 `;
 
 // Schema changes after the first release: MIGRATIONS[n] takes a database from user_version n to n + 1.
@@ -87,8 +104,25 @@ const MIGRATIONS = {
       ALTER TABLE versions ADD COLUMN fp_algo TEXT;
       ALTER TABLE versions ADD COLUMN fp BLOB;`,
   2: migrateV2ToV3,
+  3: `CREATE TABLE IF NOT EXISTS sync_spaces (
+        space_id TEXT PRIMARY KEY,
+        auth_hash TEXT NOT NULL,
+        snapshot BLOB,
+        snapshot_size INTEGER NOT NULL DEFAULT 0,
+        total_bytes INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sync_episodes (
+        space_id TEXT NOT NULL REFERENCES sync_spaces(space_id) ON DELETE CASCADE,
+        ep_id TEXT NOT NULL,
+        payload BLOB NOT NULL,
+        size INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (space_id, ep_id)
+      ) WITHOUT ROWID;`,
 };
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 const isZhLang = (l) => l === 'zh-CN' || l === 'zh-TW';
 
@@ -180,6 +214,13 @@ function loadSalt(dataDir) {
 const newId = () => randomBytes(9).toString('base64url');
 const gz = (str) => gzipSync(str, { level: 6 });
 const unz = (blob) => gunzipSync(blob).toString('utf8');
+const hashSyncToken = (token) => createHash('sha256').update(String(token)).digest('hex');
+
+function sameHash(a, b) {
+  const ba = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
 
 function toMeta(row) {
   return {
@@ -288,6 +329,14 @@ export class Store {
         (SELECT COUNT(*) FROM reports) AS reports, (SELECT COUNT(*) FROM confirmations) AS confirmations,
         (SELECT COUNT(*) FROM versions WHERE created_at > ?) AS versions24h`),
       bySource: p('SELECT source, COUNT(*) AS n FROM versions GROUP BY source ORDER BY n DESC'),
+      getSyncSpace: p('SELECT space_id, auth_hash, snapshot, snapshot_size, total_bytes, updated_at FROM sync_spaces WHERE space_id = ?'),
+      createSyncSpace: p('INSERT INTO sync_spaces (space_id, auth_hash, snapshot, snapshot_size, total_bytes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'),
+      updateSyncSnapshot: p('UPDATE sync_spaces SET snapshot = ?, snapshot_size = ?, total_bytes = ?, updated_at = ? WHERE space_id = ?'),
+      getSyncEpisode: p('SELECT payload, size, updated_at FROM sync_episodes WHERE space_id = ? AND ep_id = ?'),
+      upsertSyncEpisode: p(`INSERT INTO sync_episodes (space_id, ep_id, payload, size, updated_at) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(space_id, ep_id) DO UPDATE SET payload = excluded.payload, size = excluded.size, updated_at = excluded.updated_at`),
+      updateSyncTotal: p('UPDATE sync_spaces SET total_bytes = ?, updated_at = ? WHERE space_id = ?'),
+      deleteSyncSpace: p('DELETE FROM sync_spaces WHERE space_id = ?'),
     };
   }
 
@@ -577,6 +626,94 @@ export class Store {
     }
     s.dbBytes = bytes;
     return s;
+  }
+
+  getSyncSnapshot(spaceId, authToken) {
+    const row = this.q.getSyncSpace.get(spaceId);
+    if (!row) return null;
+    if (!sameHash(row.auth_hash, hashSyncToken(authToken))) {
+      throw new HttpError(401, 'unauthorized', 'invalid sync token');
+    }
+    if (!row.snapshot) return null;
+    return { payload: Buffer.from(row.snapshot), updatedAt: row.updated_at };
+  }
+
+  putSyncSnapshot(spaceId, authToken, payload, maxSpaceBytes) {
+    const authHash = hashSyncToken(authToken);
+    const size = payload.length;
+    const now = Date.now();
+    return this.tx(() => {
+      const row = this.q.getSyncSpace.get(spaceId);
+      if (!row) {
+        if (size > maxSpaceBytes) {
+          throw new HttpError(413, 'quota_exceeded', 'sync space quota exceeded');
+        }
+        this.q.createSyncSpace.run(spaceId, authHash, payload, size, size, now, now);
+        return { ok: true, bytes: size, updatedAt: now };
+      }
+      if (!sameHash(row.auth_hash, authHash)) {
+        throw new HttpError(401, 'unauthorized', 'invalid sync token');
+      }
+      const nextTotal = Math.max(0, row.total_bytes - row.snapshot_size) + size;
+      if (nextTotal > maxSpaceBytes) {
+        throw new HttpError(413, 'quota_exceeded', 'sync space quota exceeded');
+      }
+      this.q.updateSyncSnapshot.run(payload, size, nextTotal, now, spaceId);
+      return { ok: true, bytes: size, updatedAt: now };
+    });
+  }
+
+  getSyncEpisode(spaceId, authToken, epId) {
+    const row = this.q.getSyncSpace.get(spaceId);
+    if (!row) return null;
+    if (!sameHash(row.auth_hash, hashSyncToken(authToken))) {
+      throw new HttpError(401, 'unauthorized', 'invalid sync token');
+    }
+    const ep = this.q.getSyncEpisode.get(spaceId, epId);
+    if (!ep) return null;
+    return { payload: Buffer.from(ep.payload), updatedAt: ep.updated_at };
+  }
+
+  putSyncEpisode(spaceId, authToken, epId, payload, maxSpaceBytes) {
+    const authHash = hashSyncToken(authToken);
+    const size = payload.length;
+    const now = Date.now();
+    return this.tx(() => {
+      const row = this.q.getSyncSpace.get(spaceId);
+      if (!row) {
+        if (size > maxSpaceBytes) {
+          throw new HttpError(413, 'quota_exceeded', 'sync space quota exceeded');
+        }
+        this.q.createSyncSpace.run(spaceId, authHash, null, 0, size, now, now);
+        this.q.upsertSyncEpisode.run(spaceId, epId, payload, size, now);
+        return { ok: true, bytes: size, updatedAt: now };
+      }
+      if (!sameHash(row.auth_hash, authHash)) {
+        throw new HttpError(401, 'unauthorized', 'invalid sync token');
+      }
+      const prev = this.q.getSyncEpisode.get(spaceId, epId);
+      const prevSize = prev ? prev.size : 0;
+      const nextTotal = Math.max(0, row.total_bytes - prevSize) + size;
+      if (nextTotal > maxSpaceBytes) {
+        throw new HttpError(413, 'quota_exceeded', 'sync space quota exceeded');
+      }
+      this.q.upsertSyncEpisode.run(spaceId, epId, payload, size, now);
+      this.q.updateSyncTotal.run(nextTotal, now, spaceId);
+      return { ok: true, bytes: size, updatedAt: now };
+    });
+  }
+
+  deleteSyncSpace(spaceId, authToken) {
+    const authHash = hashSyncToken(authToken);
+    return this.tx(() => {
+      const row = this.q.getSyncSpace.get(spaceId);
+      if (!row) return { ok: true, deleted: false };
+      if (!sameHash(row.auth_hash, authHash)) {
+        throw new HttpError(401, 'unauthorized', 'invalid sync token');
+      }
+      this.q.deleteSyncSpace.run(spaceId);
+      return { ok: true, deleted: true };
+    });
   }
 
   close() {

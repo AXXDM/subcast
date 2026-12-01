@@ -15,6 +15,16 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.3.20",
+    date: "2026-12-01",
+    items: [
+      { kind: "new", text: tk("剪映/Capwise 式停靠剪辑时间轴与高光加工台升级：支持按 S 成对切段、0.5 秒叠化/闪黑/轻滑转场、本机与云端重识别、口水词清理与批量替换、字幕大小与拖拽调位置") },
+      { kind: "new", text: tk("零注册端到端加密云端同步与二维码跨设备配对，支持订阅、进度、精读与生词本加密同步") },
+      { kind: "improve", text: tk("英语跟读模式体验全面升级，支持智能/自定义 2–60 秒定时停顿、打分模式无倒计时反复重录，并在设置中新增独立「语音识别」页") },
+      { kind: "fix", text: tk("修复纯中文/单语字幕暖金高亮失效、YouTube 风控字幕一键恢复与音频兜底、YouTube 订阅导入四层兜底，以及云端识别优先 DeepSeek 等多项问题") },
+    ],
+  },
+  {
     version: "0.3.18",
     date: "2026-11-30",
     items: [

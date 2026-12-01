@@ -180,13 +180,21 @@ fn initial_thinking_ctrl(base_url: &str, model: &str, mode: &str) -> ThinkingCtr
         || m.contains("glm")
     {
         ThinkingCtrl::ThinkingDisabled
-    } else if b.contains("dashscope") || b.contains("siliconflow") || m.contains("qwen") {
+    } else if b.contains("dashscope") || b.contains("siliconflow") || m.contains("qwen") || m.contains("hunyuan") || b.contains("hunyuan") {
         ThinkingCtrl::EnableThinkingFalse
     } else if b.contains("deepseek.com") && m == "deepseek-chat" {
         ThinkingCtrl::None
     } else {
         ThinkingCtrl::EffortNone
     }
+}
+
+fn is_reasoning_exhausted_error(msg: &str) -> bool {
+    let l = msg.to_lowercase();
+    msg.contains("思考") // i18n-ignore
+        || l.contains("spent on reasoning")
+        || l.contains("cut at its length")
+        || (l.contains("empty reply") && l.contains("reasoning"))
 }
 
 fn step_down_budget(budget: &mut u32, omit_max_tokens: &mut bool, anthropic: bool) -> bool {
@@ -246,7 +254,7 @@ pub async fn chat_with_thinking(
     };
     let mut omit_max_tokens = false;
 
-    for attempt in 0..2 {
+    for attempt in 0..3 {
         let mut tries = 0;
         let res = loop {
             tries += 1;
@@ -378,6 +386,7 @@ pub async fn chat_with_thinking(
         let mut think = ThinkFilter::default();
         let (mut thought, mut cut, mut streamed) = (false, false, false);
         let mut raw = String::new();
+        let mut stream_err: Option<anyhow::Error> = None;
         while let Some(chunk) = stream.next().await {
             if cancel.load(Ordering::Relaxed) {
                 return Err(anyhow!("已停止"));
@@ -410,15 +419,21 @@ pub async fn chat_with_thinking(
                     match v["type"].as_str() {
                         Some("content_block_delta") => v["delta"]["text"].as_str().map(String::from),
                         Some("error") => {
-                            return Err(anyhow!(
-                                "模型服务出错：{}",
-                                v["error"]["message"].as_str().unwrap_or("未知错误")
-                            ))
+                            let em = v["error"]["message"].as_str().unwrap_or("未知错误");
+                            if is_reasoning_exhausted_error(em) && attempt < 2 && !cancel.load(Ordering::Relaxed) {
+                                stream_err = Some(anyhow!("模型服务出错：{}", em));
+                                break;
+                            }
+                            return Err(anyhow!("模型服务出错：{}", em));
                         }
                         _ => None,
                     }
                 } else {
                     if let Some(e) = v["error"]["message"].as_str() {
+                        if is_reasoning_exhausted_error(e) && attempt < 2 && !cancel.load(Ordering::Relaxed) {
+                            stream_err = Some(anyhow!("模型服务出错：{e}"));
+                            break;
+                        }
                         return Err(anyhow!("模型服务出错：{e}"));
                     }
                     let d = &v["choices"][0]["delta"];
@@ -439,39 +454,49 @@ pub async fn chat_with_thinking(
                     on_delta(&piece);
                 }
             }
+            if stream_err.is_some() { break; }
         }
         // Not a stream after all: one JSON body (OpenAI-style message or Anthropic content blocks).
-        if !streamed {
+        if stream_err.is_none() && !streamed {
             let rest = lines.rest();
             let v: Value = serde_json::from_str(format!("{raw}{rest}").trim()).unwrap_or(Value::Null);
             if let Some(e) = v["error"]["message"].as_str() {
-                return Err(anyhow!("模型服务出错：{e}"));
-            }
-            let msg = &v["choices"][0]["message"];
-            if msg["reasoning_content"].is_string() || msg["reasoning"].is_string() {
-                thought = true;
-            }
-            if v["choices"][0]["finish_reason"].as_str() == Some("length")
-                || v["stop_reason"].as_str() == Some("max_tokens")
-            {
-                cut = true;
-            }
-            let text = text_of(&msg["content"])
-                .or_else(|| text_of(&v["content"]))
-                .unwrap_or_default();
-            let text = think.feed(&text);
-            if !text.is_empty() {
-                on_delta(&text);
-                full.push_str(&text);
+                if is_reasoning_exhausted_error(e) && attempt < 2 && !cancel.load(Ordering::Relaxed) {
+                    stream_err = Some(anyhow!("模型服务出错：{e}"));
+                } else {
+                    return Err(anyhow!("模型服务出错：{e}"));
+                }
+            } else {
+                let msg = &v["choices"][0]["message"];
+                if msg["reasoning_content"].is_string() || msg["reasoning"].is_string() {
+                    thought = true;
+                }
+                if v["choices"][0]["finish_reason"].as_str() == Some("length")
+                    || v["stop_reason"].as_str() == Some("max_tokens")
+                {
+                    cut = true;
+                }
+                let text = text_of(&msg["content"])
+                    .or_else(|| text_of(&v["content"]))
+                    .unwrap_or_default();
+                let text = think.feed(&text);
+                if !text.is_empty() {
+                    on_delta(&text);
+                    full.push_str(&text);
+                }
             }
         }
 
-        match finish(full, thought || think.saw, cut) {
+        let outcome = match stream_err {
+            Some(err) => Err(err),
+            None => finish(full, thought || think.saw, cut),
+        };
+        match outcome {
             Ok(out) => return Ok(out),
             Err(err)
-                if attempt == 0
+                if attempt < 2
                     && !cancel.load(Ordering::Relaxed)
-                    && err.to_string().contains("思考") => // i18n-ignore
+                    && is_reasoning_exhausted_error(&err.to_string()) =>
             {
                 if !omit_max_tokens && budget < 65_536 {
                     budget = 65_536;
@@ -479,6 +504,13 @@ pub async fn chat_with_thinking(
                 }
                 if !anthropic && !omit_max_tokens {
                     omit_max_tokens = true;
+                    if thinking_mode != "high" && thinking_ctrl == ThinkingCtrl::None {
+                        thinking_ctrl = ThinkingCtrl::EffortLow;
+                    }
+                    continue;
+                }
+                if !anthropic && thinking_mode != "high" && thinking_ctrl != ThinkingCtrl::EffortLow {
+                    thinking_ctrl = ThinkingCtrl::EffortLow;
                     continue;
                 }
                 return Err(err);
@@ -592,8 +624,11 @@ mod think_off_tests {
     fn thinking_ctrl_and_budget_step_down() {
         assert_eq!(initial_thinking_ctrl("https://ark.cn-beijing.volces.com/api/v3", "doubao-seed-1-6", "off"), ThinkingCtrl::ThinkingDisabled);
         assert_eq!(initial_thinking_ctrl("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-max", "off"), ThinkingCtrl::EnableThinkingFalse);
+        assert_eq!(initial_thinking_ctrl("http://127.0.0.1:3425/v1", "hunyuan-4", "off"), ThinkingCtrl::EnableThinkingFalse);
         assert_eq!(initial_thinking_ctrl("https://api.openai.com/v1", "gpt-5", "off"), ThinkingCtrl::EffortNone);
         assert_eq!(initial_thinking_ctrl("https://api.openai.com/v1", "gpt-5", "high"), ThinkingCtrl::None);
+        assert!(is_reasoning_exhausted_error("混元: an empty reply (the model answered nothing; try again) — cut at its length, the whole output spent on reasoning (the request's limit was 8000 tokens)"));
+        assert!(!is_reasoning_exhausted_error("API Key invalid"));
 
         let mut b = 65_536;
         let mut omit = false;

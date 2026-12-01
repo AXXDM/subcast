@@ -12,11 +12,14 @@ export function DefaultButton({ id, isDefault }: { id: string; isDefault: boolea
   const chatProvider = useStore((s) => s.settings.chatProvider);
   const translateProvider = useStore((s) => s.settings.translateProvider);
   const mode = useStore((s) => s.settings.translateMode);
-  const split = mode === "google" || chatProvider !== translateProvider;
+  const guideProvider = useStore((s) => s.settings.guideProvider);
+  const guideModel = useStore((s) => s.settings.guideModel);
+  const translateModel = useStore((s) => s.settings.translateModel);
+  const split = mode === "google" || chatProvider !== translateProvider || Boolean(guideProvider || guideModel || translateModel);
   const isChat = chatProvider === id;
   const isTrans = translateProvider === id && mode !== "google";
-  const isBoth = isChat && isTrans;
-  const setAll = () => void saveSettings({ translateProvider: id, chatProvider: id, chatModel: "", modelChosen: true, ...(mode === "google" ? { translateMode: "auto" } : {}) });
+  const isBoth = isChat && isTrans && !guideProvider && !guideModel && !translateModel;
+  const setAll = () => void saveSettings({ translateProvider: id, translateModel: "", guideProvider: "", guideModel: "", chatProvider: id, chatModel: "", modelChosen: true, ...(mode === "google" ? { translateMode: "auto" } : {}) });
   if (isBoth || (!split && isDefault)) {
     return <p className="default-on small"><Check size={13} /> {t("当前默认模型")}</p>;
   }

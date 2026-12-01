@@ -40,6 +40,7 @@ import { addNote, useNotes } from "../lib/notes";
 import { useQuotes } from "../lib/quotes";
 import { episodePlatformLinks } from "../lib/sourceLinks";
 import { Controls, playSoon } from "./Players";
+import { ClipTimelineDrawer } from "./ClipTimelineDrawer";
 import { VideoSlot } from "./VideoDock";
 import { bytes, cancelDownload, downloadEpisode, isSaved, removeDownload, useOffline } from "../lib/offline";
 import { showLinks } from "../lib/showLinks";
@@ -1017,6 +1018,7 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
           {isCurrent ? <div className="controls-slot" ref={controlsRef}><Controls video={showVideo} chapters={chapters} /></div> : (
             <button className="btn primary" onClick={() => { load(ep); playSoon(ep.id); }}><Play size={14} /> {t("播放这一集")}</button>
           )}
+          {isCurrent && showVideo && <ClipTimelineDrawer ep={ep} />}
           {below && <section className="ep-transcript" aria-label={t("字幕")}><TranscriptPanel ep={ep} /></section>}
           {ytPromo && ytChannel && <YtVideoStrip channel={ytChannel} name={showName(epShow?.title ?? "")} cover={epShow?.cover} />}
           {notes && <Notes ep={ep} text={notes} defaultOpen />}

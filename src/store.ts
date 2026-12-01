@@ -360,8 +360,17 @@ window.addEventListener("blur", flushSettings);
 document.addEventListener("visibilitychange", flushSettings);
 window.addEventListener("beforeunload", flushSettings);
 
-export function providerFor(settings: Settings, use: "chat" | "translate") {
-  if (use === "translate") return settings.providers[settings.translateProvider];
+export function providerFor(settings: Settings, use: "chat" | "guide" | "translate") {
+  if (use === "translate") {
+    const p = settings.providers[settings.translateProvider];
+    return p && settings.translateModel ? { ...p, model: settings.translateModel } : p;
+  }
+  if (use === "guide") {
+    const gid = settings.guideProvider || settings.chatProvider;
+    const p = settings.providers[gid];
+    const m = settings.guideModel || (!settings.guideProvider ? settings.chatModel : "");
+    return p && m ? { ...p, model: m } : p;
+  }
   const p = settings.providers[settings.chatProvider];
   return p && settings.chatModel ? { ...p, model: settings.chatModel } : p;
 }

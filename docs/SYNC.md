@@ -24,6 +24,21 @@ SubCast/
 - **Directory creation**: Walk each path segment with `MKCOL`; treat `200/201/204/301/302/405` as success and verify `409` via `PROPFIND` (`Depth: 0`).
 - **Atomic writes**: `PUT <file>.tmp.<UUID>`, then `MOVE` with `Destination` + `Overwrite: T`; if `MOVE` is rejected by a reverse proxy, fall back to direct `PUT` and best-effort `DELETE` of `.tmp`.
 
+### 3. SubCast Cloud Sync (Zero-Registration E2EE + QR Pairing)
+- **Sync key (`syncCode`)**: 20 random bytes (160-bit entropy) encoded with RFC-4648 Base32 as `SC1-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` and stored in the OS keychain (`ai.qiaomu.subcast`, account `sync.cloud`).
+- **QR / deep-link pairing URI**: `subcast://sync?k=<syncCode>` (with optional `&u=<encodedBaseUrl>` when using a self-hosted relay instead of `https://subcast.qiaomu.ai`). Scanning on iOS/Android or pasting into desktop joins the same space immediately.
+- **Key derivation (SHA-256 domain separation over raw 20-byte secret `K`)**:
+  - `spaceId = hex(SHA256("subcast:sync:v1:space:" || K))[0..32]`
+  - `authToken = hex(SHA256("subcast:sync:v1:auth:" || K))` (sent via `Authorization: Bearer <authToken>`; server stores only `SHA256(authToken)`).
+  - `encKey = SHA256("subcast:sync:v1:enc:" || K)` (never leaves the device).
+- **Wire encryption**: Each object (`subcast-sync.json` or `episodes/<episode_id>.json`) is gzip-compressed and encrypted client-side with `AES-256-GCM`:
+  - Wire format: `0x01 (1 byte) || nonce (12 bytes) || ciphertext || tag (16 bytes)`.
+  - Associated Data (AAD): `subcast:sync:v1:<spaceId>:snapshot` for the root snapshot, `subcast:sync:v1:<spaceId>:ep:<episode_id>` for each episode bundle.
+- **Relay endpoints (`/api/v1/sync/`)**:
+  - `GET/PUT /api/v1/sync/:spaceId/snapshot` (`application/octet-stream`)
+  - `GET/PUT /api/v1/sync/:spaceId/episodes/:epId` (`application/octet-stream`)
+  - `DELETE /api/v1/sync/:spaceId` (deletes space + cascades all episode bundles)
+
 ---
 
 ## JSON Schema (`version: 2`, backward-compatible with `version: 1`)

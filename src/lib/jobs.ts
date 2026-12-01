@@ -104,8 +104,8 @@ export function needsTranslation(t: Transcript) {
   return !isChinese(t.language, t.segments.slice(0, 5).map((s) => s.text).join(""));
 }
 
-/** Whether the user's own model is ready for translation; otherwise free Google translation is used. */
-export async function llmReady(use: "chat" | "translate"): Promise<boolean> {
+/** Whether the user's own model is ready for the given use; for translation, falls back to free Google translation. */
+export async function llmReady(use: "chat" | "guide" | "translate"): Promise<boolean> {
   const settings = useStore.getState().settings;
   if (use === "translate" && settings.translateMode === "google") return false;
   const p = providerFor(settings, use);
@@ -116,12 +116,17 @@ export async function llmReady(use: "chat" | "translate"): Promise<boolean> {
 
 /** How many requests at once, by provider. Adaptive: halved on a rate limit, grown back after a run of successes. */
 function concurrency(p?: Provider | null): { start: number; max: number } {
-  if (!p) return { start: 3, max: 6 };
-  if (p.group === "local") return { start: 1, max: 1 };
-  if (p.protocol === "cli") return { start: 2, max: 2 };
-  if (p.protocol === "anthropic") return { start: 2, max: 4 };
-  if (/deepseek/i.test(p.id + p.baseUrl)) return { start: 4, max: 6 };
-  return { start: 3, max: 6 };
+  if (!p) return { start: 4, max: 8 };
+  if (p.group === "local" && p.id !== "magpie") return { start: 2, max: 2 };
+  if (p.protocol === "cli") return { start: 2, max: 3 };
+  if (p.protocol === "anthropic") return { start: 3, max: 6 };
+  if (
+    p.id === "magpie"
+    || /deepseek|siliconflow|openrouter|openai|generativelanguage/i.test(p.id + p.baseUrl)
+  ) {
+    return { start: 5, max: 8 };
+  }
+  return { start: 4, max: 8 };
 }
 
 const RATE_LIMIT = /太频繁|429|rate.?limit|overload|繁忙|busy/i;
@@ -255,7 +260,7 @@ export async function translateEpisode(
         failed += b.ids.filter((id) => !got.has(id) && (tries.get(id) ?? 0) >= 3).length;
       }
       limited = 0;
-      if (++streak >= 20 && limit < limits.max) { limit++; streak = 0; }
+      if (++streak >= 10 && limit < limits.max) { limit++; streak = 0; }
     } catch (err) {
       if (signal.aborted) return;
       lastError = rawErrorText(err);

@@ -170,11 +170,15 @@ async fn youtube_info_with_fallback(ctx: &CoreCtx, video_id: &str, need_tracks: 
         Ok(info) if !need_tracks || !info.tracks.is_empty() => Ok(info),
         Ok(info) => {
             if let Some(ytdlp) = asr::find_ytdlp(&ctx.data) {
-                if let Ok(yt_info) = asr::youtube_video_info(&ytdlp, video_id).await {
-                    if !yt_info.tracks.is_empty() || (info.channel_id.is_none() && yt_info.channel_id.is_some()) {
+                match asr::youtube_video_info(&ytdlp, video_id).await {
+                    Ok(yt_info) if !yt_info.tracks.is_empty() || (info.channel_id.is_none() && yt_info.channel_id.is_some()) => {
                         return Ok(yt_info);
                     }
+                    Err(yt_err) if info.playability_error.is_some() => return Err(yt_err),
+                    _ => {}
                 }
+            } else if let Some(msg) = info.playability_error {
+                return Err(anyhow!("{msg}"));
             }
             Ok(info)
         }
@@ -467,6 +471,86 @@ pub fn keep_preview(ctx: &CoreCtx, show: Show, eps: Vec<Episode>) -> Result<Prev
     let _ = db::set_blob(&conn, &show.id, "fetched-at", &now.to_string());
     let episodes = db::list_episodes(&conn, Some(&show.id), 300)?;
     Ok(Preview { show, episodes, fetched_at: now })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadMoreResult {
+    pub added: usize,
+    pub total: usize,
+    pub has_more: bool,
+}
+
+pub async fn load_more_episodes(ctx: &CoreCtx, show_id: &str, count: usize) -> Result<LoadMoreResult> {
+    let show = db::get_show(&ctx.db.lock(), show_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    if !show.feed_url.contains("youtube.com/feeds/videos.xml") {
+        return Err(anyhow!("仅支持为 YouTube 订阅加载更早的历史节目"));
+    }
+    let parsed = reqwest::Url::parse(&show.feed_url)?;
+    let mut playlist_id = None;
+    let mut channel_id = None;
+    for (k, v) in parsed.query_pairs() {
+        if k == "playlist_id" && !v.trim().is_empty() { playlist_id = Some(v.into_owned()); }
+        else if k == "channel_id" && !v.trim().is_empty() { channel_id = Some(v.into_owned()); }
+    }
+    let mut targets: Vec<String> = Vec::new();
+    if let Some(pid) = playlist_id {
+        targets.push(format!("https://www.youtube.com/playlist?list={pid}"));
+        if let Some(rest) = pid.strip_prefix("UULF") {
+            targets.push(format!("https://www.youtube.com/channel/UC{rest}/videos"));
+        }
+    } else if let Some(cid) = channel_id {
+        if let Some(rest) = cid.strip_prefix("UC") {
+            targets.push(format!("https://www.youtube.com/playlist?list=UULF{rest}"));
+        }
+        targets.push(format!("https://www.youtube.com/channel/{cid}/videos"));
+    } else {
+        return Err(anyhow!("无法从订阅地址识别 YouTube 频道"));
+    }
+    let ytdlp = asr::ytdlp(&ctx.data).await?;
+    let existing = db::list_episodes(&ctx.db.lock(), Some(show_id), 2000)?;
+    let known: std::collections::HashSet<String> = existing.iter().filter_map(|e| e.video_id.clone()).collect();
+    let step = count.clamp(15, 100);
+    let start = existing.len().saturating_sub(5).max(1);
+    let end = existing.len() + step;
+    let mut fetched: Option<(Vec<asr::FlatVideo>, bool)> = None;
+    let mut last_err = None;
+    for target in &targets {
+        match asr::youtube_channel_episodes(&ytdlp, target, start, end).await {
+            Ok((items, has_more)) if !items.is_empty() || !has_more => {
+                fetched = Some((items, has_more));
+                break;
+            }
+            Ok(res) => { fetched = Some(res); }
+            Err(e) => { last_err = Some(e); }
+        }
+    }
+    let (items, has_more) = match fetched {
+        Some(v) => v,
+        None => return Err(last_err.unwrap_or_else(|| anyhow!("无法获取历史节目"))),
+    };
+    let mut seen = known;
+    let new_eps: Vec<Episode> = items.into_iter().filter_map(|v| {
+        if !seen.insert(v.video_id.clone()) { return None; }
+        let guid = v.video_id.clone();
+        Some(Episode {
+            id: short_hash(&format!("{show_id}:{guid}"), 20),
+            show_id: show_id.to_string(),
+            guid,
+            title: v.title,
+            published: v.published,
+            duration: v.duration,
+            video_id: Some(v.video_id.clone()),
+            link: Some(format!("https://www.youtube.com/watch?v={}", v.video_id)),
+            cover: v.cover,
+            ..Default::default()
+        })
+    }).collect();
+    let added = new_eps.len();
+    if added > 0 {
+        db::upsert_episodes(&mut ctx.db.lock(), &new_eps)?;
+    }
+    Ok(LoadMoreResult { added, total: existing.len() + added, has_more })
 }
 
 pub async fn refresh_show(ctx: &CoreCtx, id: &str) -> Result<Show> {
@@ -906,6 +990,7 @@ pub async fn video_clip_prepare(
     start: f64,
     end: f64,
     ranges: Option<Vec<(f64, f64)>>,
+    transition: Option<&str>,
     sink: &dyn ProgressSink,
 ) -> Result<videoclip::PreparedClip> {
     let cancel = ctx.job(job_id);
@@ -919,7 +1004,7 @@ pub async fn video_clip_prepare(
         });
     };
     let res = match ranges.filter(|r| r.len() > 1) {
-        Some(r) => videoclip::prepare_montage(&ctx.data, video_id, &r, cancel.clone(), report).await,
+        Some(r) => videoclip::prepare_montage(&ctx.data, video_id, &r, transition, cancel.clone(), report).await,
         None => videoclip::prepare_segment(&ctx.data, video_id, start, end, cancel.clone(), report).await,
     };
     ctx.done_with(job_id, &cancel);
@@ -943,6 +1028,127 @@ pub async fn video_clip_render(
         });
     })
     .await;
+    ctx.done_with(job_id, &cancel);
+    res
+}
+
+/// Re-transcribes only the prepared video clip range with an installed local ASR model (`whisper`/`qwen3`) or configured cloud ASR.
+pub async fn retranscribe_clip(
+    ctx: &CoreCtx,
+    job_id: &str,
+    media_path: &str,
+    start_offset: f64,
+    duration: f64,
+    base_time: f64,
+    model: &str,
+    language: &str,
+    episode_id: Option<&str>,
+    cloud: Option<cloud::CloudAsr>,
+    sink: &dyn ProgressSink,
+) -> Result<Vec<Segment>> {
+    let spec = if cloud.is_none() {
+        let resolved_id = if model.trim().is_empty() || model == "auto" {
+            ["qwen3-asr", "large-v3-turbo", "small", "base"]
+                .into_iter()
+                .find(|id| asr::resolve(&ctx.data, id).is_some_and(|s| s.path.is_file()))
+                .ok_or_else(|| anyhow!("请先在「设置 › 语音识别」下载一个本机模型"))?
+                .to_string()
+        } else {
+            model.trim().to_string()
+        };
+        let s = asr::resolve(&ctx.data, &resolved_id).ok_or_else(|| anyhow!("未知模型"))?;
+        if !s.path.is_file() {
+            return Err(anyhow!("请先在「设置 › 语音识别」下载一个本机模型"));
+        }
+        Some(s)
+    } else {
+        None
+    };
+    let media = Path::new(media_path);
+    if !media.is_file() {
+        return Err(anyhow!("找不到已准备的视频片段"));
+    }
+    let ep_ctx = episode_id.and_then(|id| db::get_episode(&ctx.db.lock(), id).ok().flatten());
+    let asr_ctx = match &ep_ctx {
+        Some(ep) => build_asr_context(ctx, ep, language),
+        None => asr::AsrContext::default(),
+    };
+    let cancel = ctx.job(job_id);
+    let jid = job_id.to_string();
+    let report = |progress: f64, message: &str| {
+        sink.emit(ProgressEvent::VideoClip {
+            job_id: jid.clone(),
+            stage: "retranscribe".to_string(),
+            progress,
+            message: message.to_string(),
+        });
+    };
+    let work = ctx.data.join("work").join(format!("clip-asr-{}", uuid::Uuid::new_v4().simple()));
+    let res: Result<Vec<Segment>> = async {
+        let _ = tokio::fs::create_dir_all(&work).await;
+        report(0.08, "正在提取片段音频…");
+        let ff = videoclip::ensure_ffmpeg(&ctx.data, &cancel, |got, total| {
+            let p = total.map(|t| got as f64 / t as f64).unwrap_or(0.0);
+            report(p * 0.08, "正在准备 ffmpeg…");
+        })
+        .await?;
+        let wav = work.join("clip-16k.wav");
+        asr::transcode_range_to_wav_16k(&ff, media, &wav, start_offset.max(0.0), duration.max(0.5), &cancel).await?;
+        let segments = if let Some(cfg) = cloud {
+            report(0.16, "正在解码片段音频…");
+            let wav_src = wav.clone();
+            let samples = tokio::task::spawn_blocking(move || asr::decode_16k_mono(&wav_src)).await??;
+            cloud::transcribe(&cfg, samples, language, &asr_ctx, cancel.clone(), |p| {
+                report(0.2 + p * 0.78, "云端模型识别中…");
+            })
+            .await?
+        } else {
+            let spec = spec.expect("local spec");
+            if spec.engine == "qwen3" {
+                let bin = match asr::find_crispasr(&ctx.data) {
+                    Some(p) => p,
+                    None => {
+                        report(0.12, "正在准备 Qwen3-ASR 识别程序");
+                        asr::install_crispasr(&ctx.data, &cancel, |got, total| {
+                            let p = total.map(|t| got as f64 / t as f64).unwrap_or(0.0);
+                            report(0.12 + p * 0.08, "正在准备 Qwen3-ASR 识别程序");
+                        })
+                        .await?
+                    }
+                };
+                asr::run_crispasr(&bin, &spec.path, &wav, language, &asr_ctx, cancel.clone(), |p| {
+                    report(0.2 + p * 0.78, "本机模型识别中…");
+                })
+                .await?
+            } else {
+                asr::run_worker(&wav, &spec.path, language, &asr_ctx.prompt, cancel.clone(), |ev| {
+                    if let asr::WorkerEvent::Progress(p) = ev {
+                        report(0.2 + p * 0.78, "本机模型识别中…");
+                    }
+                })
+                .await?
+                .segments
+            }
+        };
+        let echo_of = format!("{} {} {}", asr_ctx.background, asr_ctx.prompt, asr_ctx.doubao);
+        let heard: Vec<Segment> = if echo_of.trim().is_empty() {
+            segments
+        } else {
+            segments.into_iter().filter(|s| !asr_context::is_echo(&s.text, &echo_of)).collect()
+        };
+        let mut cleaned = transcript::resegment(transcript::clean(heard));
+        if cleaned.is_empty() {
+            return Err(anyhow!("这段音频没有识别出语音内容"));
+        }
+        for seg in &mut cleaned {
+            seg.start = (base_time + seg.start).max(base_time);
+            seg.end = (base_time + seg.end).max(seg.start + 0.1);
+        }
+        report(1.0, "完成");
+        Ok(cleaned)
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&work).await;
     ctx.done_with(job_id, &cancel);
     res
 }
@@ -1504,23 +1710,7 @@ fn emit_asr(sink: &dyn ProgressSink, id: &str, stage: &str, progress: f64, messa
     });
 }
 
-async fn run_asr_pipeline(
-    ctx: &CoreCtx,
-    ep: &Episode,
-    audio: &Path,
-    work: &Path,
-    model: &str,
-    language: &str,
-    cloud: Option<&cloud::CloudAsr>,
-    cancel: &Arc<AtomicBool>,
-    sink: &dyn ProgressSink,
-) -> Result<(Transcript, &'static str, String)> {
-    let spec = asr::resolve(&ctx.data, model).ok_or_else(|| anyhow!("未知模型"))?;
-    let model_path = spec.path.clone();
-    if cloud.is_none() && !model_path.is_file() {
-        return Err(anyhow!("请先下载识别模型"));
-    }
-    emit_asr(sink, &ep.id, "transcribe", 0.0, None, None);
+fn build_asr_context(ctx: &CoreCtx, ep: &Episode, language: &str) -> asr::AsrContext {
     let use_notes = {
         let conn = ctx.db.lock();
         db::get_setting(&conn, "app")
@@ -1566,7 +1756,7 @@ async fn run_asr_pipeline(
             String::new()
         }
     };
-    let asr_ctx = asr::AsrContext {
+    asr::AsrContext {
         prompt: fit(asr_context::prompt(&meta, asr_context::BUDGET_PROMPT)),
         background: fit(asr_context::background(&meta, asr_context::BUDGET_QWEN)),
         doubao: {
@@ -1578,7 +1768,27 @@ async fn run_asr_pipeline(
             }
         },
         hotwords,
-    };
+    }
+}
+
+async fn run_asr_pipeline(
+    ctx: &CoreCtx,
+    ep: &Episode,
+    audio: &Path,
+    work: &Path,
+    model: &str,
+    language: &str,
+    cloud: Option<&cloud::CloudAsr>,
+    cancel: &Arc<AtomicBool>,
+    sink: &dyn ProgressSink,
+) -> Result<(Transcript, &'static str, String)> {
+    let spec = asr::resolve(&ctx.data, model).ok_or_else(|| anyhow!("未知模型"))?;
+    let model_path = spec.path.clone();
+    if cloud.is_none() && !model_path.is_file() {
+        return Err(anyhow!("请先下载识别模型"));
+    }
+    emit_asr(sink, &ep.id, "transcribe", 0.0, None, None);
+    let asr_ctx = build_asr_context(ctx, ep, language);
 
     let out = if let Some(cfg) = cloud {
         emit_asr(sink, &ep.id, "transcribe", 0.01, Some("正在解码音频"), None);
@@ -1664,6 +1874,34 @@ async fn run_asr_pipeline(
     Ok((t, engine_label, model_name))
 }
 
+fn is_direct_audio_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.contains("youtube.com") && !lower.contains("youtu.be")
+}
+
+async fn download_episode_audio(
+    url: &str,
+    work: &Path,
+    cancel: &AtomicBool,
+    sink: &dyn ProgressSink,
+    episode_id: &str,
+) -> Result<PathBuf> {
+    if Path::new(url).is_file() {
+        return Ok(PathBuf::from(url));
+    }
+    let dest = work.join(format!("audio.{}", offline::audio_ext(url)));
+    asr::download(url, &dest, cancel, |got, total| {
+        let p = total.map(|t| got as f64 / t as f64).unwrap_or(0.0);
+        emit_asr(sink, episode_id, "download", p, None, None);
+    })
+    .await?;
+    Ok(dest)
+}
+
 pub async fn transcribe(
     ctx: &CoreCtx,
     episode_id: &str,
@@ -1694,6 +1932,7 @@ pub async fn transcribe(
     let result: Result<(Transcript, &'static str, String)> = async {
         let _ = tokio::fs::create_dir_all(&work).await;
         emit_asr(sink.as_ref(), episode_id, "download", 0.0, None, None);
+        let mut used_podcast_audio = ep.video_id.is_none();
         let audio = if let Some(saved) = offline::find(&ctx.data, episode_id) {
             PathBuf::from(saved.path)
         } else if let Some(vid) = &ep.video_id {
@@ -1701,7 +1940,7 @@ pub async fn transcribe(
                 emit_asr(sink.as_ref(), episode_id, "download", 0.0, Some("正在准备 YouTube 下载工具"), None);
             }
             let ffmpeg = crate::videoclip::find_ffmpeg(&ctx.data);
-            let dl_audio = asr::with_ytdlp(&ctx.data, |bin| {
+            let yt_res = asr::with_ytdlp(&ctx.data, |bin| {
                 let (v, w, c, ff, sink_dl, ep_dl) = (vid.clone(), work.clone(), cancel.clone(), ffmpeg.clone(), sink.clone(), episode_id.to_string());
                 async move {
                     asr::youtube_audio(&bin, ff.as_deref(), &v, &w, c, move |p| {
@@ -1709,34 +1948,43 @@ pub async fn transcribe(
                     }).await
                 }
             })
-            .await?;
-            let src_check = dl_audio.clone();
-            if tokio::task::spawn_blocking(move || asr::can_decode(&src_check)).await.unwrap_or(false) {
-                dl_audio
-            } else {
-                emit_asr(sink.as_ref(), episode_id, "transcribe", 0.01, Some("正在转换音频格式"), None);
-                let ff = crate::videoclip::ensure_ffmpeg(&ctx.data, &cancel, |_, _| {}).await?;
-                let wav = work.join("yt-audio16k.wav");
-                asr::transcode_to_wav_16k(&ff, &dl_audio, &wav, &cancel).await?;
-                wav
+            .await;
+            match yt_res {
+                Ok(dl_audio) => {
+                    let src_check = dl_audio.clone();
+                    if tokio::task::spawn_blocking(move || asr::can_decode(&src_check)).await.unwrap_or(false) {
+                        dl_audio
+                    } else {
+                        emit_asr(sink.as_ref(), episode_id, "transcribe", 0.01, Some("正在转换音频格式"), None);
+                        let ff = crate::videoclip::ensure_ffmpeg(&ctx.data, &cancel, |_, _| {}).await?;
+                        let wav = work.join("yt-audio16k.wav");
+                        asr::transcode_to_wav_16k(&ff, &dl_audio, &wav, &cancel).await?;
+                        wav
+                    }
+                }
+                Err(yt_err) => {
+                    if let Some(url) = ep.audio_url.as_deref().filter(|u| is_direct_audio_url(u)) {
+                        emit_asr(sink.as_ref(), episode_id, "download", 0.0, Some("YouTube 音频受限，改用播客源音频"), None);
+                        match download_episode_audio(url, &work, &cancel, sink.as_ref(), episode_id).await {
+                            Ok(dest) => {
+                                used_podcast_audio = true;
+                                dest
+                            }
+                            Err(dl_err) if cancel.load(Ordering::Relaxed) => return Err(dl_err),
+                            Err(_) => return Err(yt_err),
+                        }
+                    } else {
+                        return Err(yt_err);
+                    }
+                }
             }
         } else {
             let url = ep.audio_url.clone().ok_or_else(|| anyhow!("这集没有音频地址"))?;
-            if Path::new(&url).is_file() {
-                PathBuf::from(url)
-            } else {
-                let dest = work.join(format!("audio.{}", offline::audio_ext(&url)));
-                asr::download(&url, &dest, &cancel, |got, total| {
-                    let p = total.map(|t| got as f64 / t as f64).unwrap_or(0.0);
-                    emit_asr(sink.as_ref(), episode_id, "download", p, None, None);
-                })
-                .await?;
-                dest
-            }
+            download_episode_audio(&url, &work, &cancel, sink.as_ref(), episode_id).await?
         };
         let (t, engine_label, model_name) =
             run_asr_pipeline(ctx, &ep, &audio, &work, model, language, cloud.as_ref(), &cancel, sink.as_ref()).await?;
-        if ep.video_id.is_none() {
+        if used_podcast_audio {
             let src = audio.clone();
             if let Ok(Ok((secs, fp))) = tokio::task::spawn_blocking(move || align::fingerprint_file(&src)).await {
                 let bytes = std::fs::metadata(&audio).map(|m| m.len()).unwrap_or(0);
@@ -2330,6 +2578,7 @@ pub async fn clip_video_full(
         start,
         end,
         (opts.ranges.len() > 1).then(|| opts.ranges.clone()),
+        None,
         sink,
     )
     .await?;

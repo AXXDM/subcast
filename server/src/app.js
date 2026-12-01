@@ -13,7 +13,7 @@ import {
 const gzipAsync = promisify(gzipCb);
 const GZIP_MIN = 1024;
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
-const ALLOWED_HEADERS = 'Content-Type, Content-Encoding';
+const ALLOWED_HEADERS = 'Content-Type, Content-Encoding, Authorization';
 
 function clientIp(req) {
   const peer = req.socket.remoteAddress || '';
@@ -113,6 +113,25 @@ function sameSecret(a, b) {
   const ha = createHash('sha256').update(a).digest();
   const hb = createHash('sha256').update(b).digest();
   return timingSafeEqual(ha, hb);
+}
+
+function parseBearerSyncToken(req) {
+  const auth = String(req.headers.authorization || '');
+  const m = /^Bearer\s+([a-f0-9]{32,128})$/i.exec(auth.trim());
+  if (!m) throw new HttpError(401, 'unauthorized', 'valid Bearer sync token required', { 'WWW-Authenticate': 'Bearer' });
+  return m[1].toLowerCase();
+}
+
+function validateSpaceId(id) {
+  const s = String(id || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{16,64}$/.test(s)) throw new HttpError(400, 'invalid_space_id', 'space id must be 16-64 hex chars');
+  return s;
+}
+
+function validateSyncEpId(id) {
+  const s = String(id || '').trim();
+  if (!/^[A-Za-z0-9_-]{1,80}$/.test(s)) throw new HttpError(400, 'invalid_episode_id', 'episode id must be 1-80 safe chars');
+  return s;
 }
 
 export function createApp(config) {
@@ -226,11 +245,71 @@ export function createApp(config) {
     return send(req, res, 200, out, { 'Cache-Control': 'no-store' });
   }
 
+  function sendOctet(res, buf) {
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': buf.length,
+      'Cache-Control': 'no-store',
+    });
+    res.end(buf);
+  }
+
+  async function syncSnapshotGet(req, res, rawSpaceId) {
+    limit(req, 'sync');
+    const spaceId = validateSpaceId(rawSpaceId);
+    const token = parseBearerSyncToken(req);
+    const hit = store.getSyncSnapshot(spaceId, token);
+    if (!hit) return send(req, res, 404, { error: 'not_found' }, { 'Cache-Control': 'no-store' });
+    return sendOctet(res, hit.payload);
+  }
+
+  async function syncSnapshotPut(req, res, rawSpaceId) {
+    limit(req, 'sync');
+    const spaceId = validateSpaceId(rawSpaceId);
+    const token = parseBearerSyncToken(req);
+    const payload = await readBody(req, res, config.syncMaxObjectBytes);
+    if (!payload.length) throw new HttpError(400, 'empty_body', 'sync payload cannot be empty');
+    const out = store.putSyncSnapshot(spaceId, token, payload, config.syncMaxSpaceBytes);
+    return send(req, res, 200, out, { 'Cache-Control': 'no-store' });
+  }
+
+  async function syncEpisodeGet(req, res, rawSpaceId, rawEpId) {
+    limit(req, 'sync');
+    const spaceId = validateSpaceId(rawSpaceId);
+    const epId = validateSyncEpId(rawEpId);
+    const token = parseBearerSyncToken(req);
+    const hit = store.getSyncEpisode(spaceId, token, epId);
+    if (!hit) return send(req, res, 404, { error: 'not_found' }, { 'Cache-Control': 'no-store' });
+    return sendOctet(res, hit.payload);
+  }
+
+  async function syncEpisodePut(req, res, rawSpaceId, rawEpId) {
+    limit(req, 'sync');
+    const spaceId = validateSpaceId(rawSpaceId);
+    const epId = validateSyncEpId(rawEpId);
+    const token = parseBearerSyncToken(req);
+    const payload = await readBody(req, res, config.syncMaxObjectBytes);
+    if (!payload.length) throw new HttpError(400, 'empty_body', 'sync payload cannot be empty');
+    const out = store.putSyncEpisode(spaceId, token, epId, payload, config.syncMaxSpaceBytes);
+    return send(req, res, 200, out, { 'Cache-Control': 'no-store' });
+  }
+
+  async function syncSpaceDelete(req, res, rawSpaceId) {
+    limit(req, 'sync');
+    const spaceId = validateSpaceId(rawSpaceId);
+    const token = parseBearerSyncToken(req);
+    const out = store.deleteSyncSpace(spaceId, token);
+    return send(req, res, 200, out, { 'Cache-Control': 'no-store' });
+  }
+
   const routes = [
     { path: /^\/api\/health$/, methods: { GET: (req, res) => send(req, res, 200, { ok: true, version: VERSION, transcripts: store.countTranscripts() }, { 'Cache-Control': 'no-store' }) } },
     { path: /^\/api\/v1\/transcripts$/, methods: { GET: lookup, POST: upload } },
     { path: /^\/api\/v1\/transcripts\/exists$/, methods: { POST: exists } },
     { path: /^\/api\/v1\/guides$/, methods: { GET: guideLookup, POST: guideUpload } },
+    { path: /^\/api\/v1\/sync\/([^/]+)\/snapshot$/, methods: { GET: (req, res, m) => syncSnapshotGet(req, res, m[1]), PUT: (req, res, m) => syncSnapshotPut(req, res, m[1]) } },
+    { path: /^\/api\/v1\/sync\/([^/]+)\/episodes\/([^/]+)$/, methods: { GET: (req, res, m) => syncEpisodeGet(req, res, m[1], m[2]), PUT: (req, res, m) => syncEpisodePut(req, res, m[1], m[2]) } },
+    { path: /^\/api\/v1\/sync\/([^/]+)$/, methods: { DELETE: (req, res, m) => syncSpaceDelete(req, res, m[1]) } },
     { path: /^\/api\/v1\/transcripts\/([^/]+)\/report$/, methods: { POST: (req, res, m) => report(req, res, m[1]) } },
     { path: /^\/api\/v1\/transcripts\/([^/]+)\/fingerprint$/, methods: { GET: (req, res, m) => fingerprint(req, res, m[1]) } },
     {
@@ -270,7 +349,7 @@ export function createApp(config) {
         return res.end();
       }
       res.writeHead(204, {
-        'Access-Control-Allow-Methods': 'GET, POST',
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE',
         'Access-Control-Allow-Headers': ALLOWED_HEADERS,
         'Access-Control-Max-Age': '86400',
         'Content-Length': 0,

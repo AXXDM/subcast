@@ -23,8 +23,9 @@ export interface CliStatus {
 /** An AI agent on this computer and whether it can call SubCast (its MCP server). */
 export interface McpTarget { id: string; name: string; icon: string; connected: boolean; outdated: boolean; config: string }
 export interface ICloudStatus { available: boolean; path: string; defaultPath: string; hasFile: boolean; note?: string | null }
+export interface CloudPairingInfo { syncCode: string; qrUri: string; spaceId: string; cloudUrl?: string }
 export interface BackendSyncSummary { backend: string; syncedAt: number; addedShows: number; removedShows: number; updatedEpisodes: number; updatedContent: number; uploaded: boolean; error?: string | null }
-export interface SyncStatus { icloud: ICloudStatus; lastIcloud?: BackendSyncSummary | null; lastWebdav?: BackendSyncSummary | null }
+export interface SyncStatus { icloud: ICloudStatus; cloudPaired: boolean; lastCloud?: BackendSyncSummary | null; lastIcloud?: BackendSyncSummary | null; lastWebdav?: BackendSyncSummary | null }
 export interface SyncReport { results: BackendSyncSummary[]; showsChanged: boolean; settingsChanged: boolean; blobsChanged: boolean }
 
 export interface ShowHit { episode: Episode; field: "title" | "notes" | "transcript"; snippet: string; time?: number | null }
@@ -156,6 +157,7 @@ export const api = {
       title: opts?.title,
     }),
   refreshShow: (id: string) => invoke<Show>("refresh_show", { id }),
+  loadMoreEpisodes: (showId: string, count?: number) => invoke<{ added: number; total: number; hasMore: boolean }>("load_more_episodes", { showId, count }),
   setMenuLabels: (labels: string[]) => invoke<void>("set_menu_labels", { labels }),
   refreshAll: () => invoke<{ shows: number; newEpisodes: number; skipped: boolean }>("refresh_all"),
   listShows: () => invoke<Show[]>("list_shows"),
@@ -262,8 +264,19 @@ export const api = {
   /** Resolves the video's download addresses in the background, so cutting a clip starts downloading at once. */
   videoClipWarm: (videoId: string, ranges?: [number, number][]) => invoke<void>("video_clip_warm", { videoId, ranges: ranges ?? null }),
   /** One stretch, or (with `ranges`) several cut together in order. */
-  videoClipPrepare: (jobId: string, videoId: string, start: number, end: number, ranges?: [number, number][]) => invoke<PreparedClip>("video_clip_prepare", { jobId, videoId, start, end, ranges: ranges ?? null }),
+  videoClipPrepare: (jobId: string, videoId: string, start: number, end: number, ranges?: [number, number][], transition?: string) => invoke<PreparedClip>("video_clip_prepare", { jobId, videoId, start, end, ranges: ranges ?? null, transition: transition ?? null }),
   videoClipRender: (jobId: string, req: RenderVideoClipRequest) => invoke<RenderVideoClipResult>("video_clip_render", { jobId, req }),
+  retranscribeClip: (req: {
+    jobId: string;
+    mediaPath: string;
+    startOffset: number;
+    duration: number;
+    baseTime: number;
+    model: string;
+    language: string;
+    episodeId?: string;
+    cloud?: CloudAsr;
+  }) => invoke<Segment[]>("retranscribe_clip", { ...req, episodeId: req.episodeId ?? null, cloud: req.cloud ?? null }),
   revealFile: (path: string) => invoke<void>("reveal_file", { path }),
   dbDataVersion: () => invoke<number>("db_data_version"),
   cliStatus: () => invoke<CliStatus>("cli_status"),
@@ -273,7 +286,11 @@ export const api = {
   mcpDisconnect: (id: string) => invoke<McpTarget>("mcp_disconnect", { id }),
   syncStatus: (customDir?: string) => invoke<SyncStatus>("sync_status", { customDir }),
   syncWebdavTest: (url: string, path: string, username: string, password?: string) => invoke<string>("sync_webdav_test", { url, path, username, password }),
-  syncRun: (target?: "icloud" | "webdav") => invoke<SyncReport>("sync_run", { target }),
+  syncRun: (target?: "cloud" | "icloud" | "webdav") => invoke<SyncReport>("sync_run", { target }),
+  syncCloudCreate: (cloudUrl?: string) => invoke<CloudPairingInfo>("sync_cloud_create", { cloudUrl: cloudUrl || null }),
+  syncCloudJoin: (code: string, cloudUrl?: string) => invoke<CloudPairingInfo>("sync_cloud_join", { code, cloudUrl: cloudUrl || null }),
+  syncCloudInfo: (cloudUrl?: string) => invoke<CloudPairingInfo | null>("sync_cloud_info", { cloudUrl: cloudUrl || null }),
+  syncCloudLeave: (deleteRemote: boolean, cloudUrl?: string) => invoke<void>("sync_cloud_leave", { deleteRemote, cloudUrl: cloudUrl || null }),
 };
 
 let llmCounter = 0;
@@ -340,7 +357,7 @@ export const rawErrorText = (e: unknown) => (typeof e === "string" ? e : e insta
 /** YouTube's "confirm you're not a bot" check, as the backend words it (asr.rs with_bot_fallback). */
 export interface AnkiNote { id: string; word: string; ipa: string; meaning: string; context: string; sentence: string; translation: string; source: string; tags: string; clip: string | null }
 
-export const isBotCheck = (m: string) => m.includes("YouTube 要求验证「不是机器人」"); // i18n-ignore (matches the backend's text)
+export const isBotCheck = (m: string) => m.includes("YouTube 要求验证「不是机器人」") || m.includes("YouTube 仍然要求验证"); // i18n-ignore (matches the backend's text)
 /** The browser keeps its cookies encrypted for itself (Chrome on Windows), so borrowing its sign-in can't work. */
 export const browserLocked = (m: string) => m.includes("把登录信息加密了"); // i18n-ignore (matches the backend's text)
 /** The sign-in made in SubCast stopped working. */

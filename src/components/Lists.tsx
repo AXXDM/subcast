@@ -720,6 +720,8 @@ export function ShowView({ id }: { id: string }) {
   const [eps, setEps] = useState<Episode[] | null>(() => getShowEpisodes(id));
   const pageRef = useScrollRestore(`show:${id}`, eps != null);
   const [busy, setBusy] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMoreHistory, setHasMoreHistory] = useState(true);
   const [filter, setFilter] = useState<Filter>("all");
   const [sortAsc, setSortAsc] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -745,8 +747,10 @@ export function ShowView({ id }: { id: string }) {
     if (prevIdRef.current !== id) {
       prevIdRef.current = id;
       setEps(getShowEpisodes(id));
+      setLoadingMore(false);
+      setHasMoreHistory(true);
     }
-    api.listEpisodes(id).then((list) => { if (live) { setShowEpisodes(id, list); setEps(list); } });
+    api.listEpisodes(id, 2000).then((list) => { if (live) { setShowEpisodes(id, list); setEps(list); } });
     return () => { live = false; };
   }, [id, show?.updatedAt]);
   useEffect(() => {
@@ -797,13 +801,25 @@ export function ShowView({ id }: { id: string }) {
     const prevIds = new Set((eps ?? []).map((e) => e.id));
     try {
       await api.refreshShow(id);
-      const list = await api.listEpisodes(id);
+      const list = await api.listEpisodes(id, 2000);
       setShowEpisodes(id, list);
       setEps(list);
       await reloadShows();
       const added = list.filter((e) => !prevIds.has(e.id)).length;
       notify(added > 0 ? t("更新了 {n} 期新节目", { n: added }) : t("已是最新"));
     } catch (e) { notify(errorText(e)); } finally { setBusy(false); }
+  };
+  const loadMoreHistory = async () => {
+    if (loadingMore || !hasMoreHistory) return;
+    setLoadingMore(true);
+    try {
+      const res = await api.loadMoreEpisodes(id, 50);
+      const list = await api.listEpisodes(id, 2000);
+      setShowEpisodes(id, list);
+      setEps(list);
+      setHasMoreHistory(res.hasMore);
+      notify(res.added > 0 ? t("已加载 {n} 期更早的节目", { n: res.added }) : t("没有更早的节目了"));
+    } catch (e) { notify(errorText(e)); } finally { setLoadingMore(false); }
   };
   const markAll = async () => {
     setMenu(false);
@@ -942,6 +958,15 @@ export function ShowView({ id }: { id: string }) {
         <>
           <MonthFilter episodes={byFilter} month={month} onChange={setMonth} />
           <EpisodeList episodes={shown} showShow={false} />
+          {show.feedUrl.includes("youtube.com/feeds/videos.xml") && (
+            <div className="show-history-bar">
+              <span className="muted small">{t("YouTube 订阅源默认只返回最近 15 期")}</span>
+              <button type="button" className="btn sm" onClick={() => void loadMoreHistory()} disabled={loadingMore || !hasMoreHistory}>
+                {loadingMore && <Loader2 size={13} className="spin" />}
+                {hasMoreHistory ? t("加载更早的节目") : t("已加载全部历史节目")}
+              </button>
+            </div>
+          )}
         </>
       )}
     </div>

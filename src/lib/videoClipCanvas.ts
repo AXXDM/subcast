@@ -43,8 +43,10 @@ export interface ClipVisualConfig {
   brandText: string;
   watermark: boolean;
   liftForBurnedSub: boolean;
-  /** Subtitle size, relative to the default (0.7–1.5). */
+  /** Subtitle size, relative to the default (0.6–1.8). */
   subScale?: number;
+  /** Subtitle vertical lift, as a fraction of frame height (positive = up, negative = down). */
+  subLift?: number;
   /** Bilingual subtitle order; when "orig-first", the original sits on top at primary size. */
   subOrder?: SubtitleOrder;
 }
@@ -382,20 +384,26 @@ export function renderCueBand(cue: Pick<Cue, "orig" | "zh">, config: ClipVisualC
   const origFirst = config.subOrder === "orig-first";
   const primarySize = Math.round((card ? 54 : 60) * unit * scale);
   const secondarySize = Math.round((card ? 34 : 38) * unit * scale);
-  const zhSize = origFirst ? secondarySize : primarySize;
-  const origSize = origFirst ? primarySize : secondarySize;
-  const zhWeight = origFirst ? 500 : 700;
-  const origWeight = origFirst ? 700 : 500;
-  const zhLH = Math.round(zhSize * (origFirst ? 1.34 : 1.3));
-  const origLH = Math.round(origSize * (origFirst ? 1.3 : 1.34));
+  const primaryLH = Math.round(primarySize * 1.3);
+  const secondaryLH = Math.round(secondarySize * 1.34);
+  const hasZhText = config.subLang !== "original" && Boolean(cue.zh?.trim());
+  const hasOrigText = (config.subLang !== "translation" || !hasZhText) && Boolean(cue.orig?.trim());
+  const zhIsPrimary = hasZhText && (!hasOrigText || !origFirst);
+  const origIsPrimary = hasOrigText && (!hasZhText || origFirst);
+  const zhSize = zhIsPrimary ? primarySize : secondarySize;
+  const origSize = origIsPrimary ? primarySize : secondarySize;
+  const zhWeight = zhIsPrimary ? 700 : 500;
+  const origWeight = origIsPrimary ? 700 : 500;
+  const zhLH = zhIsPrimary ? primaryLH : secondaryLH;
+  const origLH = origIsPrimary ? primaryLH : secondaryLH;
   const padX = Math.round(60 * unit);
   const maxTextW = W - padX * 2;
 
   const probe = getProbeCtx();
   probe.font = `${zhWeight} ${zhSize}px ${SANS}`;
-  const zhLines = config.subLang !== "original" && cue.zh ? wrapText(probe, cue.zh, maxTextW, 2) : [];
+  const zhLines = hasZhText && cue.zh ? wrapText(probe, cue.zh, maxTextW, 2) : [];
   probe.font = `${origWeight} ${origSize}px ${SANS}`;
-  const origLines = (config.subLang !== "translation" || !zhLines.length) && cue.orig ? wrapText(probe, cue.orig, maxTextW, 2) : [];
+  const origLines = hasOrigText && cue.orig ? wrapText(probe, cue.orig, maxTextW, 2) : [];
 
   const lineGap = Math.round(8 * unit);
   const gap = zhLines.length && origLines.length ? lineGap : 0;
@@ -404,11 +412,28 @@ export function renderCueBand(cue: Pick<Cue, "orig" | "zh">, config: ClipVisualC
   // Uniform band height & Y per export config so FFmpeg streams all cues through one O(1) concat overlay.
   const maxTextH =
     config.subLang === "bilingual"
-      ? 2 * zhLH + lineGap + 2 * origLH
-      : config.subLang === "original"
-        ? 2 * origLH
-        : Math.max(2 * zhLH, 2 * origLH);
+      ? 2 * primaryLH + lineGap + 2 * secondaryLH
+      : 2 * primaryLH;
   const bandH = Math.max(Math.round(70 * unit), Math.max(textH, maxTextH) + padY * 2);
+
+  // Card: under the picture. Filled: above the platform's bottom bar (or above burned-in subtitles).
+  // Both honor normalized vertical lift (`subLift`) clamped safely inside the frame.
+  let baseY: number;
+  if (card) {
+    const below = H - (video.y + video.h);
+    baseY = below >= bandH + 40 * unit
+      ? video.y + video.h + Math.round(36 * unit)
+      : video.y + video.h - bandH - Math.round(24 * unit);
+  } else {
+    const safe = vertical ? H * 0.2 : H * 0.07;
+    baseY = Math.round(H - safe - bandH - (config.liftForBurnedSub ? H * (vertical ? 0.06 : 0.12) : 0));
+  }
+  const margin = Math.round(16 * unit);
+  const maxY = Math.max(margin, H - bandH - margin);
+  const y = Math.max(margin, Math.min(maxY, baseY - Math.round((config.subLift ?? 0) * H)));
+
+  const sitsUnderCard = card && y >= video.y + video.h - Math.round(8 * unit);
+  const paper = card && config.cardBg === "paper" && sitsUnderCard;
 
   const c = document.createElement("canvas");
   c.width = W;
@@ -421,9 +446,6 @@ export function renderCueBand(cue: Pick<Cue, "orig" | "zh">, config: ClipVisualC
   g.font = `${origWeight} ${origSize}px ${SANS}`;
   for (const ln of origLines) maxLineW = Math.max(maxLineW, g.measureText(ln).width);
 
-  const paper = card && config.cardBg === "paper";
-  const below = H - (video.y + video.h);
-  const sitsUnderCard = card && below >= bandH + 40 * unit;
   // Below a card: align to top of the band; overlaid on video: anchor to bottom so cues share one baseline.
   const boxTop = sitsUnderCard ? padY : Math.max(padY, bandH - textH - padY);
   if (config.subStyle === "pill" && maxLineW > 0) {
@@ -435,8 +457,8 @@ export function renderCueBand(cue: Pick<Cue, "orig" | "zh">, config: ClipVisualC
   }
   const primaryColor = paper ? (config.subStyle === "amber" ? "#b45309" : "#141416") : config.subStyle === "amber" ? "#ffd84d" : "#ffffff";
   const secondaryColor = paper ? "#52525b" : config.subStyle === "amber" ? "#ffffff" : "#ececef";
-  const zhColor = origFirst ? secondaryColor : primaryColor;
-  const origColor = origFirst ? primaryColor : secondaryColor;
+  const zhColor = zhIsPrimary ? primaryColor : secondaryColor;
+  const origColor = origIsPrimary ? primaryColor : secondaryColor;
   const outline = config.subStyle !== "pill" && !paper;
   let curY = boxTop;
   const line = (ln: string, size: number, weight: number, color: string, width: number, lh: number) => {
@@ -448,8 +470,8 @@ export function renderCueBand(cue: Pick<Cue, "orig" | "zh">, config: ClipVisualC
     g.fillText(ln, x, base);
     curY += lh;
   };
-  const zhStroke = origFirst ? 6 : 8;
-  const origStroke = origFirst ? 8 : 6;
+  const zhStroke = zhIsPrimary ? 8 : 6;
+  const origStroke = origIsPrimary ? 8 : 6;
   if (origFirst) {
     for (const ln of origLines) line(ln, origSize, origWeight, origColor, origStroke, origLH);
     curY += gap;
@@ -460,16 +482,7 @@ export function renderCueBand(cue: Pick<Cue, "orig" | "zh">, config: ClipVisualC
     for (const ln of origLines) line(ln, origSize, origWeight, origColor, origStroke, origLH);
   }
 
-  // Card: under the picture. Filled: above the platform's bottom bar (or above burned-in subtitles).
-  let y: number;
-  if (card) {
-    const below = H - (video.y + video.h);
-    y = below >= bandH + 40 * unit ? video.y + video.h + Math.round(36 * unit) : video.y + video.h - bandH - Math.round(24 * unit);
-  } else {
-    const safe = vertical ? H * 0.2 : H * 0.07;
-    y = Math.round(H - safe - bandH - (config.liftForBurnedSub ? H * (vertical ? 0.06 : 0.12) : 0));
-  }
-  return { canvas: c, y: Math.max(0, y) };
+  return { canvas: c, y };
 }
 
 export function canvasToPngBase64(canvas: HTMLCanvasElement): string {

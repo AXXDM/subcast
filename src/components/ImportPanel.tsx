@@ -3,11 +3,13 @@
 // "订阅" for everything picked; shows already subscribed are skipped. Nothing starts checked: an account can
 // follow hundreds of channels, so the list has a filter and the user picks what they want.
 import { useEffect, useRef, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { AlertTriangle, Check, FileUp, Loader2, RotateCw, Search, Youtube } from "lucide-react";
 import { TextField } from "./TextField";
 import { invoke } from "@tauri-apps/api/core";
 import { api, errorText, needsBrowserAccess, rawErrorText, type SearchResult } from "../lib/api";
 import { BrowserAccess, browserName } from "./BrowserAccess";
+import { useYouTubeSignIn } from "./YouTubeAccount";
 import { useStore } from "../store";
 import { t, IS_MAC } from "../lib/i18n";
 import { scheduleAutoSync } from "../lib/sync";
@@ -244,42 +246,94 @@ export function parseImport(name: string, text: string): ImportItem[] {
 type Browser = "chrome" | "safari" | "edge" | "firefox" | "brave";
 const BROWSERS: [Browser, string][] = IS_MAC
   ? [["chrome", "Chrome"], ["safari", "Safari"], ["edge", "Edge"], ["firefox", "Firefox"], ["brave", "Brave"]]
-  : [["chrome", "Chrome"], ["edge", "Edge"], ["firefox", "Firefox"], ["brave", "Brave"]];
+  : [["firefox", "Firefox"], ["chrome", "Chrome"], ["edge", "Edge"], ["brave", "Brave"]];
 
 export function ImportPanel({ onDone }: { onDone?: () => void }) {
   const shows = useStore((s) => s.shows);
   const [items, setItems] = useState<ImportItem[] | null>(null);
   const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [busy, setBusy] = useState<Browser | "file" | null>(null);
+  const [busy, setBusy] = useState<Browser | "subcast" | "file" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [denied, setDenied] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number; ok: number } | null>(null);
   const [failures, setFailures] = useState<FailedImport[]>([]);
   const [altSearch, setAltSearch] = useState<Record<string, AltSearchState>>({});
-  const [browser, setBrowser] = useState<Browser>("chrome");
+  const [browser, setBrowser] = useState<Browser>(IS_MAC ? "chrome" : "firefox");
+  const [signedIn, setSignedIn] = useState<boolean | null>(null);
+  const [browserFailed, setBrowserFailed] = useState(false);
   const [query, setQuery] = useState("");
   const matches = useNameMatch();
   const fileInput = useRef<HTMLInputElement>(null);
   const has = (input: string) => shows.some((s) => sameFeed(s.feedUrl, input) || (input.includes("/channel/") && s.feedUrl.includes(input.split("/channel/")[1].slice(2))));
+
+  useEffect(() => {
+    void api.youtubeSignedIn().then(setSignedIn).catch(() => setSignedIn(false));
+  }, []);
 
   const offer = (list: ImportItem[]) => {
     setItems(list);
     setPicked(new Set());
     setFailures([]);
     setAltSearch({});
+    setBrowserFailed(false);
     setQuery("");
     if (!list.length) setError(t("文件里没有找到订阅"));
   };
+  const fromSubcast = async () => {
+    setBusy("subcast"); setError(null); setDenied(false); setBrowserFailed(false); setItems(null); setFailures([]);
+    try {
+      const ch = await invoke<{ id: string; title: string; thumbnail: string }[]>("youtube_subscriptions", { browser: "subcast" });
+      offer(ch.map((c) => ({ input: ytChannel(c.id), title: c.title, thumb: c.thumbnail, source: "youtube" })));
+    } catch (e) { setError(errorText(e)); } finally { setBusy(null); }
+  };
+  const { start: startYtSignIn, waiting: ytWaiting } = useYouTubeSignIn(() => {
+    setSignedIn(true);
+    void fromSubcast();
+  });
+  const switchYtAccount = async () => {
+    try {
+      await api.youtubeSignOut();
+      setSignedIn(false);
+      await startYtSignIn();
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
   const fromBrowser = async () => {
-    setBusy(browser); setError(null); setDenied(false); setItems(null); setFailures([]);
+    setBusy(browser); setError(null); setDenied(false); setBrowserFailed(false); setItems(null); setFailures([]);
     try {
       const ch = await invoke<{ id: string; title: string; thumbnail: string }[]>("youtube_subscriptions", { browser });
       offer(ch.map((c) => ({ input: ytChannel(c.id), title: c.title, thumb: c.thumbnail, source: "youtube" })));
-    } catch (e) { if (needsBrowserAccess(rawErrorText(e))) setDenied(true); else setError(errorText(e)); } finally { setBusy(null); }
+    } catch (e) {
+      if (needsBrowserAccess(rawErrorText(e))) setDenied(true);
+      else { setError(errorText(e)); setBrowserFailed(true); }
+    } finally { setBusy(null); }
+  };
+  const looksLikeCookiesTxt = (text: string) => {
+    if (/^#\s*(?:Netscape )?HTTP Cookie File/im.test(text)) return true;
+    return /youtube\.com\t[^\n]*\t(?:LOGIN_INFO|SAPISID|__Secure-3PAPISID)\t/i.test(text);
   };
   const fromFile = async (f: File) => {
-    setBusy("file"); setError(null); setItems(null); setFailures([]);
-    try { offer(parseImport(f.name, await f.text())); } catch (e) { setError(errorText(e)); } finally { setBusy(null); }
+    setBusy("file"); setError(null); setBrowserFailed(false); setItems(null); setFailures([]);
+    try {
+      if (/\.zip$/i.test(f.name)) {
+        const buf = new Uint8Array(await f.arrayBuffer());
+        let bin = "";
+        for (let i = 0; i < buf.length; i += 0x8000) {
+          bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+        }
+        const csv = await invoke<string>("extract_takeout_zip", { base64Zip: btoa(bin) });
+        offer(parseImport("subscriptions.csv", csv));
+        return;
+      }
+      const text = await f.text();
+      if (looksLikeCookiesTxt(text)) {
+        const ch = await invoke<{ id: string; title: string; thumbnail: string }[]>("youtube_subscriptions_from_cookies", { cookiesText: text });
+        offer(ch.map((c) => ({ input: ytChannel(c.id), title: c.title, thumb: c.thumbnail, source: "youtube" })));
+        return;
+      }
+      offer(parseImport(f.name, text));
+    } catch (e) { setError(errorText(e)); } finally { setBusy(null); }
   };
 
   const runImportBatch = async (list: ImportItem[], fromRetry = false) => {
@@ -290,9 +344,13 @@ export function ImportPanel({ onDone }: { onDone?: () => void }) {
     setProgress({ done: 0, total: list.length, ok: 0 });
 
     const pending = [...list];
-    const hostInFlight = new Set<string>();
+    const hostInFlight = new Map<string, number>();
+    const hostLimit = (h: string) => (h.includes("youtube.com") ? 3 : 1);
     const takeNext = (): ImportItem | undefined => {
-      const idx = pending.findIndex((item) => !hostInFlight.has(hostOf(item.input)));
+      const idx = pending.findIndex((item) => {
+        const h = hostOf(item.input);
+        return (hostInFlight.get(h) ?? 0) < hostLimit(h);
+      });
       if (idx < 0) return undefined;
       return pending.splice(idx, 1)[0];
     };
@@ -305,7 +363,7 @@ export function ImportPanel({ onDone }: { onDone?: () => void }) {
           continue;
         }
         const host = hostOf(x.input);
-        hostInFlight.add(host);
+        hostInFlight.set(host, (hostInFlight.get(host) ?? 0) + 1);
         let succeeded = false;
         try {
           try {
@@ -326,7 +384,9 @@ export function ImportPanel({ onDone }: { onDone?: () => void }) {
           if (host.includes("ximalaya.com") || host.includes("xiaoyuzhoufm.com")) {
             await sleep(200);
           }
-          hostInFlight.delete(host);
+          const cur = hostInFlight.get(host) ?? 1;
+          if (cur <= 1) hostInFlight.delete(host);
+          else hostInFlight.set(host, cur - 1);
           done++;
           if (succeeded && (ok === 1 || done % 4 === 0)) {
             void useStore.getState().reloadShows();
@@ -416,7 +476,7 @@ export function ImportPanel({ onDone }: { onDone?: () => void }) {
     onDone?.();
   };
 
-  useEffect(() => { setError(null); setDenied(false); }, [browser]);
+  useEffect(() => { setError(null); setDenied(false); setBrowserFailed(false); }, [browser]);
 
   if (failures.length > 0) {
     const unresolved = failures.filter((f) => !f.resolved);
@@ -571,31 +631,73 @@ export function ImportPanel({ onDone }: { onDone?: () => void }) {
   return (
     <div className="import">
       <div className="import-card">
-        <div className="import-card-head"><span className="import-icon yt"><Youtube size={18} /></span><div><p className="import-title">{t("YouTube 订阅")}</p><p className="muted small">{t("读取你在浏览器里登录的 YouTube，一次导入所有订阅的频道。")}</p></div></div>
+        <div className="import-card-head"><span className="import-icon yt"><Youtube size={18} /></span><div><p className="import-title">{t("YouTube 订阅")}</p><p className="muted small">{t("读取你登录的 YouTube 账号，一次导入所有订阅的频道。")}</p></div></div>
+        <div className="import-row-actions">
+          {signedIn ? (
+            <>
+              <button type="button" className="btn primary sm" onClick={() => void fromSubcast()} disabled={busy != null}>
+                {busy === "subcast" ? <><Loader2 size={13} className="spin" /> {t("正在读取…")}</> : t("从已登录的 YouTube 导入")}
+              </button>
+              <button type="button" className="btn ghost sm" onClick={() => void switchYtAccount()} disabled={busy != null || ytWaiting}>
+                {t("切换账号")}
+              </button>
+            </>
+          ) : (
+            <button type="button" className={`btn ${IS_MAC ? "" : "primary "}sm`} onClick={() => void startYtSignIn()} disabled={busy != null || ytWaiting}>
+              {ytWaiting ? <><Loader2 size={13} className="spin" /> {t("在弹出的窗口里登录…")}</> : t("登录 YouTube 并导入")}
+            </button>
+          )}
+        </div>
         <div className="import-row-actions">
           <select value={browser} onChange={(e) => setBrowser(e.target.value as Browser)} aria-label={t("浏览器")}>
             {BROWSERS.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
           </select>
-          <button className="btn primary sm" onClick={() => void fromBrowser()} disabled={busy != null}>{busy === browser ? <><Loader2 size={13} className="spin" /> {t("正在读取…")}</> : t("从浏览器导入")}</button>
+          <button type="button" className={`btn ${IS_MAC && !signedIn ? "primary " : ""}sm`} onClick={() => void fromBrowser()} disabled={busy != null}>{busy === browser ? <><Loader2 size={13} className="spin" /> {t("正在读取…")}</> : t("从浏览器导入")}</button>
         </div>
         <p className="muted small import-note">
-          {browser === "safari" ? t("Safari 需要先在 系统设置 › 隐私与安全性 › 完全磁盘访问权限 里允许 SubCast。") : IS_MAC ? t("系统会问是否允许 SubCast 读取 {name} 的数据，选「允许」。", { name: browserName(browser) }) : ""}
+          {!IS_MAC
+            ? t("Windows 上 Chrome / Edge 启用了 Cookie 加密无法直接读取，推荐点「登录 YouTube 并导入」或使用 Firefox / Google Takeout CSV。")
+            : browser === "safari"
+              ? t("Safari 需要先在 系统设置 › 隐私与安全性 › 完全磁盘访问权限 里允许 SubCast。")
+              : t("系统会问是否允许 SubCast 读取 {name} 的数据，选「允许」。", { name: browserName(browser) })}
           {t("登录信息只在本机读取，读完就删除，不会上传。")}
         </p>
+        <details className="import-how small">
+          <summary>{t("Chrome / Edge 读不到？用 Google Takeout 或 cookies.txt 导入")}</summary>
+          <ol>
+            <li>
+              {t("方式一（最稳妥）：打开")}{" "}
+              <button type="button" className="link-btn small" onClick={() => void openUrl("https://takeout.google.com/settings/takeout/custom/youtube")}>
+                Google Takeout
+              </button>{" "}
+              {t("仅勾选「YouTube」中的「订阅内容」，导出后的 .zip 压缩包直接点下方「选择文件」导入（无需解压）。")}
+            </li>
+            <li>{t("方式二：用浏览器扩展导出 Netscape cookies.txt，同样在下方「选择文件」直接读取订阅。")}</li>
+          </ol>
+        </details>
         {denied && <BrowserAccess browser={browser} onRetry={() => void fromBrowser()} />}
       </div>
       <div className="import-card">
-        <div className="import-card-head"><span className="import-icon"><FileUp size={18} /></span><div><p className="import-title">{t("小宇宙和其他播客 App")}</p><p className="muted small">{t("导入订阅文件：OPML（小宇宙、Pocket Casts、Overcast 等），或 Google Takeout、NewPipe、FreeTube 的导出。")}</p></div></div>
+        <div className="import-card-head"><span className="import-icon"><FileUp size={18} /></span><div><p className="import-title">{t("小宇宙和其他播客 App")}</p><p className="muted small">{t("导入订阅文件：OPML（小宇宙、Pocket Casts、Overcast 等），或 Google Takeout（.zip / .csv）、cookies.txt、NewPipe、FreeTube。")}</p></div></div>
         <div className="import-row-actions">
           <button className="btn sm" onClick={() => fileInput.current?.click()} disabled={busy != null}>{busy === "file" ? <Loader2 size={13} className="spin" /> : null} {t("选择文件")}</button>
-          <input ref={fileInput} type="file" accept=".opml,.xml,.csv,.json,.db,.txt" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void fromFile(f); e.target.value = ""; }} />
+          <input ref={fileInput} type="file" accept=".opml,.xml,.csv,.json,.db,.txt,.zip" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void fromFile(f); e.target.value = ""; }} />
         </div>
         <details className="import-how small">
           <summary>{t("小宇宙怎么导出？")}</summary>
           <ol><li>{t("打开小宇宙 App，进入「我的」→「订阅」")}</li><li>{t("点右上角的分享按钮，选「导出 OPML」")}</li><li>{t("把文件存到电脑上，在这里选择它")}</li></ol>
         </details>
       </div>
-      {error && <p className="error-text">{error}</p>}
+      {error && (
+        <div className="import-err-wrap">
+          <p className="error-text">{error}</p>
+          {browserFailed && (
+            <button type="button" className="btn primary sm" onClick={() => void (signedIn ? fromSubcast() : startYtSignIn())} disabled={busy != null || ytWaiting}>
+              {signedIn ? t("改用已登录的 YouTube 导入") : t("改用 SubCast 登录 YouTube 并导入")}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }
