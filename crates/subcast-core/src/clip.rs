@@ -71,6 +71,15 @@ fn ext_of(url: &str) -> Option<String> {
 
 /// Decodes `[start - BEFORE, end + AFTER]` of the first audio track, mixed to mono at 16 kHz.
 pub fn cut(src: Box<dyn MediaSource>, ext: Option<&str>, start: f64, end: f64) -> Result<Vec<f32>> {
+    cut_window(src, ext, start, end, true)
+}
+
+/// Decodes `[start, end]` of the first audio track without lead-in/tail padding or fade, for alignment probes.
+pub fn cut_exact(src: Box<dyn MediaSource>, ext: Option<&str>, start: f64, end: f64) -> Result<Vec<f32>> {
+    cut_window(src, ext, start, end, false)
+}
+
+fn cut_window(src: Box<dyn MediaSource>, ext: Option<&str>, start: f64, end: f64, clip_pad: bool) -> Result<Vec<f32>> {
     let mss = MediaSourceStream::new(src, Default::default());
     let mut hint = Hint::new();
     if let Some(e) = ext { hint.with_extension(e); }
@@ -80,8 +89,21 @@ pub fn cut(src: Box<dyn MediaSource>, ext: Option<&str>, start: f64, end: f64) -
     let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some()).ok_or_else(|| anyhow!("没有音轨"))?; // i18n-ignore (never shown: the interface falls back to the system voice)
     let (id, rate, tb) = (track.id, track.codec_params.sample_rate.unwrap_or(44100), track.codec_params.time_base);
     let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| anyhow!("不支持的音频编码：{e}"))?; // i18n-ignore (never shown: the interface falls back to the system voice)
-    let from = (start - BEFORE).max(0.0);
-    let to = end + AFTER;
+    decode_segment(format.as_mut(), decoder.as_mut(), id, rate, tb, start, end, clip_pad)
+}
+
+fn decode_segment(
+    format: &mut dyn symphonia::core::formats::FormatReader,
+    decoder: &mut dyn symphonia::core::codecs::Decoder,
+    id: u32,
+    rate: u32,
+    tb: Option<symphonia::core::units::TimeBase>,
+    start: f64,
+    end: f64,
+    clip_pad: bool,
+) -> Result<Vec<f32>> {
+    let from = if clip_pad { (start - BEFORE).max(0.0) } else { start.max(0.0) };
+    let to = if clip_pad { end + AFTER } else { end };
     // Without a seek the decoder would read the whole episode up to the sentence: give up instead.
     if from > 1.0 {
         let t = Time::new(from.floor() as u64, from.fract());
@@ -117,11 +139,52 @@ pub fn cut(src: Box<dyn MediaSource>, ext: Option<&str>, start: f64, end: f64) -
         }
     }
     let mut out = r.finish();
-    // Short fades, so the clip doesn't start or stop with a click.
-    let fade = (RATE as usize / 50).min(out.len() / 2);
-    let n = out.len();
-    for i in 0..fade { let g = i as f32 / fade as f32; out[i] *= g; out[n - 1 - i] *= g; }
+    if clip_pad {
+        // Short fades, so the clip doesn't start or stop with a click.
+        let fade = (RATE as usize / 50).min(out.len() / 2);
+        let n = out.len();
+        for i in 0..fade { let g = i as f32 / fade as f32; out[i] *= g; out[n - 1 - i] *= g; }
+    }
     Ok(out)
+}
+
+fn cut_multi(src: Box<dyn MediaSource>, ext: Option<&str>, windows: &[(f64, f64)]) -> Result<(Option<f64>, Vec<Vec<f32>>)> {
+    let mss = MediaSourceStream::new(src, Default::default());
+    let mut hint = Hint::new();
+    if let Some(e) = ext { hint.with_extension(e); }
+    let probed = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).map_err(|e| anyhow!("无法识别音频格式：{e}"))?; // i18n-ignore
+    let mut format = probed.format;
+    let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some()).ok_or_else(|| anyhow!("没有音轨"))?; // i18n-ignore
+    let (id, rate, tb) = (track.id, track.codec_params.sample_rate.unwrap_or(44100), track.codec_params.time_base);
+    let duration_secs = track.codec_params.n_frames.and_then(|n| {
+        tb.map(|t| { let tm = t.calc_time(n); tm.seconds as f64 + tm.frac })
+            .or_else(|| (rate > 0).then(|| n as f64 / rate as f64))
+    });
+    let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| anyhow!("不支持的音频编码：{e}"))?; // i18n-ignore
+    let mut order: Vec<(usize, f64, f64)> = windows.iter().enumerate().map(|(i, &(s, e))| (i, s, e)).collect();
+    order.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut out = vec![Vec::new(); windows.len()];
+    for (idx, start, end) in order {
+        out[idx] = decode_segment(format.as_mut(), decoder.as_mut(), id, rate, tb, start, end, false).unwrap_or_default();
+    }
+    Ok((duration_secs, out))
+}
+
+/// Fetches only the requested `[start, end]` windows from a remote URL via HTTP Range requests, reusing one
+/// header probe and chunk cache across all seeks. Returns `(duration_secs, total_bytes, pcm_16k_windows)`.
+pub fn cut_url_windows(rt: tokio::runtime::Handle, url: String, windows: &[(f64, f64)]) -> Result<(Option<f64>, u64, Vec<Vec<f32>>)> {
+    let ranged = Ranged::open(rt, url)?;
+    let total_bytes = ranged.len;
+    let ext = ext_of(&ranged.url);
+    let (dur, pcms) = cut_multi(Box::new(ranged), ext.as_deref(), windows)?;
+    Ok((dur, total_bytes, pcms))
+}
+
+/// Extracts exact `[start, end]` 16 kHz mono windows from a local audio file, sharing one FormatReader pass.
+pub fn cut_file_windows(path: &Path, windows: &[(f64, f64)]) -> Result<Vec<Vec<f32>>> {
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_string);
+    let (_, pcms) = cut_multi(Box::new(std::fs::File::open(path)?), ext.as_deref(), windows)?;
+    Ok(pcms)
 }
 
 /// A remote file read through HTTP range requests in 96 KB pieces, two at a time, for the decoder (which only needs the

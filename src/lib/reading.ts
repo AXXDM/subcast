@@ -61,9 +61,27 @@ export function setSubLift(v: number) {
   void useStore.getState().saveSettings({ subtitleLift: Math.round(Math.min(70, Math.max(-4, v)) * 10) / 10 }, true);
 }
 
+export const READ_SIZE = { sm: "14.5px", md: "16px", lg: "18px" } as const;
+export const READ_LEADING = { tight: "1.65", normal: "1.85", loose: "2.05" } as const;
+
 export function useReadingSettings() {
   // Only these fields: subscribing to all settings re-rendered the whole app on any change.
-  const s = useStore(useShallow((x) => ({ subtitleSize: x.settings.subtitleSize, subtitleScale: x.settings.subtitleScale, subtitleOrigScale: x.settings.subtitleOrigScale, subtitleLift: x.settings.subtitleLift, subtitleFont: x.settings.subtitleFont, subtitleLook: x.settings.subtitleLook, subtitleOrder: x.settings.subtitleOrder, chatSize: x.settings.chatSize, chatScale: x.settings.chatScale, audioNextLine: x.settings.audioNextLine })));
+  const s = useStore(useShallow((x) => ({
+    subtitleSize: x.settings.subtitleSize,
+    subtitleScale: x.settings.subtitleScale,
+    subtitleOrigScale: x.settings.subtitleOrigScale,
+    subtitleLift: x.settings.subtitleLift,
+    subtitleFont: x.settings.subtitleFont,
+    subtitleLook: x.settings.subtitleLook,
+    subtitleOrder: x.settings.subtitleOrder,
+    chatSize: x.settings.chatSize,
+    chatScale: x.settings.chatScale,
+    audioNextLine: x.settings.audioNextLine,
+    readFont: x.settings.readFont,
+    readSize: x.settings.readSize,
+    readLeading: x.settings.readLeading,
+    readPaper: x.settings.readPaper,
+  })));
   useEffect(() => {
     const root = document.documentElement.style;
     root.setProperty("--sub-scale", String(subScale(s)));
@@ -76,5 +94,12 @@ export function useReadingSettings() {
     document.documentElement.dataset.subLook = s.subtitleLook ?? "outline";
     document.documentElement.dataset.subOrder = s.subtitleOrder ?? "zh-first";
     document.documentElement.dataset.nextLine = s.audioNextLine ? "on" : "off";
-  }, [s.subtitleSize, s.subtitleScale, s.subtitleOrigScale, s.subtitleLift, s.subtitleFont, s.subtitleLook, s.subtitleOrder, s.chatSize, s.chatScale, s.audioNextLine]);
+
+    const rf = s.readFont && s.readFont !== "sans" ? POSTER_FONTS.find((x) => x.id === s.readFont) : null;
+    if (rf?.css) void loadCss(rf.css).catch(() => {});
+    root.setProperty("--read-font", rf ? `${rf.family}, var(--font, system-ui)` : "var(--font, system-ui)");
+    root.setProperty("--read-size", READ_SIZE[s.readSize ?? "md"]);
+    root.setProperty("--read-leading", READ_LEADING[s.readLeading ?? "normal"]);
+    document.documentElement.dataset.readPaper = s.readPaper ?? "default";
+  }, [s.subtitleSize, s.subtitleScale, s.subtitleOrigScale, s.subtitleLift, s.subtitleFont, s.subtitleLook, s.subtitleOrder, s.chatSize, s.chatScale, s.audioNextLine, s.readFont, s.readSize, s.readLeading, s.readPaper]);
 }

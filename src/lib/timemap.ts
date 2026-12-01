@@ -1,6 +1,7 @@
 // Subtitle time ↔ the playing file's time, for episodes whose audio was re-cut or got other ads than the file the
 // subtitles were made from (src-tauri/src/align.rs builds the map). Everything outside the player works in subtitle
 // time; only the audio element's clock is in the playing file's time.
+import { listen } from "@tauri-apps/api/event";
 import { api, errorText } from "./api";
 import { t } from "./i18n";
 import { useStore } from "../store";
@@ -94,9 +95,16 @@ export async function alignCurrent(force = false) {
   if (s.align?.id === ep.id && s.align.status === "working") return;
   const was = s.align?.id === ep.id ? s.align : null;
   s.set({ align: { id: ep.id, status: "working", map: was?.map ?? null, path: was?.path ?? null, localBytes: was?.localBytes ?? 0 } });
+  const unlisten = await listen<{ episodeId: string; map?: TimeMap | null }>("align", (e) => {
+    if (e.payload.episodeId !== ep.id || !e.payload.map) return;
+    const st = useStore.getState();
+    if (st.current?.id !== ep.id) return;
+    const cur = st.align?.id === ep.id ? st.align : null;
+    st.set({ align: { id: ep.id, status: "working", map: e.payload.map, path: cur?.path ?? null, localBytes: e.payload.map.playBytes || cur?.localBytes || 0 } });
+  }).catch(() => null);
   try {
-    // Subtitles that never said which file they fit are compared by listening, with the local speech model.
-    const r = await api.alignAudio(ep.id, force, force ? s.settings.asrModel : undefined);
+    // Subtitles without audio fingerprints use sparse playhead-first local ASR probes + VAD refinement silently when ready.
+    const r = await api.alignAudio(ep.id, force, s.settings.asrModel, s.rawTime ?? s.time ?? 0);
     if (useStore.getState().current?.id !== ep.id) return;
     useStore.getState().set({ align: { id: ep.id, ...r } });
     if (force && r.status === "aligned") useStore.getState().notify(t("字幕已按你听到的音频重新对齐"));
@@ -105,6 +113,8 @@ export async function alignCurrent(force = false) {
   } catch (e) {
     if (useStore.getState().current?.id === ep.id) useStore.getState().set({ align: { id: ep.id, status: "failed", map: was?.map ?? null, path: was?.path ?? null, localBytes: was?.localBytes ?? 0 } });
     if (force) useStore.getState().notify(t("没能自动对齐：{error}", { error: errorText(e) }));
+  } finally {
+    unlisten?.();
   }
 }
 

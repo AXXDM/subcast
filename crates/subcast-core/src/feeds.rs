@@ -99,10 +99,35 @@ pub fn channel_feed(channel_id: &str) -> String {
     format!("https://www.youtube.com/feeds/videos.xml?playlist_id=UULF{}", &channel_id[2..])
 }
 
+fn youtube_host(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| host == "youtube.com" || host.ends_with(".youtube.com"))
+}
+
+pub fn is_youtube_channel_id(id: &str) -> bool {
+    id.len() == 24 && id.starts_with("UC")
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub fn is_youtube_video_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 pub fn youtube_video_id(url: &str) -> Option<String> {
-    re(r"(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|live/|embed/)|youtu\.be/)([A-Za-z0-9_-]{11})")
-        .captures(url)
-        .map(|c| c[1].to_string())
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let mut path = parsed.path_segments()?;
+    let first = path.next()?;
+    let id = if parsed.host_str() == Some("youtu.be") {
+        first.to_string()
+    } else if youtube_host(&parsed) {
+        match first {
+            "watch" => parsed.query_pairs().find(|(key, _)| key == "v")?.1.into_owned(),
+            "shorts" | "live" | "embed" => path.next()?.to_string(),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    is_youtube_video_id(&id).then_some(id)
 }
 
 /// Works out what a pasted link points at. May fetch a page (YouTube handles, Apple Podcasts ids, HTML pages).
@@ -390,7 +415,7 @@ pub fn parse_feed_limit(xml: &str, feed_url: &str, limit: usize) -> Result<(Show
             });
         }
         let cover = episodes.first().and_then(|e| e.cover.clone());
-        let show = Show { id: show_id, kind: if youtube { "youtube" } else { "podcast" }.into(), title, author, cover, feed_url: feed_url.into(), link, description: None, updated_at: now_ms(), unplayed: 0 };
+        let show = Show { id: show_id, kind: if youtube { "youtube" } else { "podcast" }.into(), title, author, cover, feed_url: feed_url.into(), link, description: None, updated_at: now_ms(), unplayed: 0, ..Default::default() };
         return Ok((show, episodes));
     }
     let channel = child(root, "channel").ok_or_else(|| anyhow!("不是 RSS 订阅源"))?;
@@ -442,6 +467,7 @@ pub fn parse_feed_limit(xml: &str, feed_url: &str, limit: usize) -> Result<(Show
         description: text_of(plain_child(channel, "description")).map(|d| d.chars().take(2000).collect()),
         updated_at: now_ms(),
         unplayed: 0,
+        ..Default::default()
     };
     Ok((show, episodes))
 }
@@ -727,6 +753,7 @@ fn apple_show_from_results(
         description: None,
         updated_at: now_ms(),
         unplayed: 0,
+        ..Default::default()
     };
     let episodes = merge_episodes(Vec::new(), parse_apple_episodes(show_id, results));
     Ok((show, episodes))
@@ -750,6 +777,7 @@ async fn xiaoyuzhou_web_show(url: &str) -> Result<(Show, Vec<Episode>)> {
         description: p["description"].as_str().map(String::from),
         updated_at: now_ms(),
         unplayed: 0,
+        ..Default::default()
     };
     Ok((show, episodes))
 }
@@ -864,7 +892,7 @@ pub async fn fetch_show(feed_url: &str, kind: &str) -> Result<(Show, Vec<Episode
     if feed_url.contains("podcasts.apple.com/") && re(r"/id\d+").is_match(feed_url) {
         return apple_podcast_show(feed_url).await;
     }
-    match net::get_text(feed_url).await {
+    let res = match net::get_text(feed_url).await {
         Ok(xml) => {
             if is_xyzfm_blocked(&xml) {
                 if let Some(aid) = lookup_feed_apple(feed_url) {
@@ -910,7 +938,20 @@ pub async fn fetch_show(feed_url: &str, kind: &str) -> Result<(Show, Vec<Episode
             }
             Err(err)
         }
+    };
+    if !res.as_ref().is_ok_and(|(_, eps)| !eps.is_empty()) && feed_url.contains("playlist_id=UULF") {
+        if let Some(id) = youtube_channel_id_from_feed(feed_url) {
+            let all = format!("https://www.youtube.com/feeds/videos.xml?channel_id={id}");
+            if let Ok(xml) = net::get_text(&all).await {
+                if let Ok((show, eps)) = parse_feed(&xml, feed_url) {
+                    if !eps.is_empty() {
+                        return Ok((show, eps));
+                    }
+                }
+            }
+        }
     }
+    res
 }
 
 /// Channel id carried by a YouTube uploads feed. The show cover in that feed is a video thumbnail, not the avatar.
@@ -988,8 +1029,11 @@ pub struct SearchResult {
 /// Channels first (they carry video), then podcasts. Either search may fail on its own (YouTube is
 /// unreachable without a proxy in mainland China); only when both fail is it an error.
 pub async fn search_podcasts(term: &str, country: &str) -> Result<Vec<SearchResult>> {
-    let (yt, pods) = tokio::join!(search_youtube_channels(term), search_apple(term, country));
-    let mut out = yt.unwrap_or_default();
+    let (yt, pods) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(8), search_youtube_channels(term)),
+        search_apple(term, country)
+    );
+    let mut out = yt.ok().and_then(|r| r.ok()).unwrap_or_default();
     match pods {
         Ok(p) => out.extend(p),
         Err(e) if out.is_empty() => return Err(e),
@@ -1005,7 +1049,7 @@ pub(crate) async fn search_youtube_channels(term: &str) -> Result<Vec<SearchResu
     let mut found = Vec::new();
     for attempt in 0..3 {
         let html = net::get_text(&format!("https://www.youtube.com/results?search_query={}&sp=EgIQAg%253D%253D", urlencoding::encode(term))).await?;
-        if let Some(json) = re(r"var ytInitialData = (\{.*?\});</script>").captures(&html) {
+        if let Some(json) = re(r"(?s)\bvar\s+ytInitialData\s*=\s*(\{.*?\});\s*</script>").captures(&html) {
             if let Ok(data) = serde_json::from_str::<serde_json::Value>(&json[1]) { collect_channels(&data, &mut found, MAX); }
         }
         if !found.is_empty() || attempt == 2 { break; }
@@ -1028,8 +1072,12 @@ fn collect_channels(v: &serde_json::Value, out: &mut Vec<SearchResult>, max: usi
     match v {
         serde_json::Value::Object(m) => {
             if let Some(c) = m.get("channelRenderer") {
-                if let (Some(id), Some(title)) = (c["channelId"].as_str(), c["title"]["simpleText"].as_str()) {
-                    if id.starts_with("UC") && id.len() == 24 {
+                if let (Some(id), Some(title)) = (
+                    c["channelId"].as_str().filter(|id| is_youtube_channel_id(id)),
+                    c["title"]["simpleText"].as_str().or_else(|| c["title"]["runs"][0]["text"].as_str()).filter(|s| !s.is_empty()),
+                ) {
+                    let feed_url = channel_feed(id);
+                    if !out.iter().any(|r| r.feed_url == feed_url) {
                         let cover = c["thumbnail"]["thumbnails"].as_array().and_then(|t| t.last()).and_then(|t| t["url"].as_str())
                             .map(|u| if u.starts_with("//") { format!("https:{u}") } else { u.to_string() });
                         out.push(SearchResult {
@@ -1037,7 +1085,7 @@ fn collect_channels(v: &serde_json::Value, out: &mut Vec<SearchResult>, max: usi
                             // The handle (@name); YouTube puts it in subscriberCountText in the current layout.
                             author: c["subscriberCountText"]["simpleText"].as_str().filter(|h| h.starts_with('@')).unwrap_or("YouTube").into(),
                             cover,
-                            feed_url: channel_feed(id),
+                            feed_url,
                             genre: None,
                             episodes: None,
                             source: Some("youtube".into()),
@@ -1324,6 +1372,30 @@ mod tests {
         assert_eq!(eps.len(), 1);
         assert_eq!(eps[0].title, "Ep 1 & 2");
         assert_eq!(eps[0].audio_url.as_deref(), Some("https://x/1.mp3?k=1&v=2"));
+    }
+
+    #[tokio::test]
+    async fn youtube_links_keep_video_and_channel_identity() {
+        let video = "M7lc1UVf-VE";
+        for url in [
+            "https://m.youtube.com/watch?si=TY6qWRhJ5nkNq8pv&v=M7lc1UVf-VE",
+            "https://youtu.be/M7lc1UVf-VE",
+            "https://www.youtube.com/embed/M7lc1UVf-VE",
+        ] {
+            let Source::YouTubeVideo(id) = resolve(url).await.unwrap() else { panic!("video URL"); };
+            assert_eq!(id, video);
+        }
+        assert!(youtube_video_id("https://m.youtube.com/watch?v=M7lc1UVf-VE-longer").is_none());
+        let channel_id = "UCLA_DiR1FfKNvjuUpBHmylQ";
+        let feed = channel_feed(channel_id);
+        let Source::Feed(channel) = resolve("https://www.youtube.com/channel/UCLA_DiR1FfKNvjuUpBHmylQ/videos").await.unwrap()
+            else { panic!("channel URL"); };
+        let Source::Feed(playlist) = resolve("https://www.youtube.com/playlist?list=UULFLA_DiR1FfKNvjuUpBHmylQ").await.unwrap()
+            else { panic!("playlist URL"); };
+        assert_eq!(channel, feed);
+        assert_eq!(playlist, feed);
+        assert_eq!(youtube_channel_id_from_feed(&feed).as_deref(), Some(channel_id));
+        assert_eq!(youtube_channel_id_from_feed("https://www.youtube.com/feeds/videos.xml?channel_id=UCLA_DiR1FfKNvjuUpBHmylQ").as_deref(), Some(channel_id));
     }
 
     #[tokio::test]

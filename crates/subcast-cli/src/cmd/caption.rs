@@ -200,7 +200,7 @@ pub async fn run_align(
     out: Out,
 ) -> Result<(), CliError> {
     let ep = resolve_or_ingest_episode(ctx, &args.reference).await?;
-    let aligned = ops::align_audio(ctx, &ep.id, args.force, args.model.as_deref(), sink).await?;
+    let aligned = ops::align_audio(ctx, &ep.id, args.force, args.model.as_deref(), None, sink).await?;
     out.ok(&aligned, || {
         println!(
             "Align status for {}: {} (bytes: {})",

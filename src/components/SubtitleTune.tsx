@@ -10,6 +10,7 @@ import { subtitleModeFor, subtitleModePatch, type SubtitleMode } from "../lib/se
 import { ACTIONS, prettyCombo } from "../lib/shortcuts";
 import { Seg, SubSizeSliders } from "./ReadingSettings";
 import { switchToOriginalAudio, toggleTheater, wantsOriginalAudio } from "./Players";
+import { Tooltip } from "./Tooltip";
 
 export function SubtitleTune({ ep }: { ep?: Episode }) {
   const [open, setOpen] = useState(false);
@@ -44,7 +45,9 @@ export function SubtitleTune({ ep }: { ep?: Episode }) {
   const keys = [keyOf("subBigger"), keyOf("subSmaller")].filter(Boolean).map(prettyCombo).join(" / ");
   return (
     <div className={`sub-tune ${open ? "open" : ""}`} ref={box} onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
-      <button className="sub-tune-btn" title={t("调整字幕")} aria-label={t("调整字幕")} aria-expanded={open} onClick={() => setOpen(!open)}><ALargeSmall size={17} /></button>
+      <Tooltip label={t("调整字幕")} disabled={open}>
+        <button className="sub-tune-btn" aria-label={t("调整字幕")} aria-expanded={open} onClick={() => setOpen(!open)}><ALargeSmall size={17} /></button>
+      </Tooltip>
       {open && (
         <div className="sub-tune-pop" role="dialog" aria-label={t("调整字幕")}>
           <SubSizeSliders />

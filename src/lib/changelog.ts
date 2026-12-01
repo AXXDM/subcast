@@ -15,6 +15,16 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.3.18",
+    date: "2026-11-30",
+    items: [
+      { kind: "new", text: tk("全新跨播客多轮研究工作台与悬浮播客封面播放球，支持自由拖拽、固定展开与无抖动资料库视图") },
+      { kind: "new", text: tk("音频播放器升级为卡拉 OK 逐词高亮字幕，并重做桌面端字幕获取阶段卡与悬浮引擎选择器") },
+      { kind: "improve", text: tk("P0–P2 全栈自动字幕校准：无声纹自动触发抽样、HTTP Range 播放点优先秒级同步与 VAD 毫秒级精修") },
+      { kind: "fix", text: tk("支持直拉 YouTube 首映 / HLS WebVTT 字幕与格式降级，拦截直播流音频下载无限等待，并修复金句收藏日期显示") },
+    ],
+  },
+  {
     version: "0.3.17",
     date: "2026-11-30",
     items: [

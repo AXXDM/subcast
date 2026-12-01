@@ -50,6 +50,33 @@ pub struct ShowHit {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LibraryHit {
+    pub episode: Episode,
+    pub show_title: String,
+    pub source: &'static str,
+    pub time: Option<f64>,
+    pub snippet: String,
+    pub score: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedShow {
+    pub id: String,
+    pub title: String,
+    pub count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryStats {
+    pub indexed_episodes: usize,
+    pub indexed_shows: usize,
+    pub shows: Vec<IndexedShow>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TrackChoice {
     pub language: String,
     pub auto: bool,
@@ -306,8 +333,23 @@ pub async fn with_channel_avatar(mut show: Show, existing: Option<String>) -> Sh
 pub async fn add_subscription(ctx: &CoreCtx, input: &str) -> Result<Added> {
     match fetch_input(ctx, input).await? {
         Fetched::Single(ep) => Ok(Added { show: None, episode: Some(ep) }),
-        Fetched::Show(show, eps) => {
-            let show = with_channel_avatar(show, None).await;
+        Fetched::Show(mut show, mut eps) => {
+            let mut existing_cover = None;
+            if let Some(channel) = feeds::youtube_channel_id_from_feed(&show.feed_url) {
+                let shows = db::list_shows(&ctx.db.lock())?;
+                if let Some(existing) = shows.into_iter().find(|s| {
+                    feeds::youtube_channel_id_from_feed(&s.feed_url).as_deref() == Some(channel.as_str())
+                }) {
+                    show.id = existing.id;
+                    show.feed_url = existing.feed_url;
+                    existing_cover = existing.cover;
+                    for ep in &mut eps {
+                        ep.id = short_hash(&format!("{}:{}", show.id, ep.guid), 20);
+                        ep.show_id = show.id.clone();
+                    }
+                }
+            }
+            let show = with_channel_avatar(show, existing_cover).await;
             store(ctx, &show, &eps)?;
             Ok(Added { show: Some(show), episode: None })
         }
@@ -653,12 +695,29 @@ pub async fn fetch_official_transcript(ctx: &CoreCtx, episode_id: &str, lang: Op
         None if ep.transcript_type.as_deref() == Some("qiaomu") => match &ep.link {
             Some(link) => {
                 let d = qiaomu::detail(link).await?;
-                d.transcript.map(|text| Transcript {
-                    episode_id: ep.id.clone(),
-                    source: "qiaomu".into(),
-                    language: "auto".into(),
-                    segments: qiaomu::transcript_segments(&text, ep.duration.unwrap_or(3600.0)),
-                })
+                let audio = ep.audio_url.as_deref().or(d.audio.as_deref());
+                let timed = match audio {
+                    Some(u) => qiaomu::timed_transcript(u).await,
+                    None => None,
+                };
+                if let (Some(a), None) = (&d.audio, &ep.audio_url) {
+                    let _ = db::set_audio_url(&ctx.db.lock(), &ep.id, a);
+                }
+                if let Some(segs) = timed {
+                    Some(Transcript {
+                        episode_id: ep.id.clone(),
+                        source: "qiaomu-timed".into(),
+                        language: "auto".into(),
+                        segments: segs,
+                    })
+                } else {
+                    d.transcript.map(|text| Transcript {
+                        episode_id: ep.id.clone(),
+                        source: "qiaomu".into(),
+                        language: "auto".into(),
+                        segments: qiaomu::transcript_segments(&text, ep.duration.unwrap_or(3600.0)),
+                    })
+                }
             }
             None => None,
         },
@@ -699,6 +758,37 @@ pub async fn qiaomu_detail(ctx: &CoreCtx, episode_id: &str) -> Result<qiaomu::De
         let _ = db::set_blob(&conn, &ep.id, "deep-read", h);
     }
     Ok(qiaomu::Detail { transcript: None, ..d })
+}
+
+/// Official proofread transcript Markdown from the podcast website (e.g. nexttoken.tv), cached once per episode.
+pub async fn official_transcript_doc(ctx: &CoreCtx, episode_id: &str) -> Result<Option<String>> {
+    let (ep, show_title, feed_url) = {
+        let conn = ctx.db.lock();
+        if let Some(cached) = db::get_blob(&conn, episode_id, "official-doc")?.filter(|s| !s.is_empty()) {
+            return Ok(Some(cached));
+        }
+        let Some(ep) = db::get_episode(&conn, episode_id)? else {
+            return Ok(None);
+        };
+        let show = db::get_show(&conn, &ep.show_id)?;
+        let st = show
+            .as_ref()
+            .map(|s| s.title.clone())
+            .or_else(|| ep.show_title.clone())
+            .unwrap_or_default();
+        let fu = show.map(|s| s.feed_url).unwrap_or_default();
+        (ep, st, fu)
+    };
+    let Some(url) = qiaomu::nexttoken_transcript_url(&show_title, &feed_url, &ep.title, ep.link.as_deref()) else {
+        return Ok(None);
+    };
+    match qiaomu::fetch_nexttoken_markdown(&url).await {
+        Ok(Some(md)) => {
+            db::set_blob(&ctx.db.lock(), episode_id, "official-doc", &md)?;
+            Ok(Some(md))
+        }
+        Ok(None) | Err(_) => Ok(None),
+    }
 }
 
 pub async fn learn_clip(ctx: &CoreCtx, episode_id: &str, start: f64, end: f64) -> Result<String> {
@@ -997,11 +1087,177 @@ pub fn audio_ref(ctx: &CoreCtx, episode_id: &str) -> Option<align::AudioRef> {
         .filter(|r| r.fp.is_some())
 }
 
+fn emit_align(sink: &dyn ProgressSink, episode_id: &str, progress: Option<f64>, stage: Option<&str>, map: Option<align::TimeMap>) {
+    sink.emit(ProgressEvent::Align {
+        episode_id: episode_id.to_string(),
+        progress,
+        stage: stage.map(str::to_string),
+        map,
+    });
+}
+
+fn is_model_ready(data: &Path, id: &str) -> bool {
+    asr::resolve(data, id).is_some_and(|spec| {
+        spec.path.is_file() && (spec.engine != "qwen3" || asr::find_crispasr(data).is_some())
+    })
+}
+
+fn pick_installed_asr_model(data: &Path, preferred: Option<&str>) -> Option<String> {
+    if let Some(p) = preferred.filter(|id| is_model_ready(data, id)) {
+        return Some(p.to_string());
+    }
+    for cand in ["small", "base", "large-v3-turbo", "qwen3-asr"] {
+        if is_model_ready(data, cand) {
+            return Some(cand.to_string());
+        }
+    }
+    asr::list_models(data)
+        .into_iter()
+        .find(|m| m.installed && is_model_ready(data, &m.id))
+        .map(|m| m.id)
+}
+
+async fn run_probe_from_pcms(
+    ctx: &CoreCtx,
+    pcms: &[(f64, Vec<f32>)],
+    model: &str,
+    t: &Transcript,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<(f64, f64)>> {
+    let valid: Vec<(f64, &Vec<f32>)> = pcms.iter().filter(|(_, v)| !v.is_empty()).map(|(s, v)| (*s, v)).collect();
+    if valid.is_empty() {
+        return Ok(vec![]);
+    }
+    let spec = asr::resolve(&ctx.data, model).ok_or_else(|| anyhow!("未知模型"))?;
+    if !spec.path.is_file() {
+        return Err(anyhow!("先在「语音识别」里下载一个本机模型，才能自动比对"));
+    }
+    let work = ctx.data.join("work").join(format!("align-{}", uuid::Uuid::new_v4().simple()));
+    tokio::fs::create_dir_all(&work).await?;
+    let wav = work.join("probes.wav");
+    let slot = (align::SLOT_SECS * 16000.0) as usize;
+    let mut all: Vec<f32> = Vec::with_capacity(slot * valid.len());
+    let mut starts: Vec<f64> = Vec::with_capacity(valid.len());
+    for &(s, pcm) in &valid {
+        starts.push(s);
+        let len_before = all.len();
+        all.extend_from_slice(&pcm[..pcm.len().min(slot)]);
+        all.resize(len_before + slot, 0.0);
+    }
+    let w2 = wav.clone();
+    let wrote = tokio::task::spawn_blocking(move || asr::write_wav(&w2, &all)).await?;
+    let heard = match wrote {
+        Err(err) => Err(err),
+        Ok(()) if spec.engine == "qwen3" => match asr::find_crispasr(&ctx.data) {
+            Some(bin) => asr::run_crispasr(&bin, &spec.path, &wav, &t.language, &asr::AsrContext::default(), cancel, |_| {}).await,
+            None => Err(anyhow!("Qwen3-ASR 识别程序还没准备好，先转写一集就会自动安装")),
+        },
+        Ok(()) => asr::run_worker(&wav, &spec.path, &t.language, "", cancel, |_| {}).await.map(|r| r.segments),
+    };
+    let _ = tokio::fs::remove_dir_all(&work).await;
+    let heard = heard?;
+    let raw = align::probe_anchors(&t.segments, &heard, &starts);
+    // P2: Refine each coarse anchor against exact 16 kHz audio VAD envelopes within ±2.5 s.
+    let refined = raw
+        .into_iter()
+        .map(|anchor| {
+            let play_t = anchor.1;
+            if let Some(&(start, pcm)) = valid.iter().min_by(|(s1, _), (s2, _)| {
+                ((s1 + align::PROBE_SECS * 0.5) - play_t)
+                    .abs()
+                    .total_cmp(&((s2 + align::PROBE_SECS * 0.5) - play_t).abs())
+            }) {
+                align::refine_anchor_vad(&t.segments, pcm, start, anchor)
+            } else {
+                anchor
+            }
+        })
+        .collect();
+    Ok(refined)
+}
+
+async fn cut_probe_windows(url_or_path: std::result::Result<&str, &Path>, starts: &[f64]) -> Result<(Option<f64>, Option<u64>, Vec<(f64, Vec<f32>)>)> {
+    if starts.is_empty() {
+        return Ok((None, None, vec![]));
+    }
+    let windows: Vec<(f64, f64)> = starts.iter().map(|&s| (s, s + align::PROBE_SECS)).collect();
+    let st = starts.to_vec();
+    match url_or_path {
+        Ok(url) => {
+            let u = url.to_string();
+            let rt = tokio::runtime::Handle::current();
+            let (dur, bytes, pcms) = tokio::task::spawn_blocking(move || clip::cut_url_windows(rt, u, &windows)).await??;
+            Ok((dur, Some(bytes), st.into_iter().zip(pcms).collect()))
+        }
+        Err(path) => {
+            let p = path.to_path_buf();
+            let pcms = tokio::task::spawn_blocking(move || clip::cut_file_windows(&p, &windows)).await??;
+            Ok((None, None, st.into_iter().zip(pcms).collect()))
+        }
+    }
+}
+
+async fn run_staged_probes(
+    ctx: &CoreCtx,
+    episode_id: &str,
+    src: std::result::Result<&str, &Path>,
+    secs_est: f64,
+    play_bytes_hint: u64,
+    playhead: Option<f64>,
+    model: &str,
+    t: &Transcript,
+    cancel: &Arc<AtomicBool>,
+    sink: &dyn ProgressSink,
+) -> Result<Option<(u64, Vec<align::Piece>)>> {
+    emit_align(sink, episode_id, Some(0.1), Some("quick"), None);
+    let quick_starts = align::quick_probe_starts(secs_est, playhead);
+    let (dur_opt, bytes_opt, quick_pcms) = cut_probe_windows(src, &quick_starts).await?;
+    if !quick_pcms.iter().any(|(_, v)| !v.is_empty()) {
+        return Ok(None);
+    }
+    let bytes = bytes_opt.unwrap_or(play_bytes_hint);
+    let secs = dur_opt.filter(|&d| d > 30.0).unwrap_or(secs_est);
+    let mut anchors = run_probe_from_pcms(ctx, &quick_pcms, model, t, cancel.clone()).await?;
+    let quick_pieces = align::map_anchors(&anchors);
+    if !quick_pieces.is_empty() {
+        let quick_map = align::TimeMap { play_bytes: bytes, method: "probe".into(), pieces: quick_pieces };
+        emit_align(sink, episode_id, Some(0.5), Some("refine"), Some(quick_map));
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow!("已取消"));
+    }
+    let full_starts: Vec<f64> = align::probe_starts(secs, 180.0)
+        .into_iter()
+        .filter(|s| quick_starts.iter().all(|q| (s - q).abs() >= 25.0))
+        .collect();
+    if !full_starts.is_empty() {
+        if let Ok((_, _, full_pcms)) = cut_probe_windows(src, &full_starts).await {
+            if let Ok(more) = run_probe_from_pcms(ctx, &full_pcms, model, t, cancel.clone()).await {
+                anchors.extend(more);
+            }
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow!("已取消"));
+    }
+    let refine_starts = align::refine_starts(&anchors);
+    if !refine_starts.is_empty() {
+        if let Ok((_, _, ref_pcms)) = cut_probe_windows(src, &refine_starts).await {
+            if let Ok(more) = run_probe_from_pcms(ctx, &ref_pcms, model, t, cancel.clone()).await {
+                anchors.extend(more);
+            }
+        }
+    }
+    Ok(Some((bytes, align::map_anchors(&anchors))))
+}
+
 pub async fn align_audio(
     ctx: &CoreCtx,
     episode_id: &str,
     force: bool,
     model: Option<&str>,
+    playhead: Option<f64>,
     sink: &dyn ProgressSink,
 ) -> Result<Aligned> {
     let (ep, aref, saved) = {
@@ -1024,7 +1280,7 @@ pub async fn align_audio(
         return none("same");
     };
     if let Some(m) = saved {
-        let fits = m.play_bytes == local_bytes || (m.method == "same" && local.is_none());
+        let fits = m.play_bytes == local_bytes || ((m.method == "same" || (m.method == "probe" && m.play_bytes > 0)) && local.is_none());
         if fits && m.method != "same" && !(force && m.method != "manual") {
             return Ok(Aligned { status: "aligned", map: Some(m), path: local.map(|l| l.path), local_bytes });
         }
@@ -1033,7 +1289,8 @@ pub async fn align_audio(
         }
     }
     let has_fp = aref.as_ref().is_some_and(|a| a.fp.is_some() || a.has_fp);
-    if !has_fp && !force {
+    let installed_model = pick_installed_asr_model(&ctx.data, model);
+    if !has_fp && !force && installed_model.is_none() {
         return none("unknown");
     }
     let job = format!("al:{episode_id}");
@@ -1055,6 +1312,26 @@ pub async fn align_audio(
                 return none("same");
             }
         }
+        let transcript_opt = db::get_transcript(&ctx.db.lock(), episode_id)?;
+        let secs_est = ep
+            .duration
+            .or_else(|| transcript_opt.as_ref().and_then(|t| t.segments.last().map(|s| s.end)))
+            .unwrap_or(0.0);
+
+        // P1: Try fast playhead-first HTTP Range alignment before downloading the full file when no fingerprint exists.
+        if !has_fp && local.is_none() && secs_est >= 12.0 {
+            if let (Some(probe_model), Some(t)) = (installed_model.as_deref(), transcript_opt.as_ref()) {
+                if let Ok(Some((remote_bytes, pieces))) = run_staged_probes(ctx, episode_id, Ok(&url), secs_est, 0, playhead, probe_model, t, &cancel, sink).await {
+                    if pieces.is_empty() {
+                        return Ok(Aligned { status: "failed", map: None, path: None, local_bytes: remote_bytes });
+                    }
+                    let map = align::TimeMap { play_bytes: remote_bytes, method: "probe".into(), pieces };
+                    save(&map);
+                    return Ok(Aligned { status: "aligned", map: Some(map), path: None, local_bytes: remote_bytes });
+                }
+            }
+        }
+
         let path = match &local {
             Some(l) => PathBuf::from(&l.path),
             None => {
@@ -1062,20 +1339,22 @@ pub async fn align_audio(
                 let part = dest.with_extension("part");
                 let _ = tokio::fs::create_dir_all(offline::cache_dir(&ctx.data)).await;
                 asr::download(&url, &part, &cancel, |got, total| {
-                    sink.emit(ProgressEvent::Align {
-                        episode_id: episode_id.to_string(),
-                        progress: total.map(|t| got as f64 / t.max(1) as f64),
-                    });
+                    emit_align(sink, episode_id, total.map(|t| got as f64 / t.max(1) as f64), None, None);
                 })
                 .await?;
                 PathBuf::from(offline::keep_cached(&ctx.data, episode_id, &part)?.path)
             }
         };
-        sink.emit(ProgressEvent::Align { episode_id: episode_id.to_string(), progress: None });
+        emit_align(sink, episode_id, None, None, None);
         let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let p2 = path.clone();
-        let (secs, play_fp) = tokio::task::spawn_blocking(move || align::fingerprint_file(&p2)).await??;
-        let (pieces, method) = if let Some(mut a) = aref.clone().filter(|_| has_fp) {
+        let mut secs = secs_est;
+        let mut method: Option<&str> = None;
+        let mut pieces: Vec<align::Piece> = Vec::new();
+
+        if let Some(mut a) = aref.clone().filter(|_| has_fp) {
+            let p2 = path.clone();
+            let (fp_secs, play_fp) = tokio::task::spawn_blocking(move || align::fingerprint_file(&p2)).await??;
+            secs = fp_secs;
             let ref_fp = match a.fp.as_deref().and_then(align::decode_fp) {
                 Some(fp) => fp,
                 None => {
@@ -1092,32 +1371,38 @@ pub async fn align_audio(
                     fp
                 }
             };
-            (align::map_fingerprints(&ref_fp, &play_fp)?, "fingerprint")
-        } else {
-            let t = db::get_transcript(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("没有字幕"))?;
-            let model = model.ok_or_else(|| anyhow!("先在「语音识别」里下载一个本机模型，才能自动比对"))?;
-            let mut anchors = Vec::new();
-            let mut starts = align::probe_starts(secs, 120.0);
-            for _round in 0..2 {
-                if starts.is_empty() {
-                    break;
-                }
-                let heard = listen_probes(ctx, &path, &starts, model, &t.language, cancel.clone()).await?;
-                anchors.extend(align::probe_anchors(&t.segments, &heard, &starts));
-                starts = align::refine_starts(&anchors);
+            let fp_pieces = align::map_fingerprints(&ref_fp, &play_fp)?;
+            let shared_secs: f64 = fp_pieces.iter().map(|p| p.ref_end - p.ref_start).sum();
+            if !fp_pieces.is_empty() && shared_secs >= secs / 3.0 {
+                pieces = fp_pieces;
+                method = Some("fingerprint");
             }
-            (align::map_anchors(&anchors), "probe")
-        };
-        let shared_secs: f64 = pieces.iter().map(|p| p.ref_end - p.ref_start).sum();
-        if pieces.is_empty() || (method == "fingerprint" && shared_secs < secs / 3.0) {
+        }
+
+        // P0: Automatic fallback from missing/failed fingerprint to local ASR probe when an installed model is ready.
+        if pieces.is_empty() {
+            if let (Some(probe_model), Some(t)) = (installed_model.as_deref(), transcript_opt.as_ref()) {
+                if let Some((_, probe_pieces)) = run_staged_probes(ctx, episode_id, Err(&path), secs.max(30.0), bytes, playhead, probe_model, t, &cancel, sink).await? {
+                    if !probe_pieces.is_empty() {
+                        pieces = probe_pieces;
+                        method = Some("probe");
+                    }
+                }
+            } else if force && !has_fp {
+                let _ = transcript_opt.ok_or_else(|| anyhow!("没有字幕"))?;
+                return Err(anyhow!("先在「语音识别」里下载一个本机模型，才能自动比对"));
+            }
+        }
+
+        let (Some(m), false) = (method, pieces.is_empty()) else {
             return Ok(Aligned {
                 status: "failed",
                 map: None,
                 path: Some(path.to_string_lossy().into_owned()),
                 local_bytes: bytes,
             });
-        }
-        let map = align::TimeMap { play_bytes: bytes, method: method.into(), pieces };
+        };
+        let map = align::TimeMap { play_bytes: bytes, method: m.into(), pieces };
         save(&map);
         Ok(Aligned {
             status: "aligned",
@@ -1129,47 +1414,6 @@ pub async fn align_audio(
     .await;
     ctx.done_with(&job, &cancel);
     result
-}
-
-async fn listen_probes(
-    ctx: &CoreCtx,
-    path: &Path,
-    starts: &[f64],
-    model: &str,
-    language: &str,
-    cancel: Arc<AtomicBool>,
-) -> Result<Vec<Segment>> {
-    let spec = asr::resolve(&ctx.data, model).ok_or_else(|| anyhow!("未知模型"))?;
-    if !spec.path.is_file() {
-        return Err(anyhow!("先在「语音识别」里下载一个本机模型，才能自动比对"));
-    }
-    let work = ctx.data.join("work").join(format!("align-{}", uuid::Uuid::new_v4().simple()));
-    tokio::fs::create_dir_all(&work).await?;
-    let wav = work.join("probes.wav");
-    let (p, st, w) = (path.to_path_buf(), starts.to_vec(), wav.clone());
-    let made = tokio::task::spawn_blocking(move || -> Result<()> {
-        let ext = p.extension().and_then(|x| x.to_str()).map(str::to_string);
-        let slot = (align::SLOT_SECS * 16000.0) as usize;
-        let mut all: Vec<f32> = Vec::with_capacity(slot * st.len());
-        for s in st {
-            let mut v = clip::cut(Box::new(std::fs::File::open(&p)?), ext.as_deref(), s, s + align::PROBE_SECS)
-                .unwrap_or_default();
-            v.resize(slot, 0.0);
-            all.extend(v);
-        }
-        asr::write_wav(&w, &all)
-    })
-    .await?;
-    let heard = match made {
-        Err(err) => Err(err),
-        Ok(()) if spec.engine == "qwen3" => match asr::find_crispasr(&ctx.data) {
-            Some(bin) => asr::run_crispasr(&bin, &spec.path, &wav, language, &asr::AsrContext::default(), cancel, |_| {}).await,
-            None => Err(anyhow!("Qwen3-ASR 识别程序还没准备好，先转写一集就会自动安装")),
-        },
-        Ok(()) => asr::run_worker(&wav, &spec.path, language, "", cancel, |_| {}).await.map(|r| r.segments),
-    };
-    let _ = tokio::fs::remove_dir_all(&work).await;
-    heard
 }
 
 pub async fn shared_transcript(ctx: &CoreCtx, episode_id: &str, lang: Option<&str>) -> Result<Option<Transcript>> {
@@ -1394,11 +1638,26 @@ pub async fn transcribe(
             if asr::find_ytdlp(&ctx.data).is_none() {
                 emit_asr(sink.as_ref(), episode_id, "download", 0.0, Some("正在准备 YouTube 下载工具"), None);
             }
-            asr::with_ytdlp(&ctx.data, |bin| {
-                let (v, w, c) = (vid.clone(), work.clone(), cancel.clone());
-                async move { asr::youtube_audio(&bin, &v, &w, c).await }
+            let ffmpeg = crate::videoclip::find_ffmpeg(&ctx.data);
+            let dl_audio = asr::with_ytdlp(&ctx.data, |bin| {
+                let (v, w, c, ff, sink_dl, ep_dl) = (vid.clone(), work.clone(), cancel.clone(), ffmpeg.clone(), sink.clone(), episode_id.to_string());
+                async move {
+                    asr::youtube_audio(&bin, ff.as_deref(), &v, &w, c, move |p| {
+                        emit_asr(sink_dl.as_ref(), &ep_dl, "download", p, None, None);
+                    }).await
+                }
             })
-            .await?
+            .await?;
+            let src_check = dl_audio.clone();
+            if tokio::task::spawn_blocking(move || asr::can_decode(&src_check)).await.unwrap_or(false) {
+                dl_audio
+            } else {
+                emit_asr(sink.as_ref(), episode_id, "transcribe", 0.01, Some("正在转换音频格式"), None);
+                let ff = crate::videoclip::ensure_ffmpeg(&ctx.data, &cancel, |_, _| {}).await?;
+                let wav = work.join("yt-audio16k.wav");
+                asr::transcode_to_wav_16k(&ff, &dl_audio, &wav, &cancel).await?;
+                wav
+            }
         } else {
             let url = ep.audio_url.clone().ok_or_else(|| anyhow!("这集没有音频地址"))?;
             if Path::new(&url).is_file() {
@@ -1736,8 +1995,29 @@ pub async fn llm_chat(
     quick: Option<bool>,
     sink: &dyn ProgressSink,
 ) -> Result<String> {
+    llm_chat_with_thinking(ctx, request_id, provider, system, messages, max_tokens, json_mode, quick, None, sink).await
+}
+
+pub async fn llm_chat_with_thinking(
+    ctx: &CoreCtx,
+    request_id: &str,
+    provider: &llm::Provider,
+    system: &str,
+    messages: &[llm::Message],
+    max_tokens: Option<u32>,
+    json_mode: Option<bool>,
+    quick: Option<bool>,
+    thinking_mode: Option<&str>,
+    sink: &dyn ProgressSink,
+) -> Result<String> {
     let cancel = ctx.job(request_id);
     let rid = request_id.to_string();
+    let mode = match thinking_mode {
+        Some(m) => m,
+        None => {
+            if quick.unwrap_or(false) { "off" } else { "auto" }
+        }
+    };
     let r = if provider.protocol == "cli" {
         let kind = agents::Kind::parse(provider.id.trim_start_matches("cli-")).ok_or_else(|| anyhow!("未知的本机 AI"))?;
         let path = agents::path_of(kind)
@@ -1762,13 +2042,13 @@ pub async fn llm_chat(
         )
         .await
     } else {
-        llm::chat(
+        llm::chat_with_thinking(
             provider,
             system,
             messages,
             max_tokens.unwrap_or(8000),
             json_mode.unwrap_or(false),
-            quick.unwrap_or(false),
+            mode,
             &cancel,
             |d| {
                 sink.emit(ProgressEvent::LlmDelta {
@@ -2224,4 +2504,425 @@ pub async fn clip_video_full(
     };
 
     video_clip_render(ctx, &opts.job_id, req, sink).await
+}
+
+// ---- cross-podcast library search ------------------------------------------------------------------
+
+fn snippet_around(text: &str, tokens: &[String], max_chars: usize) -> String {
+    let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = cleaned.chars().collect();
+    if chars.len() <= max_chars {
+        return cleaned;
+    }
+    let lower: String = chars.iter().collect::<String>().to_lowercase();
+    let at = tokens
+        .iter()
+        .filter_map(|t| lower.find(t.as_str()))
+        .min()
+        .map(|b| lower[..b].chars().count())
+        .unwrap_or(0);
+    let from = at.saturating_sub(max_chars / 3);
+    let to = (from + max_chars).min(chars.len());
+    format!(
+        "{}{}{}",
+        if from > 0 { "…" } else { "" },
+        chars[from..to].iter().collect::<String>(),
+        if to < chars.len() { "…" } else { "" }
+    )
+}
+
+fn extract_library_tokens(query: &str) -> Vec<String> {
+    // i18n-ignore-start
+    const STOP: &[&str] = &[
+        "什么", "怎么", "怎样", "为什么", "哪些", "哪个", "关于", "是否", "如何", "我们", "他们",
+        "这个", "那个", "最近", "里面", "其中", "以及", "还是", "或者", "没有", "可以",
+    ];
+    // i18n-ignore-end
+    let mut tokens: Vec<String> = Vec::new();
+    let mut ascii = String::new();
+    let mut cjk = String::new();
+    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+        if buf.len() >= 2 {
+            let s = buf.to_lowercase();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        buf.clear();
+    };
+    let flush_cjk = |buf: &mut String, out: &mut Vec<String>| {
+        let chs: Vec<char> = buf.chars().collect();
+        if chs.len() >= 2 {
+            if chs.len() <= 6 {
+                let s: String = chs.iter().collect();
+                if !STOP.contains(&s.as_str()) && !out.contains(&s) {
+                    out.push(s);
+                }
+            } else {
+                for w in chs.windows(2) {
+                    let s: String = w.iter().collect();
+                    if !STOP.contains(&s.as_str()) && !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        buf.clear();
+    };
+    for ch in query.chars() {
+        if ch.is_ascii_alphanumeric() {
+            flush_cjk(&mut cjk, &mut tokens);
+            ascii.push(ch);
+        } else if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+            flush_ascii(&mut ascii, &mut tokens);
+            cjk.push(ch);
+        } else {
+            flush_ascii(&mut ascii, &mut tokens);
+            flush_cjk(&mut cjk, &mut tokens);
+        }
+    }
+    flush_ascii(&mut ascii, &mut tokens);
+    flush_cjk(&mut cjk, &mut tokens);
+    tokens
+}
+
+fn token_score(text: &str, tokens: &[String]) -> f64 {
+    if tokens.is_empty() {
+        return 1.0;
+    }
+    let lower = text.to_lowercase();
+    let hits = tokens.iter().filter(|t| lower.contains(t.as_str())).count();
+    if hits == 0 {
+        return 0.0;
+    }
+    hits as f64 / tokens.len() as f64
+}
+
+pub fn library_stats(conn: &Connection) -> Result<LibraryStats> {
+    use std::collections::{HashMap, HashSet};
+    let shows: HashMap<String, String> = db::list_shows(conn)?.into_iter().map(|s| (s.id, s.title)).collect();
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT episode_id FROM transcripts
+         UNION
+         SELECT DISTINCT episode_id FROM blobs WHERE kind IN ('summary','deep-read','article','ai-quotes','official-doc')",
+    )?;
+    let mut ids: HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if let Some(raw_notes) = db::get_blob(conn, "_app", "notes")? {
+        if let Ok(notes) = serde_json::from_str::<Vec<Value>>(&raw_notes) {
+            for n in notes {
+                if let Some(ep_id) = n["episodeId"].as_str() {
+                    ids.insert(ep_id.to_string());
+                }
+            }
+        }
+    }
+    let eps = db::list_episodes(conn, None, 2000)?;
+    let singles = db::list_episodes(conn, Some("single"), 500).unwrap_or_default();
+    let mut show_counts: HashMap<String, (String, usize)> = HashMap::new();
+    let mut indexed_episodes = 0usize;
+    let mut seen_ep = HashSet::new();
+    for ep in eps.into_iter().chain(singles) {
+        if !seen_ep.insert(ep.id.clone()) || !ids.contains(&ep.id) {
+            continue;
+        }
+        indexed_episodes += 1;
+        let title = shows
+            .get(&ep.show_id)
+            .cloned()
+            .or_else(|| ep.show_title.clone())
+            .unwrap_or_default();
+        if ep.show_id == "single" || title.is_empty() {
+            continue;
+        }
+        let entry = show_counts.entry(ep.show_id).or_insert((title, 0));
+        entry.1 += 1;
+    }
+    let mut list: Vec<IndexedShow> = show_counts
+        .into_iter()
+        .map(|(id, (title, count))| IndexedShow { id, title, count })
+        .collect();
+    list.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.title.cmp(&b.title)));
+    Ok(LibraryStats {
+        indexed_episodes,
+        indexed_shows: list.len(),
+        shows: list,
+    })
+}
+
+pub fn search_library(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    show_ids: Option<&[String]>,
+    since_ms: Option<i64>,
+    mode: Option<&str>,
+    extra_terms: Option<&[String]>,
+) -> Result<Vec<LibraryHit>> {
+    use std::collections::{HashMap, HashSet};
+    let mut tokens = extract_library_tokens(query);
+    if let Some(extra) = extra_terms {
+        for raw in extra {
+            for t in extract_library_tokens(raw) {
+                if !tokens.contains(&t) {
+                    tokens.push(t);
+                }
+            }
+        }
+    }
+    let highlights_only = mode == Some("highlights");
+    let force_overview = mode == Some("overview");
+    let search_tokens: Vec<String> = if force_overview { Vec::new() } else { tokens };
+    static TAGS: once_cell::sync::Lazy<regex::Regex> =
+        once_cell::sync::Lazy::new(|| regex::Regex::new(r"<[^>]+>").unwrap());
+    let tags = &*TAGS;
+    let shows: HashMap<String, String> = db::list_shows(conn)?.into_iter().map(|s| (s.id, s.title)).collect();
+    let show_filter: Option<HashSet<&str>> = show_ids
+        .filter(|s| !s.is_empty())
+        .map(|s| s.iter().map(|x| x.as_str()).collect());
+    let all_eps = db::list_episodes(conn, None, 2000)?;
+    let singles = if show_filter.is_none() {
+        db::list_episodes(conn, Some("single"), 500).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut seen_ep = HashSet::new();
+    let eps: Vec<Episode> = all_eps
+        .into_iter()
+        .chain(singles)
+        .filter(|ep| seen_ep.insert(ep.id.clone()))
+        .filter(|ep| {
+            if let Some(ref f) = show_filter {
+                if !f.contains(ep.show_id.as_str()) {
+                    return false;
+                }
+            }
+            if let Some(cutoff) = since_ms {
+                if ep.published.unwrap_or(0) < cutoff {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    let ep_map: HashMap<String, Episode> = eps.iter().map(|e| (e.id.clone(), e.clone())).collect();
+    let mut hits: Vec<LibraryHit> = Vec::new();
+
+    if let Some(raw_notes) = db::get_blob(conn, "_app", "notes")? {
+        if let Ok(notes) = serde_json::from_str::<Vec<Value>>(&raw_notes) {
+            for n in notes {
+                let Some(ep_id) = n["episodeId"].as_str() else { continue };
+                let Some(ep) = ep_map.get(ep_id) else { continue };
+                let parts = [
+                    n["summary"].as_str().unwrap_or(""),
+                    n["zh"].as_str().unwrap_or(""),
+                    n["orig"].as_str().unwrap_or(""),
+                ];
+                let joined = parts.iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("\n");
+                if joined.is_empty() {
+                    continue;
+                }
+                let s = token_score(&joined, &search_tokens);
+                if s > 0.0 {
+                    hits.push(LibraryHit {
+                        episode: ep.clone(),
+                        show_title: shows.get(&ep.show_id).cloned().or_else(|| ep.show_title.clone()).unwrap_or_default(),
+                        source: "note",
+                        time: n["time"].as_f64(),
+                        snippet: snippet_around(&joined, &search_tokens, 320),
+                        score: s * 1.35 + 0.05,
+                    });
+                }
+            }
+        }
+    }
+
+    for ep in &eps {
+        let show_title = shows.get(&ep.show_id).cloned().or_else(|| ep.show_title.clone()).unwrap_or_default();
+        if let Some(raw_quotes) = db::get_blob(conn, &ep.id, "ai-quotes")? {
+            if let Ok(quotes) = serde_json::from_str::<Vec<Value>>(&raw_quotes) {
+                let mut best_q: Option<(f64, Value, String)> = None;
+                for q in quotes {
+                    let parts = [
+                        q["speaker"].as_str().unwrap_or(""),
+                        q["zh"].as_str().unwrap_or(""),
+                        q["orig"].as_str().unwrap_or(""),
+                        q["note"].as_str().unwrap_or(""),
+                    ];
+                    let joined = parts.iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+                    if joined.is_empty() {
+                        continue;
+                    }
+                    let s = token_score(&joined, &search_tokens);
+                    if s > 0.0 && best_q.as_ref().is_none_or(|(b, _, _)| s > *b) {
+                        best_q = Some((s, q, joined));
+                    }
+                }
+                if let Some((s, q, joined)) = best_q {
+                    hits.push(LibraryHit {
+                        episode: ep.clone(),
+                        show_title: show_title.clone(),
+                        source: "quote",
+                        time: q["start"].as_f64(),
+                        snippet: snippet_around(&joined, &search_tokens, 320),
+                        score: s * 1.32,
+                    });
+                }
+            }
+        }
+        for (blob_kind, label, weight) in [
+            ("summary", "summary", 1.2),
+            ("deep-read", "deep", 1.1),
+            ("article", "deep", 1.15),
+            ("official-doc", "transcript", 1.22),
+        ] {
+            if let Some(raw) = db::get_blob(conn, &ep.id, blob_kind)? {
+                let plain = tags.replace_all(&raw, " ").to_string();
+                let s = token_score(&plain, &search_tokens);
+                if s > 0.0 {
+                    hits.push(LibraryHit {
+                        episode: ep.clone(),
+                        show_title: show_title.clone(),
+                        source: label,
+                        time: None,
+                        snippet: snippet_around(&plain, &search_tokens, 340),
+                        score: s * weight,
+                    });
+                }
+            }
+        }
+        if !highlights_only && ep.has_transcript && !search_tokens.is_empty() {
+            if let Ok(Some(tr)) = db::get_transcript(conn, &ep.id) {
+                let zh: Vec<Option<String>> = db::get_blob(conn, &ep.id, "zh")?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let mut best: Option<(f64, usize)> = None;
+                for (i, seg) in tr.segments.iter().enumerate() {
+                    let combined = match zh.get(i).and_then(|z| z.as_deref()) {
+                        Some(z) if !z.is_empty() => format!("{} {}", seg.text, z),
+                        _ => seg.text.clone(),
+                    };
+                    let sc = token_score(&combined, &search_tokens);
+                    if sc > 0.0 && best.is_none_or(|(b, _)| sc > b) {
+                        best = Some((sc, i));
+                    }
+                }
+                if let Some((sc, idx)) = best {
+                    let from = idx.saturating_sub(1);
+                    let to = (idx + 3).min(tr.segments.len());
+                    let passage = tr.segments[from..to]
+                        .iter()
+                        .enumerate()
+                        .map(|(off, seg)| {
+                            let gi = from + off;
+                            match zh.get(gi).and_then(|z| z.as_deref()) {
+                                Some(z) if !z.is_empty() => format!("{z} ({})", seg.text.trim()),
+                                _ => seg.text.trim().to_string(),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    hits.push(LibraryHit {
+                        episode: ep.clone(),
+                        show_title: show_title.clone(),
+                        source: "transcript",
+                        time: Some(tr.segments[idx].start),
+                        snippet: snippet_around(&passage, &search_tokens, 340),
+                        score: sc * 1.15,
+                    });
+                }
+            }
+        }
+        if search_tokens.is_empty() && hits.len() >= limit * 2 {
+            break;
+        }
+    }
+
+    if hits.len() < 3 && !force_overview {
+        let mut seen: HashSet<(String, &'static str)> = hits.iter().map(|h| (h.episode.id.clone(), h.source)).collect();
+        for ep in eps.iter().take(30) {
+            if hits.len() >= limit {
+                break;
+            }
+            let show_title = shows.get(&ep.show_id).cloned().or_else(|| ep.show_title.clone()).unwrap_or_default();
+            for (blob_kind, label, score) in [("summary", "summary", 0.5), ("deep-read", "deep", 0.45), ("article", "deep", 0.45)] {
+                if seen.contains(&(ep.id.clone(), label)) {
+                    continue;
+                }
+                if let Some(raw) = db::get_blob(conn, &ep.id, blob_kind)? {
+                    let plain = tags.replace_all(&raw, " ").to_string();
+                    if plain.trim().is_empty() {
+                        continue;
+                    }
+                    seen.insert((ep.id.clone(), label));
+                    hits.push(LibraryHit {
+                        episode: ep.clone(),
+                        show_title: show_title.clone(),
+                        source: label,
+                        time: None,
+                        snippet: snippet_around(&plain, &[], 320),
+                        score,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.episode.published.unwrap_or(0).cmp(&a.episode.published.unwrap_or(0)))
+    });
+    let mut per_ep: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::new();
+    for h in hits {
+        let count = per_ep.entry(h.episode.id.clone()).or_insert(0);
+        if *count >= 2 {
+            continue;
+        }
+        *count += 1;
+        out.push(h);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod library_search_tests {
+    use super::*;
+
+    #[test]
+    fn search_library_finds_cross_show_passages() {
+        let mut conn = db::open(Path::new(":memory:")).unwrap();
+        let s1 = Show { id: "s1".into(), kind: "podcast".into(), title: "Lex Fridman".into(), feed_url: "https://x/1".into(), ..Default::default() };
+        let s2 = Show { id: "s2".into(), kind: "podcast".into(), title: "Next Token".into(), feed_url: "https://x/2".into(), ..Default::default() };
+        db::upsert_show(&conn, &s1).unwrap();
+        db::upsert_show(&conn, &s2).unwrap();
+        let e1 = Episode { id: "e1".into(), show_id: "s1".into(), guid: "g1".into(), title: "Scaling Laws".into(), ..Default::default() };
+        let e2 = Episode { id: "e2".into(), show_id: "s2".into(), guid: "g2".into(), title: "Agent Economics".into(), ..Default::default() };
+        db::upsert_episodes(&mut conn, &[e1, e2]).unwrap();
+        db::save_transcript(&conn, &Transcript {
+            episode_id: "e1".into(),
+            source: "youtube".into(),
+            language: "en".into(),
+            segments: vec![Segment { start: 120.0, end: 130.0, text: "Inference cost is dropping by 10x every year".into() }],
+        }).unwrap();
+        db::set_blob(&conn, "e2", "summary", "本期重点拆解了 Agent 产品的推理成本与毛利率变化。").unwrap();
+        db::set_blob(&conn, "_app", "notes", r#"[{"id":"n1","episodeId":"e2","time":42,"summary":"推理成本决定商业模式","zh":"推理成本下降后 Agent 才能真正跑通","orig":""}]"#).unwrap();
+
+        let stats = library_stats(&conn).unwrap();
+        assert_eq!(stats.indexed_episodes, 2);
+        assert_eq!(stats.indexed_shows, 2);
+
+        let hits = search_library(&conn, "推理成本", 10, None, None, None, Some(&["inference".into(), "cost".into()])).unwrap();
+        assert!(hits.len() >= 2, "expected hits across shows: {}", hits.len());
+        assert!(hits.iter().any(|h| h.episode.id == "e1"));
+        assert!(hits.iter().any(|h| h.episode.id == "e2"));
+    }
 }

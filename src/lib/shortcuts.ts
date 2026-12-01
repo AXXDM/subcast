@@ -7,7 +7,7 @@ import { IS_MAC } from "./i18n";
 export type ActionId =
   | "playPause" | "back" | "forward" | "backShort" | "forwardShort" | "prevLine" | "nextLine"
   | "fullscreen" | "subtitleMode" | "subBigger" | "subSmaller" | "speedUp" | "speedDown" | "mute" | "volumeUp" | "volumeDown"
-  | "toggleSidebar" | "togglePanel" | "search" | "settings" | "keysHelp";
+  | "snip" | "toggleQueue" | "research" | "toggleSidebar" | "togglePanel" | "search" | "settings" | "keysHelp";
 
 export interface ActionDef { id: ActionId; label: string; group: string; keys: string[]; /** Works while typing in a text box. */ global?: boolean }
 
@@ -24,6 +24,9 @@ export const ACTIONS: ActionDef[] = [
   { id: "mute", label: tk("静音"), group: tk("播放"), keys: ["M"] },
   { id: "volumeUp", label: tk("调高音量"), group: tk("播放"), keys: ["Mod+ArrowUp", "="] },
   { id: "volumeDown", label: tk("调低音量"), group: tk("播放"), keys: ["Mod+ArrowDown", "-"] },
+  { id: "snip", label: tk("抓当前金句"), group: tk("记录与队列"), keys: ["S"] },
+  { id: "toggleQueue", label: tk("显示 / 收起播放列表"), group: tk("记录与队列"), keys: ["Q"] },
+  { id: "research", label: tk("打开跨播客研究"), group: tk("记录与队列"), keys: ["Mod+Shift+F"], global: true },
   { id: "fullscreen", label: tk("全屏看视频"), group: tk("视频与字幕"), keys: ["F"] },
   { id: "subtitleMode", label: tk("切换字幕：双语 / 中文 / 原文"), group: tk("视频与字幕"), keys: ["C"] },
   { id: "subBigger", label: tk("字幕变大"), group: tk("视频与字幕"), keys: ["Mod+="] },

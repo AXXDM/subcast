@@ -1,6 +1,8 @@
 mod appupdate;
 #[cfg_attr(debug_assertions, allow(dead_code))] // interface updates are release-only
 mod ota;
+#[cfg_attr(debug_assertions, allow(dead_code))]
+mod uiserver;
 mod ytlogin;
 mod clipath;
 mod guard;
@@ -17,11 +19,6 @@ use subcast_core::{
     Transcript,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
-
-#[cfg_attr(debug_assertions, allow(dead_code))]
-const LOCAL_PORT: u16 = 14327;
-#[cfg_attr(debug_assertions, allow(dead_code))]
-const UI_PORTS: u16 = 20;
 
 pub struct AppState {
     ctx: Arc<CoreCtx>,
@@ -62,8 +59,8 @@ impl ProgressSink for TauriSink {
             ProgressEvent::LocalTtsDownload { id, received, total } => {
                 let _ = self.0.emit("local-tts-download", json!({ "id": id, "received": received, "total": total }));
             }
-            ProgressEvent::Align { episode_id, progress } => {
-                let _ = self.0.emit("align", json!({ "episodeId": episode_id, "progress": progress }));
+            ProgressEvent::Align { episode_id, progress, stage, map } => {
+                let _ = self.0.emit("align", json!({ "episodeId": episode_id, "progress": progress, "stage": stage, "map": map }));
             }
             ProgressEvent::VideoClip { job_id, stage, progress, message } => {
                 let _ = self.0.emit(
@@ -182,6 +179,38 @@ fn mark_show_watched(state: State<'_, AppState>, show_id: String) -> Res<usize> 
     db::mark_show_watched(&state.ctx.db.lock(), &show_id).map_err(e)
 }
 
+#[tauri::command(async)]
+fn mark_show_seen(state: State<'_, AppState>, show_id: String) -> Res<()> {
+    db::mark_show_seen(&state.ctx.db.lock(), &show_id).map_err(e)
+}
+
+#[tauri::command(async)]
+fn library_stats(state: State<'_, AppState>) -> Res<ops::LibraryStats> {
+    ops::library_stats(&state.ctx.db.lock()).map_err(e)
+}
+
+#[tauri::command(async)]
+fn search_library(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+    show_ids: Option<Vec<String>>,
+    since_ms: Option<i64>,
+    mode: Option<String>,
+    extra_terms: Option<Vec<String>>,
+) -> Res<Vec<ops::LibraryHit>> {
+    ops::search_library(
+        &state.ctx.db.lock(),
+        &query,
+        limit.unwrap_or(16),
+        show_ids.as_deref(),
+        since_ms,
+        mode.as_deref(),
+        extra_terms.as_deref(),
+    )
+    .map_err(e)
+}
+
 #[tauri::command]
 async fn search_podcasts(term: String, country: Option<String>) -> Res<Vec<feeds::SearchResult>> {
     guard::guarded(async move {
@@ -227,6 +256,13 @@ async fn fetch_official_transcript(state: State<'_, AppState>, episode_id: Strin
 async fn qiaomu_detail(state: State<'_, AppState>, episode_id: String) -> Res<qiaomu::Detail> {
     guard::guarded(async move {
         ops::qiaomu_detail(&state.ctx, &episode_id).await.map_err(e)
+    }).await
+}
+
+#[tauri::command]
+async fn official_transcript_doc(state: State<'_, AppState>, episode_id: String) -> Res<Option<String>> {
+    guard::guarded(async move {
+        ops::official_transcript_doc(&state.ctx, &episode_id).await.map_err(e)
     }).await
 }
 
@@ -385,19 +421,6 @@ fn clear_tts_cache(state: State<'_, AppState>) -> Res<()> {
 
 // ---- localhost UI server & hot updates -------------------------------------------------------------
 
-fn bind_ui_port(preferred: u16) -> Option<(u16, Vec<std::net::TcpListener>)> {
-    use std::net::TcpListener;
-    for port in preferred..preferred.saturating_add(UI_PORTS) {
-        let Ok(v4) = TcpListener::bind(("127.0.0.1", port)) else { continue };
-        match TcpListener::bind(("::1", port)) {
-            Ok(v6) => return Some((port, vec![v4, v6])),
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
-            Err(_) => return Some((port, vec![v4])),
-        }
-    }
-    None
-}
-
 /// The proxy set in SubCast, for the windows' web views too. Without it YouTube's embedded player (and the
 /// sign-in page) only follow the system proxy, so a proxy set in SubCast alone left the player unable to load.
 /// Every window gets the same one (WebView2 refuses a second window with other browser arguments). Taken at
@@ -453,49 +476,6 @@ fn macos_major() -> u32 {
         .unwrap_or(0)
 }
 
-/// Serves the interface on http://localhost (YouTube's embedded player refuses tauri://). A local debug build
-/// (`scripts/dev-app.sh`) does it too, so the embed can be tried before a release; it starts 10 ports up, to leave
-/// the installed app its usual port (and with it its page storage), and never uses interface updates.
-fn serve_ui(app: &AppHandle, active: ota::Active) -> u16 {
-    let first = if cfg!(debug_assertions) { LOCAL_PORT + 10 } else { LOCAL_PORT };
-    let Some((port, listeners)) = bind_ui_port(first) else {
-        eprintln!("SubCast: no free port for the interface near {LOCAL_PORT}");
-        return LOCAL_PORT;
-    };
-    if port != LOCAL_PORT {
-        eprintln!("SubCast: port {LOCAL_PORT} is taken by another program; using {port}");
-    }
-    for listener in listeners {
-        let Ok(server) = tiny_http::Server::from_listener(listener, None) else { continue };
-        let (resolver, active) = (app.asset_resolver(), active.clone());
-        std::thread::spawn(move || {
-            for req in server.incoming_requests() {
-                let path = req.url().split(['?', '#']).next().unwrap_or("/").to_string();
-                let found = match ota::read(&active, &path) {
-                    Some(file) => file.map(|(bytes, mime)| (bytes, mime.to_string(), None)),
-                    None => resolver.get(path).map(|a| (a.bytes, a.mime_type, a.csp_header)),
-                };
-                let Some((bytes, mime, csp)) = found else {
-                    let _ = req.respond(tiny_http::Response::empty(404));
-                    continue;
-                };
-                let mut resp = tiny_http::Response::from_data(bytes);
-                for (k, v) in [
-                    ("Content-Type", Some(mime)),
-                    ("Cache-Control", Some("no-cache".to_string())),
-                    ("Content-Security-Policy", csp),
-                ] {
-                    if let Some(h) = v.and_then(|v| tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).ok()) {
-                        resp.add_header(h);
-                    }
-                }
-                let _ = req.respond(resp);
-            }
-        });
-    }
-    port
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UiInfo {
@@ -505,6 +485,7 @@ struct UiInfo {
 
 #[tauri::command]
 fn ui_ready(state: State<'_, AppState>) -> UiInfo {
+    uiserver::mark_ready();
     UiInfo { shell: ota::SHELL, build: if cfg!(debug_assertions) { None } else { ota::ready(&state.ctx.data) } }
 }
 
@@ -663,10 +644,11 @@ async fn align_audio(
     episode_id: String,
     force: bool,
     model: Option<String>,
+    playhead: Option<f64>,
 ) -> Res<ops::Aligned> {
     guard::guarded(async move {
         let sink = TauriSink(app);
-        ops::align_audio(&state.ctx, &episode_id, force, model.as_deref(), &sink)
+        ops::align_audio(&state.ctx, &episode_id, force, model.as_deref(), playhead, &sink)
             .await
             .map_err(e)
     }).await
@@ -884,12 +866,24 @@ async fn llm_chat(
     max_tokens: Option<u32>,
     json_mode: Option<bool>,
     quick: Option<bool>,
+    thinking_mode: Option<String>,
 ) -> Res<String> {
     guard::guarded(async move {
         let sink = TauriSink(app);
-        ops::llm_chat(&state.ctx, &request_id, &provider, &system, &messages, max_tokens, json_mode, quick, &sink)
-            .await
-            .map_err(e)
+        ops::llm_chat_with_thinking(
+            &state.ctx,
+            &request_id,
+            &provider,
+            &system,
+            &messages,
+            max_tokens,
+            json_mode,
+            quick,
+            thinking_mode.as_deref(),
+            &sink,
+        )
+        .await
+        .map_err(e)
     }).await
 }
 
@@ -1265,7 +1259,8 @@ pub fn run() {
                 (Arc::new(parking_lot::RwLock::new(None)), 0)
             } else {
                 let active = Arc::new(parking_lot::RwLock::new(if cfg!(debug_assertions) { None } else { ota::boot(&data) }));
-                let port = serve_ui(app.handle(), active.clone());
+                let port = uiserver::start(app.handle(), active.clone());
+                uiserver::watch_launch();
                 (active, port)
             };
             #[cfg(debug_assertions)]
@@ -1322,8 +1317,8 @@ pub fn run() {
         })
         .invoke_handler(guard::catch_sync(tauri::generate_handler![
             add_subscription, refresh_show, refresh_all, list_shows, list_episodes, recent_episodes, get_episode, remove_show, remove_episode,
-            set_progress, set_watched, mark_show_watched, search_podcasts, search_show, load_transcript, fetch_official_transcript, transcribe, cancel_job, asr_models,
-            download_model, delete_model, get_blob, set_blob, get_settings, set_settings, set_api_key, has_api_key, llm_chat, translate_texts, shared_transcript, shared_exists, shared_guide, share_guide, asr_elsewhere, log_listen, listening_stats, rescan_models, youtube_subscriptions, open_privacy_settings, export_opml, local_agents, probe_agent, agent_models, warm_agent, share_translation, ui_ready, ui_check, refresh_config, youtube_stream, prepare_youtube, youtube_sign_in, youtube_signed_in, youtube_sign_out, network_check, youtube_tracks, use_youtube_track, youtube_channel_feed, qiaomu_detail, preview_show, list_models, tts_speak, cached_show, save_image, learn_clip, save_text, export_anki, set_menu_labels,
+            set_progress, set_watched, mark_show_watched, mark_show_seen, library_stats, search_library, search_podcasts, search_show, load_transcript, fetch_official_transcript, transcribe, cancel_job, asr_models,
+            download_model, delete_model, get_blob, set_blob, get_settings, set_settings, set_api_key, has_api_key, llm_chat, translate_texts, shared_transcript, shared_exists, shared_guide, share_guide, asr_elsewhere, log_listen, listening_stats, rescan_models, youtube_subscriptions, open_privacy_settings, export_opml, local_agents, probe_agent, agent_models, warm_agent, share_translation, ui_ready, ui_check, refresh_config, youtube_stream, prepare_youtube, youtube_sign_in, youtube_signed_in, youtube_sign_out, network_check, youtube_tracks, use_youtube_track, youtube_channel_feed, qiaomu_detail, official_transcript_doc, preview_show, list_models, tts_speak, cached_show, save_image, learn_clip, save_text, export_anki, set_menu_labels,
             app_update_check, app_update_download, app_update_install,
             shadow_start, shadow_stop, shadow_clear, shadow_ready, shadow_hear, open_mic_settings,
             download_episode, list_downloads, delete_download, clear_downloads, align_audio, save_time_map, list_audio_cache, audio_stream, clear_audio_cache, storage_info, open_data_folder, reveal_download, clear_temp, full_notes, tts_synthesize, tts_system_voices, clear_tts_cache, local_tts_status, local_tts_install, local_tts_delete,
@@ -1457,23 +1452,6 @@ mod live {
         let url = asr::with_ytdlp(&data, |b| async move { asr::youtube_stream_url(&b, "dQw4w9WgXcQ", true, true).await }).await.unwrap();
         println!("stream: {}", &url[..url.len().min(80)]);
         let _ = std::fs::remove_dir_all(&data);
-    }
-    #[test]
-    fn ui_port_skips_a_port_taken_on_ipv6() {
-        let base = 45_000 + (std::process::id() % 1000) as u16 * 10;
-        let Ok(_other) = std::net::TcpListener::bind(("::1", base)) else { return };
-        let (port, listeners) = super::bind_ui_port(base).expect("a free port");
-        assert_eq!(port, base + 1);
-        assert_eq!(listeners.len(), 2);
-        let (port2, _) = super::bind_ui_port(base + 5).expect("a free port");
-        assert_eq!(port2, base + 5);
-    }
-    #[test]
-    fn every_ui_port_is_allowed() {
-        let caps = include_str!("../capabilities/default.json");
-        for p in super::LOCAL_PORT..super::LOCAL_PORT + super::UI_PORTS {
-            assert!(caps.contains(&format!("\"http://localhost:{p}\"")), "port {p} missing from capabilities");
-        }
     }
     #[tokio::test]
     #[ignore]
