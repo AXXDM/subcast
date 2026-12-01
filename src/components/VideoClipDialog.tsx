@@ -5,7 +5,7 @@ import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Copy, FolderOpen, Image as ImageIcon, Loader2, Pause, Play, RotateCcw, Scissors, Sparkles, Trash2, Undo2, Volume2, VolumeX, Wand2, X } from "lucide-react";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
-import { api, errorText, rawErrorText, type CloudAsr, type Episode, type ModelInfo, type RenderVideoClipResult, type Segment, type VideoClipProgress } from "../lib/api";
+import { api, errorText, rawErrorText, type ClipAnalysis, type CloudAsr, type Episode, type ModelInfo, type RenderVideoClipResult, type Segment, type VideoClipProgress } from "../lib/api";
 import { ask } from "../lib/confirm";
 import { clock } from "../lib/format";
 import { buildPlatformPost, polishClipCopy, saveClipCopy, type HighlightClip, type PostPlatform } from "../lib/highlights";
@@ -16,11 +16,12 @@ import { showName } from "../lib/picks";
 import { aiLineBreaks, aiPairBreaks, pairsToBreak, textsToBreak, type PairLines } from "../lib/clipLines";
 import { polishSubtitlesWithAi, replaceInText, stripFillerWords } from "../lib/clipSubtitleEdit";
 import { ASR_SERVICES } from "../lib/settings";
-import { buildClipCues, canvasToPngBase64, clipGeometry, fromOldLayout, renderCueBand, renderStaticOverlay, type CardBg, type CardCrop, type ClipAspect, type ClipFit, type ClipLayout, type ClipVisualConfig, type SubStyleId } from "../lib/videoClipCanvas";
+import { buildClipCues, canvasToPngBase64, clipGeometry, computeUniformCueBox, fromOldLayout, renderCueBand, renderStaticOverlay, type CardBg, type CardCrop, type ClipAspect, type ClipFit, type ClipLayout, type ClipVisualConfig, type SubStyleId } from "../lib/videoClipCanvas";
 import { type CoverFontId } from "../lib/webfonts";
 import { renderCoverCanvas, subjectCenterX, type CoverAspect, type CoverTemplateId } from "../lib/videoCoverCanvas";
 import { type SubContent } from "../lib/subexport";
 import { isZh } from "../lib/zh";
+import { triggerVideoCache } from "../lib/offline";
 import { useStore } from "../store";
 import { Modal } from "./Chrome";
 import { ClipRangeBar } from "./ClipRangeBar";
@@ -335,7 +336,11 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
   const [pvMuted, setPvMuted] = useState(false);
   const [soundBlocked, setSoundBlocked] = useState(false);
   // The clip's preview is the one making sound: the episode player pauses while the window is open.
-  useEffect(() => { const st = useStore.getState(); if (st.playing) st.player?.toggle(); }, []);
+  useEffect(() => {
+    const st = useStore.getState();
+    if (st.playing) st.player?.toggle();
+    if (ep.videoId) triggerVideoCache(ep.videoId);
+  }, []);
   const [pvTime, setPvTime] = useState(0);
 
   useEffect(() => {
@@ -380,7 +385,18 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
 
   const activeJobId = useRef<string | null>(null);
   activeJobId.current = busyJob?.id ?? null;
-  useEffect(() => () => { if (activeJobId.current) void api.cancelJob(activeJobId.current); }, []);
+  const mountedRef = useRef(true);
+  useEffect(() => () => { mountedRef.current = false; }, []);
+  const analyzePromiseRef = useRef<{ path: string; promise: Promise<ClipAnalysis | null> } | null>(null);
+  const hwEncodeRef = useRef(false);
+  useEffect(() => {
+    void api.videoClipEnv().then((e) => { hwEncodeRef.current = !!e.hardwareH264; }).catch(() => {});
+  }, []);
+  const batchJobIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => () => {
+    if (activeJobId.current) void api.cancelJob(activeJobId.current);
+    for (const id of batchJobIdsRef.current) void api.cancelJob(id);
+  }, []);
 
   // The stretches this clip is cut from: one, or a montage's several (in order, their gaps left out).
   const montage = (clip.parts?.length ?? 0) > 1;
@@ -564,15 +580,17 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
     return cues.find((c) => relMid >= c.start && relMid <= c.end) ?? cues[0];
   }, [cues, prepared, rangesKey, pvTime, effectiveSegments, activePreviewIdx]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const previewCueBox = useMemo(() => computeUniformCueBox(cues, visualConfig), [cues, visualConfig]);
   const cueBandPreview = useMemo(() => {
     if (!currentCue) return null;
-    const band = renderCueBand(currentCue, visualConfig);
-    const height = geo.H;
+    const band = renderCueBand(currentCue, visualConfig, previewCueBox);
     return {
       url: band.canvas.toDataURL("image/png"),
-      topPct: (band.y / height) * 100,
+      topPct: (band.y / geo.H) * 100,
+      leftPct: (band.x / geo.W) * 100,
+      widthPct: (band.canvas.width / geo.W) * 100,
     };
-  }, [currentCue, visualConfig, geo.H]);
+  }, [currentCue, visualConfig, previewCueBox, geo.H, geo.W]);
 
   const posterBackdrop = ep.cover || (ep.videoId ? `https://i.ytimg.com/vi/${ep.videoId}/hqdefault.jpg` : undefined);
   const preparedValid = !!prepared && prepared.key === rangesKey;
@@ -673,13 +691,14 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
     setBusyJob({ id: jobId, stage: "download", progress: 0.06, message: t("正在获取这一段原视频…") });
     try {
       const res = await api.videoClipPrepare(jobId, ep.videoId, clipStart, clipEnd, montage ? parts.map((p) => [p.a, p.b] as [number, number]) : undefined, montage ? transition : undefined);
+      const duration = res.duration || clipDur;
       const next: PreparedState = {
         key: rangesKey,
         path: res.path,
         lead: res.lead ?? 0,
         start: clipStart,
         end: clipEnd,
-        duration: res.duration || clipDur,
+        duration,
         hasBurnedSubtitles: res.hasBurnedSubtitles,
         width: res.width,
         height: res.height,
@@ -689,8 +708,33 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
         subjectTrack: res.subjectTrack ?? [],
       };
       setPrepared(next);
-      if (selectedFrame == null) setSelectedFrame(next.bestFrame);
+      if (res.frames?.length && selectedFrame == null) setSelectedFrame(next.bestFrame);
       if (res.hasBurnedSubtitles) setLiftBurned(true);
+      if (!res.frames?.length && !res.silences?.length) {
+        const keySnap = rangesKey;
+        const ap = api.videoClipAnalyze(res.path, next.lead, duration)
+          .then((a) => {
+            if (mountedRef.current) {
+              setPrepared((prev) => (prev && prev.path === res.path && prev.key === keySnap
+                ? {
+                    ...prev,
+                    hasBurnedSubtitles: a.hasBurnedSubtitles,
+                    frames: a.frames ?? [],
+                    bestFrame: a.bestFrame ?? 0,
+                    silences: a.silences ?? [],
+                    subjectTrack: a.subjectTrack ?? [],
+                  }
+                : prev));
+              if (a.frames?.length) setSelectedFrame((cur) => (cur == null ? (a.bestFrame ?? 0) : cur));
+              if (a.hasBurnedSubtitles) setLiftBurned(true);
+            }
+            return a;
+          })
+          .catch(() => null);
+        analyzePromiseRef.current = { path: res.path, promise: ap };
+      } else {
+        analyzePromiseRef.current = null;
+      }
       return next;
     } catch (e) {
       if (!rawErrorText(e).includes("已取消")) setError(errorText(e)); // i18n-ignore
@@ -994,11 +1038,27 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
       if (!customPath) return false;
     }
 
-    const prep = await ensurePrepared();
-    if (!prep) return false;
+    const prepBase = await ensurePrepared();
+    if (!prepBase) return false;
 
     const jobId = `vclip-render-${Date.now()}`;
     const startedAt = performance.now();
+    let prep = prepBase;
+    const needMainCover = coverMode !== "none" || embedThumbnail || saveCoverSidecar;
+    if (analyzePromiseRef.current?.path === prepBase.path && (!prepBase.frames.length || smartFrame || removePauses || needMainCover)) {
+      setBusyJob({ id: jobId, stage: "analyze", progress: 0.02, message: t("正在分析画面与停顿…") });
+      const a = await analyzePromiseRef.current.promise;
+      if (a) {
+        prep = {
+          ...prepBase,
+          hasBurnedSubtitles: a.hasBurnedSubtitles,
+          frames: a.frames ?? [],
+          bestFrame: a.bestFrame ?? 0,
+          silences: a.silences ?? [],
+          subjectTrack: a.subjectTrack ?? [],
+        };
+      }
+    }
     setBusyJob({ id: jobId, stage: "render", progress: 0.03, message: t("正在生成封面和画面图层…") });
     try {
       const subsOn = addSubsPick ?? (isForeignClip && fit === "card" ? true : !(prep.hasBurnedSubtitles && fit === "card"));
@@ -1039,14 +1099,15 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
       const exportPauses = removePauses ? pauseCuts(prep.silences, prep.duration) : null;
       const xc = exportPauses?.cuts ?? [];
       const exportDur = prep.duration - (exportPauses?.saved ?? 0);
-      const renderedCues: { start: number; end: number; y: number; pngBase64: string }[] = [];
+      const exportCueBox = computeUniformCueBox(exportCues, exportConfig);
+      const renderedCues: { start: number; end: number; x: number; y: number; pngBase64: string }[] = [];
       for (let i = 0; i < exportCues.length; i++) {
         const cue = exportCues[i];
         const cs = toKeptTime(cue.start, xc);
         const ce = toKeptTime(cue.end, xc);
         if (ce - cs < 0.05) continue;
-        const band = renderCueBand(cue, exportConfig);
-        renderedCues.push({ start: cs / speed, end: ce / speed, y: band.y, pngBase64: canvasToPngBase64(band.canvas) });
+        const band = renderCueBand(cue, exportConfig, exportCueBox);
+        renderedCues.push({ start: cs / speed, end: ce / speed, x: band.x, y: band.y, pngBase64: canvasToPngBase64(band.canvas) });
         if ((i + 1) % 6 === 0 && i + 1 < exportCues.length) {
           setBusyJob({ id: jobId, stage: "render", progress: 0.04 + ((i + 1) / exportCues.length) * 0.07, message: t("正在生成封面和画面图层…") });
           await new Promise((r) => window.setTimeout(r, 0));
@@ -1056,7 +1117,6 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
       const bestIdx = selectedFrame != null && prep.frames[selectedFrame] ? selectedFrame : prep.bestFrame;
       const backdropForExport = prep.frames[bestIdx] || posterBackdrop || null;
       const mainAspect: CoverAspect = videoCoverAspect;
-      const needMainCover = coverMode !== "none" || embedThumbnail || saveCoverSidecar;
 
       let coverPng: string | null = null;
       if (needMainCover) {
@@ -1188,7 +1248,7 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
   }, [preparedValid, pvPlaying, pvTime, clipLineIdx, startIdx, effectiveSegments]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const requestClose = useCallback(() => {
-    if (busyJob?.stage === "render") {
+    if (busyJob?.stage === "render" || batchJobIdsRef.current.size > 0) {
       void ask({
         title: t("正在导出视频切片，确定取消并关闭？"),
         message: t("关闭后当前导出任务会立即中止。"),
@@ -1196,7 +1256,9 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
         danger: true,
       }).then((yes) => {
         if (!yes) return;
+        stopBatch.current = true;
         if (activeJobId.current) void api.cancelJob(activeJobId.current);
+        for (const id of batchJobIdsRef.current) void api.cancelJob(id);
         closeVideoClipDialog();
       });
       return;
@@ -1208,41 +1270,232 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
   const runExportRef = useRef(runExport);
   runExportRef.current = runExport;
 
-  // Batch export: each highlight in turn gets its range and titles, then the same export as the button.
+  // Batch export: pre-prepare upcoming clips while rendering, and run 2-way concurrent encoding on hardware H.264.
   const batch = target.batch && target.batch.length > 1 ? target.batch : null;
-  const [run, setRun] = useState<{ i: number; ok: number; step: "set" | "export" } | null>(null);
+  const [run, setRun] = useState<{ i: number; ok: number } | null>(null);
   const stopBatch = useRef(false);
   const [stopping, setStopping] = useState(false);
-  useEffect(() => {
-    if (!run || !batch) return;
-    if (run.step === "set") {
-      const c = batch[run.i];
-      setRetransResult(null);
-      setUseExactBounds(!!c.exact);
-      setStartIdx(segments.length ? Math.max(0, Math.min(segments.length - 1, c.startIdx)) : 0);
-      setEndIdx(segments.length ? Math.max(c.startIdx, Math.min(segments.length - 1, c.endIdx)) : -1);
-      setTitle(c.title);
-      setCoverHook(c.coverHook || c.title);
-      setCoverSub(c.coverSub || "");
-      setRun({ ...run, step: "export" });
-      return;
-    }
-    // A render later, so the export reads this clip's range and titles.
-    let live = true;
-    void runExportRef.current(false).then((ok) => {
-      if (!live) return;
-      const done = { ...run, ok: run.ok + (ok ? 1 : 0) };
-      if (stopBatch.current || run.i + 1 >= batch.length) {
-        setRun(null);
-        stopBatch.current = false;
-        setStopping(false);
-        notify(t("批量导出完成：{ok}/{n} 段", { ok: done.ok, n: batch.length }));
-        return;
+
+  const startBatchExport = async () => {
+    if (!batch || run || !ep.videoId) return;
+    stopBatch.current = false;
+    setStopping(false);
+    setExported(null);
+    setError(null);
+    setNeedsSetup(false);
+    const total = batch.length;
+    const workers = Math.min(total, hwEncodeRef.current ? 2 : 1);
+    const outputDir = useStore.getState().settings.clipExportDir || null;
+    const prePrepMap = new Map<number, Promise<Awaited<ReturnType<typeof api.videoClipPrepare>> | null>>();
+
+    const boundsFor = (idx: number) => {
+      if (idx === 0) return { startIdx, endIdx, a: clipStart, b: clipEnd, itemTitle: title.trim() || ep.title, itemHook: coverHook, itemSub: coverSub };
+      const c = batch[idx];
+      const sIdx = segments.length ? Math.max(0, Math.min(segments.length - 1, c.startIdx)) : 0;
+      const eIdx = segments.length ? Math.max(sIdx, Math.min(segments.length - 1, c.endIdx)) : -1;
+      const exactHere = !!c.exact || !segments.length;
+      const a = exactHere ? Math.max(0, c.start) : Math.max(0, (segments[sIdx]?.start ?? c.start) - padBefore);
+      const b = exactHere ? Math.max(a + 0.5, c.end) : Math.max(a + 0.5, (segments[eIdx]?.end ?? c.end ?? a + 5) + padAfter);
+      return { startIdx: sIdx, endIdx: eIdx, a, b, itemTitle: c.title || ep.title, itemHook: c.coverHook || c.title, itemSub: c.coverSub || "" };
+    };
+
+    const launchPrePrep = (idx: number) => {
+      if (idx >= total || prePrepMap.has(idx) || stopBatch.current || !mountedRef.current) return;
+      const { a, b } = boundsFor(idx);
+      const jobId = `vclip-bpre-${idx}-${Date.now()}`;
+      batchJobIdsRef.current.add(jobId);
+      const p = api.videoClipPrepare(jobId, ep.videoId!, a, b)
+        .catch(() => null)
+        .finally(() => { batchJobIdsRef.current.delete(jobId); });
+      prePrepMap.set(idx, p);
+    };
+
+    const exportOne = async (idx: number): Promise<boolean> => {
+      const { startIdx: sIdx, endIdx: eIdx, a, b, itemTitle, itemHook, itemSub } = boundsFor(idx);
+      const jobId = `vclip-batch-${idx}-${Date.now()}`;
+      batchJobIdsRef.current.add(jobId);
+      try {
+        let prepRes: Awaited<ReturnType<typeof api.videoClipPrepare>> | null = null;
+        if (idx === 0 && preparedValid && prepared && prepared.key === rangesKey) {
+          prepRes = {
+            path: prepared.path,
+            lead: prepared.lead,
+            duration: prepared.duration,
+            hasBurnedSubtitles: prepared.hasBurnedSubtitles,
+            cached: true,
+            width: prepared.width,
+            height: prepared.height,
+            frames: prepared.frames,
+            bestFrame: prepared.bestFrame,
+            silences: prepared.silences,
+            subjectTrack: prepared.subjectTrack,
+          };
+        } else {
+          if (!prePrepMap.has(idx)) launchPrePrep(idx);
+          prepRes = await prePrepMap.get(idx)!;
+        }
+        if (!prepRes || !mountedRef.current || stopBatch.current) return false;
+
+        let duration = prepRes.duration || Math.max(0.5, b - a);
+        let hasBurned = prepRes.hasBurnedSubtitles;
+        let frames = prepRes.frames ?? [];
+        let bestFrameIdx = prepRes.bestFrame ?? 0;
+        let silences = prepRes.silences ?? [];
+        let subjectTrack = prepRes.subjectTrack ?? [];
+        const needMainCover = coverMode !== "none" || embedThumbnail || saveCoverSidecar;
+        if ((!frames.length && !silences.length) && (smartFrame || removePauses || needMainCover)) {
+          const aRes = await api.videoClipAnalyze(prepRes.path, prepRes.lead ?? 0, duration).catch(() => null);
+          if (aRes) {
+            hasBurned = aRes.hasBurnedSubtitles;
+            frames = aRes.frames ?? [];
+            bestFrameIdx = aRes.bestFrame ?? 0;
+            silences = aRes.silences ?? [];
+            subjectTrack = aRes.subjectTrack ?? [];
+          }
+        }
+
+        const itemSegs = idx === 0 ? cueSegments : segments;
+        const baseZh: (string | null | undefined)[] = idx === 0
+          ? effectiveZh
+          : segments.map((_, i) => (liveZh?.[i] ?? zh?.[i] ?? autoZh[i] ?? null));
+        const itemLineIdx = eIdx >= sIdx ? Array.from({ length: eIdx - sIdx + 1 }, (_, k) => sIdx + k) : [];
+        const itemForeign = itemLineIdx.some((i) => { const txt = itemSegs[i]?.text?.trim(); return !!txt && !isZh(txt); });
+        const subsOn = addSubsPick ?? (itemForeign && fit === "card" ? true : !(hasBurned && fit === "card"));
+
+        let exportZh = [...baseZh];
+        if (subsOn && subLang !== "original") {
+          const missing = itemLineIdx.filter((i) => {
+            const orig = itemSegs[i]?.text?.trim();
+            return !!orig && !isZh(orig) && !exportZh[i]?.trim();
+          });
+          if (missing.length) {
+            try {
+              const out = await api.translateTexts(missing.map((i) => itemSegs[i].text.trim()), zhTarget);
+              missing.forEach((segI, k) => { if (out[k]?.trim()) exportZh[segI] = out[k].trim(); });
+            } catch { /* fallback to available zh */ }
+          }
+        }
+        if (idx === 0) exportZh = exportZh.map((v, i) => (hiddenLines[i] ? null : v));
+
+        const rw = prepRes.width || 1920;
+        const rh = prepRes.height || 1080;
+        const itemGeo = clipGeometry(aspect, fit, rw, rh, cardCrop, subsOn);
+        const itemVisual: ClipVisualConfig = {
+          ...visualConfig,
+          geo: itemGeo,
+          title: itemTitle,
+          liftForBurnedSub: hasBurned ? true : liftBurned,
+        };
+        const staticCanvas = renderStaticOverlay(itemVisual);
+        const staticOverlayPng = staticCanvas ? canvasToPngBase64(staticCanvas) : null;
+
+        const exportCues = subsOn && eIdx >= sIdx
+          ? buildClipCues(itemSegs, exportZh, sIdx, eIdx, a, b, subLang, idx === 0 ? lineBreaks : {}, itemGeo.W > itemGeo.H ? 18 : 14, idx === 0 ? pairBreaks : {})
+          : [];
+        const exportPauses = removePauses ? pauseCuts(silences, duration) : null;
+        const xc = exportPauses?.cuts ?? [];
+        const exportDur = duration - (exportPauses?.saved ?? 0);
+        const cueBox = computeUniformCueBox(exportCues, itemVisual);
+        const renderedCues: { start: number; end: number; x: number; y: number; pngBase64: string }[] = [];
+        for (const cue of exportCues) {
+          const cs = toKeptTime(cue.start, xc);
+          const ce = toKeptTime(cue.end, xc);
+          if (ce - cs < 0.05) continue;
+          const band = renderCueBand(cue, itemVisual, cueBox);
+          renderedCues.push({ start: cs / speed, end: ce / speed, x: band.x, y: band.y, pngBase64: canvasToPngBase64(band.canvas) });
+        }
+
+        const backdropForExport = frames[bestFrameIdx] || posterBackdrop || null;
+        const mainAspect: CoverAspect = itemGeo.W > itemGeo.H ? "16:9" : aspect === "9:16" || (aspect === "source" && itemGeo.H / itemGeo.W > 1.5) ? "9:16" : aspect === "1:1" ? "1:1" : "3:4";
+        let coverPng: string | null = null;
+        if (needMainCover) {
+          const c = await renderCoverCanvas({
+            template: coverTpl, aspect: mainAspect, hookTitle: itemHook, subTitle: itemSub, kicker: coverKicker,
+            showName: showDisplay, durationSec: exportDur / speed, backdropUrl: backdropForExport, brand: brandText,
+            ...coverStyle, cropBottom: hasBurned ? 0.2 : 0,
+          });
+          coverPng = canvasToPngBase64(c);
+        }
+        let landscapeCoverPng: string | null = null;
+        if (mainAspect !== "16:9" && saveCoverSidecar && extraLandscapeCover) {
+          const lc = await renderCoverCanvas({
+            template: coverTpl, aspect: "16:9", hookTitle: itemHook, subTitle: itemSub, kicker: coverKicker,
+            showName: showDisplay, durationSec: exportDur / speed, backdropUrl: backdropForExport, brand: brandText,
+            ...coverStyle, cropBottom: hasBurned ? 0.2 : 0,
+          });
+          landscapeCoverPng = canvasToPngBase64(lc);
+        }
+
+        const expCropping = ((itemGeo.fit !== "card" && aspect !== "source") || itemGeo.cropBox)
+          && panRoom(itemGeo.fit === "card" ? itemGeo.video.w : itemGeo.W, itemGeo.fit === "card" ? itemGeo.video.h : itemGeo.H, rw, rh) > 1;
+        const expTrack = smartFrame && expCropping && subjectTrack.length ? subjectTrack : null;
+        const expBoxW = itemGeo.fit === "card" ? itemGeo.video.w : itemGeo.W;
+        const expBoxH = itemGeo.fit === "card" ? itemGeo.video.h : itemGeo.H;
+        const safeTitle = itemTitle.replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").trim().slice(0, 60);
+        const defaultName = `${safeTitle || t("SubCast 切片")} (${clock(a).replace(/:/g, "-")})`;
+
+        const result = await api.videoClipRender(jobId, {
+          rawPath: prepRes.path,
+          outputPath: null,
+          outputDir,
+          defaultName,
+          layout: "frame",
+          frame: { w: itemGeo.W, h: itemGeo.H, fit: itemGeo.fit, vx: itemGeo.video.x, vy: itemGeo.video.y, vw: itemGeo.video.w, vh: itemGeo.video.h, cropBox: itemGeo.cropBox },
+          cardBg,
+          cropX: expTrack?.length === 1 ? centreShare(expTrack[0][1], expBoxW, expBoxH, rw, rh) : cropX,
+          pan: expTrack && expTrack.length > 1 ? expTrack : undefined,
+          duration,
+          lead: prepRes.lead ?? 0,
+          speed,
+          staticOverlayPng,
+          cues: renderedCues,
+          coverPng,
+          coverMode,
+          embedThumbnail,
+          saveCoverSidecar,
+          landscapeCoverPng,
+          keepRanges: exportPauses?.cuts.length ? exportPauses.keep : undefined,
+          loudness,
+        });
+        recordFeatureUsed("exportClip");
+        noteExport({
+          path: result.videoPath, episodeId: ep.id, episodeTitle: ep.title,
+          title: itemTitle.slice(0, 40), duration: exportDur / speed + (coverMode === "hold" ? 1 : 0), aspect, at: Date.now(),
+        });
+        return true;
+      } catch (e) {
+        if (!rawErrorText(e).includes("已取消")) setError(errorText(e)); // i18n-ignore
+        return false;
+      } finally {
+        batchJobIdsRef.current.delete(jobId);
       }
-      setRun({ i: run.i + 1, ok: done.ok, step: "set" });
-    });
-    return () => { live = false; };
-  }, [run?.i, run?.step]); // eslint-disable-line react-hooks/exhaustive-deps
+    };
+
+    let nextIdx = 0;
+    let okCount = 0;
+    let doneCount = 0;
+    setRun({ i: 0, ok: 0 });
+    for (let k = 0; k < Math.min(workers, total); k++) launchPrePrep(k);
+
+    const worker = async () => {
+      while (!stopBatch.current && mountedRef.current) {
+        const cur = nextIdx++;
+        if (cur >= total) break;
+        if (cur + workers < total) launchPrePrep(cur + workers);
+        const ok = await exportOne(cur);
+        if (ok) okCount++;
+        doneCount++;
+        if (mountedRef.current) setRun({ i: Math.min(total - 1, doneCount), ok: okCount });
+      }
+    };
+    await Promise.all(Array.from({ length: workers }, worker));
+    if (mountedRef.current) {
+      setRun(null);
+      stopBatch.current = false;
+      setStopping(false);
+      notify(t("批量导出完成：{ok}/{n} 段", { ok: okCount, n: total }));
+    }
+  };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -1439,7 +1692,7 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
                 </div>
               )}
               {cueBandPreview && (
-                <div className="vclip-cue-wrap" style={{ top: `${cueBandPreview.topPct}%` }}>
+                <div className="vclip-cue-wrap" style={{ top: `${cueBandPreview.topPct}%`, left: `${cueBandPreview.leftPct}%`, width: `${cueBandPreview.widthPct}%` }}>
                   <Tooltip label={t("上下拖拽调位置，双击恢复默认")} disabled={draggingSub}>
                     <img
                       src={cueBandPreview.url}
@@ -2203,7 +2456,7 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
               <Loader2 size={14} className="spin" /> {stopping ? t("本段导出后停止") : t("第 {i}/{n} 段 · 停止", { i: run.i + 1, n: batch.length })}
             </button>
           ) : (
-            <button type="button" className="btn primary" disabled={!!busyJob} onClick={() => { stopBatch.current = false; setRun({ i: 0, ok: 0, step: "set" }); }} title={t("用现在的设置依次导出选中的每一段")}>
+            <button type="button" className="btn primary" disabled={!!busyJob} onClick={() => void startBatchExport()} title={t("用现在的设置依次导出选中的每一段")}>
               <Scissors size={14} /> {t("导出这 {n} 段", { n: batch.length })}
             </button>
           )

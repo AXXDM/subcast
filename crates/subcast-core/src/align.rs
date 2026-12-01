@@ -104,6 +104,28 @@ pub fn fingerprint_file(path: &Path) -> Result<(f64, Vec<u32>)> {
     Ok((frames as f64 / rate as f64, printer.fingerprint().to_vec()))
 }
 
+/// The fingerprint of a stretch of mono samples at `rate` Hz (a window cut from the playing file).
+pub fn fingerprint_pcm(samples: &[f32], rate: u32) -> Result<Vec<u32>> {
+    let config = Configuration::preset_test2();
+    let mut printer = Fingerprinter::new(&config);
+    printer.start(rate, 1).map_err(|_| anyhow!("无法计算音频指纹"))?;
+    let ints: Vec<i16> = samples.iter().map(|x| (x.clamp(-1.0, 1.0) * 32767.0) as i16).collect();
+    printer.consume(&ints);
+    printer.finish();
+    Ok(printer.fingerprint().to_vec())
+}
+
+/// Where a short window of the playing file (`window`, starting at `play_start` seconds) sits in the reference
+/// fingerprint: the shared pieces, in the playing file's time. Empty when under ~8 s of it matches (music beds and
+/// jingles repeat, so a short match proves nothing). A single piece already maps the whole file at its offset
+/// (TimeMap holds the nearest offset before and after), which is the 2-second answer while the full file loads.
+pub fn locate_window(reference: &[u32], window: &[u32], play_start: f64) -> Vec<Piece> {
+    let Ok(pieces) = map_fingerprints(reference, window) else { return vec![] };
+    let matched: f64 = pieces.iter().map(|p| p.ref_end - p.ref_start).sum();
+    if matched < 8.0 { return vec![]; }
+    pieces.into_iter().map(|p| Piece { play_start: p.play_start + play_start, ..p }).collect()
+}
+
 /// The pieces two fingerprints share, in order. Each offset at which many items agree is scanned for runs where
 /// the two match bit for bit (mostly); runs shorter than a few seconds are dropped (jingles and music beds repeat),
 /// then the longest chain that moves forward in both files is kept.
@@ -140,20 +162,20 @@ fn matching_runs(a: &[u32], b: &[u32]) -> Vec<(usize, usize, usize)> {
     const WINDOW: usize = 16;
     const MAX_BITS: f64 = 10.0; // average differing bits (of 32) for "the same sound"
     if a.len() < MIN_ITEMS || b.len() < MIN_ITEMS { return vec![]; }
-    // Votes for each offset (b index − a index), from items whose top 12 bits agree.
+    // Votes for each offset (b index − a index), from items whose top 16 bits agree.
     let mut by_hash: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
-    for (i, x) in a.iter().enumerate() { by_hash.entry(x >> 20).or_default().push(i); }
+    for (i, x) in a.iter().enumerate() { by_hash.entry(x >> 16).or_default().push(i); }
     let shift = a.len();
     let mut votes = vec![0u32; a.len() + b.len()];
     for (j, y) in b.iter().enumerate() {
-        if let Some(is) = by_hash.get(&(y >> 20)) {
+        if let Some(is) = by_hash.get(&(y >> 16)) {
             // A hash shared by a huge share of items (silence) says nothing about where things line up.
-            if is.len() > 64 { continue; }
+            if is.len() > 128 { continue; }
             for &i in is { votes[j + shift - i] += 1; }
         }
     }
     let mut peaks: Vec<(u32, usize)> = (0..votes.len())
-        .filter(|&d| votes[d] >= 12 && (d == 0 || votes[d - 1] <= votes[d]) && (d + 1 == votes.len() || votes[d + 1] < votes[d]))
+        .filter(|&d| votes[d] >= 10 && (d == 0 || votes[d - 1] <= votes[d]) && (d + 1 == votes.len() || votes[d + 1] < votes[d]))
         .map(|d| (votes[d], d)).collect();
     peaks.sort_unstable_by(|x, y| y.cmp(x));
     peaks.truncate(24);
@@ -164,13 +186,15 @@ fn matching_runs(a: &[u32], b: &[u32]) -> Vec<(usize, usize, usize)> {
         let len = a.len().saturating_sub(a0).min((b.len() as isize - (a0 as isize + off)).max(0) as usize);
         if len < MIN_ITEMS { continue; }
         let bits: Vec<f64> = (0..len).map(|k| (a[a0 + k] ^ b[(a0 as isize + off) as usize + k]).count_ones() as f64).collect();
-        // A sliding average over WINDOW items marks where the two sound the same.
-        let mut sum: f64 = bits[..WINDOW.min(len)].iter().sum();
+        // O(N) prefix-sum sliding average over WINDOW items marks where the two sound the same.
+        let mut prefix = Vec::with_capacity(len + 1);
+        prefix.push(0.0f64);
+        for &bit in &bits { prefix.push(prefix.last().unwrap() + bit); }
         let mut good = vec![false; len];
         for k in 0..len {
             let lo = k.saturating_sub(WINDOW / 2);
             let hi = (lo + WINDOW).min(len);
-            if k > 0 { sum = bits[lo..hi].iter().sum(); }
+            let sum = prefix[hi] - prefix[lo];
             good[k] = sum / (hi - lo) as f64 <= MAX_BITS;
         }
         let mut k = 0;
@@ -469,8 +493,24 @@ pub fn refine_anchor_vad(subtitles: &[crate::model::Segment], pcm_16k: &[f32], p
     let total_sub = n_frames + 2 * pad;
     let mut raw_s = vec![0.0f64; total_sub];
     for seg in subtitles {
-        let s_idx = ((seg.start - ref_win_start) * FPS + pad as f64).floor() as isize;
-        let e_idx = ((seg.end - ref_win_start) * FPS + pad as f64).ceil() as isize;
+        if let Some(words) = &seg.words {
+            if !words.is_empty() {
+                for w in words {
+                    let s_idx = ((w.s - ref_win_start) * FPS + pad as f64).floor() as isize;
+                    let e_idx = ((w.e - ref_win_start) * FPS + pad as f64).ceil() as isize;
+                    if e_idx < 0 || s_idx >= total_sub as isize { continue; }
+                    let lo = s_idx.max(0) as usize;
+                    let hi = e_idx.min(total_sub as isize - 1) as usize;
+                    for v in &mut raw_s[lo..=hi] { *v = 1.0; }
+                }
+                continue;
+            }
+        }
+        // Leave a small 0.2s boundary dip between contiguous segments so back-to-back cues keep modulation.
+        let seg_s = if seg.end - seg.start > 1.2 { seg.start + 0.1 } else { seg.start };
+        let seg_e = if seg.end - seg.start > 1.2 { seg.end - 0.1 } else { seg.end };
+        let s_idx = ((seg_s - ref_win_start) * FPS + pad as f64).floor() as isize;
+        let e_idx = ((seg_e - ref_win_start) * FPS + pad as f64).ceil() as isize;
         if e_idx < 0 || s_idx >= total_sub as isize { continue; }
         let lo = s_idx.max(0) as usize;
         let hi = e_idx.min(total_sub as isize - 1) as usize;
@@ -482,7 +522,7 @@ pub fn refine_anchor_vad(subtitles: &[crate::model::Segment], pcm_16k: &[f32], p
         0.25 * l + 0.5 * raw_s[k] + 0.25 * r
     }).collect();
     let sub_ratio = sub_env[pad..pad + n_frames].iter().sum::<f64>() / n_frames as f64;
-    if !(0.12..=0.94).contains(&sub_ratio) { return anchor; }
+    if !(0.10..=0.97).contains(&sub_ratio) { return anchor; }
 
     let mean_a = audio_ratio;
     let var_a: f64 = audio_env.iter().map(|&a| (a - mean_a) * (a - mean_a)).sum();
@@ -628,9 +668,9 @@ mod tests {
         let text = "the quick brown fox jumps over the lazy dog while the band plays a slow tune for everyone in the hall tonight";
         let words: Vec<&str> = text.split(' ').collect();
         // Subtitles: one line per 4 words, 2 s each.
-        let subs: Vec<Segment> = words.chunks(4).enumerate().map(|(i, c)| Segment { start: i as f64 * 2.0, end: i as f64 * 2.0 + 2.0, text: c.join(" ") }).collect();
+        let subs: Vec<Segment> = words.chunks(4).enumerate().map(|(i, c)| Segment { speaker: None, start: i as f64 * 2.0, end: i as f64 * 2.0 + 2.0, text: c.join(" "), words: None }).collect();
         // Heard: the same speech 30 s later in the playing file (probe at 30 s), as one line in slot 0.
-        let heard = vec![Segment { start: 0.0, end: subs.last().unwrap().end, text: text.to_string() }];
+        let heard = vec![Segment { speaker: None, start: 0.0, end: subs.last().unwrap().end, text: text.to_string(), words: None }];
         let a = probe_anchors(&subs, &heard, &[30.0]);
         assert_eq!(a.len(), 1);
         assert!(((a[0].1 - a[0].0) - 30.0).abs() < 1.0, "{a:?}");
@@ -652,13 +692,13 @@ mod tests {
     fn probe_anchors_survives_cjk_homophones_and_fillers() {
         use crate::model::Segment;
         let subs = vec![
-            Segment { start: 10.0, end: 12.0, text: "大家好我是小俊".into() },
-            Segment { start: 12.0, end: 18.0, text: "今天来到芝加哥采访刚刚获得菲尔兹奖的数学家邓煜".into() },
-            Segment { start: 18.0, end: 24.0, text: "他们开始问他会是最后一批纯人类的得主吗我觉得恐怕是的".into() },
+            Segment { speaker: None, start: 10.0, end: 12.0, text: "大家好我是小俊".into(), words: None },
+            Segment { speaker: None, start: 12.0, end: 18.0, text: "今天来到芝加哥采访刚刚获得菲尔兹奖的数学家邓煜".into(), words: None },
+            Segment { speaker: None, start: 18.0, end: 24.0, text: "他们开始问他会是最后一批纯人类的得主吗我觉得恐怕是的".into(), words: None },
         ];
         // Heard starts right before "今天" at slot offset ~2.0 s inside probe starting at 24.0 s -> true offset ~14.0 s.
         let heard = vec![
-            Segment { start: 1.6, end: 8.6, text: "那个今天来到芝加哥采访刚刚获得菲尔兹奖得数学家邓玉她会是最后一批".into() },
+            Segment { speaker: None, start: 1.6, end: 8.6, text: "那个今天来到芝加哥采访刚刚获得菲尔兹奖得数学家邓玉她会是最后一批".into(), words: None },
         ];
         let a = probe_anchors(&subs, &heard, &[24.0]);
         assert_eq!(a.len(), 1, "{a:?}");
@@ -669,13 +709,13 @@ mod tests {
     fn probe_anchors_fuzzy_rescues_noisy_probe() {
         use crate::model::Segment;
         let subs = vec![
-            Segment { start: 100.0, end: 106.0, text: "welcome back everyone to another episode covering distributed systems consensus".into() },
-            Segment { start: 106.0, end: 114.0, text: "today our guest explains paxos raft replication latency budgets and storage".into() },
-            Segment { start: 200.0, end: 210.0, text: "completely different topic about gardening tomatoes in early spring weather".into() },
+            Segment { speaker: None, start: 100.0, end: 106.0, text: "welcome back everyone to another episode covering distributed systems consensus".into(), words: None },
+            Segment { speaker: None, start: 106.0, end: 114.0, text: "today our guest explains paxos raft replication latency budgets and storage".into(), words: None },
+            Segment { speaker: None, start: 200.0, end: 210.0, text: "completely different topic about gardening tomatoes in early spring weather".into(), words: None },
         ];
         // Every 3rd word slightly altered so 3-grams & 4-grams fail, yet vocabulary overlap clearly matches [100..114].
         let heard = vec![
-            Segment { start: 1.0, end: 9.0, text: "guests explain raft paxos replication latency budget storage distributed system consensus".into() },
+            Segment { speaker: None, start: 1.0, end: 9.0, text: "guests explain raft paxos replication latency budget storage distributed system consensus".into(), words: None },
         ];
         let a = probe_anchors(&subs, &heard, &[120.0]);
         assert_eq!(a.len(), 1, "{a:?}");
@@ -693,8 +733,8 @@ mod tests {
             (111.00, 114.70),
             (116.20, 118.90),
         ];
-        let subs: Vec<Segment> = bursts.iter().enumerate().map(|(i, &(s, e))| Segment {
-            start: s, end: e, text: format!("burst {i}"),
+        let subs: Vec<Segment> = bursts.iter().enumerate().map(|(i, &(s, e))| Segment { speaker: None,
+            start: s, end: e, text: format!("burst {i}"), words: None,
         }).collect();
         // Playing audio starts at play_start = 112.0 with true offset = +12.34 s (so play = ref + 12.34).
         let true_off = 12.34;
@@ -791,5 +831,50 @@ mod real_probe {
         let off = |r: f64| pieces.iter().rev().find(|p| p.ref_start <= r).map(|p| p.play_start - p.ref_start).unwrap();
         assert!(off(400.0).abs() < 2.0);
         assert!((off(1300.0) - 16.5).abs() < 2.0);
+    }
+}
+
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    /// A deterministic, non-repeating "voice": a few tones whose mix changes every 0.3 s.
+    fn speechy(secs: f64, seed: u32, rate: u32) -> Vec<f32> {
+        let n = (secs * rate as f64) as usize;
+        let mut out = Vec::with_capacity(n);
+        let mut x = seed.wrapping_mul(2654435761);
+        let mut f = [220.0f32, 330.0, 550.0];
+        let step = (0.3 * rate as f64) as usize;
+        for i in 0..n {
+            if i % step == 0 {
+                for k in 0..3 { x ^= x << 13; x ^= x >> 17; x ^= x << 5; f[k] = 150.0 + (x % 1800) as f32; }
+            }
+            let t = i as f32 / rate as f32;
+            out.push(0.25 * ((f[0] * t * 6.2832).sin() + (f[1] * t * 6.2832).sin() * 0.6 + (f[2] * t * 6.2832).sin() * 0.3));
+        }
+        out
+    }
+
+    #[test]
+    fn a_window_finds_its_offset_after_an_inserted_ad() {
+        let rate = 16_000;
+        let body = speechy(240.0, 7, rate);
+        let reference = fingerprint_pcm(&body, rate).unwrap();
+        // The playing file: a 45 s ad, then the same body.
+        let mut playing = speechy(45.0, 99, rate);
+        playing.extend_from_slice(&body);
+        // A 30 s window at 120..150 s of the playing file (75..105 s of the body).
+        let (a, b) = (120 * rate as usize, 150 * rate as usize);
+        let window = fingerprint_pcm(&playing[a..b], rate).unwrap();
+        let pieces = locate_window(&reference, &window, 120.0);
+        assert!(!pieces.is_empty(), "no match");
+        let off = pieces[0].play_start - pieces[0].ref_start;
+        assert!((off - 45.0).abs() < 0.5, "offset {off}");
+        let map = TimeMap { play_bytes: 0, method: "window".into(), pieces };
+        assert!((map.to_play(10.0) - 55.0).abs() < 0.5);
+        // A window of something the reference never had matches nothing.
+        let ad = fingerprint_pcm(&playing[..30 * rate as usize], rate).unwrap();
+        assert!(locate_window(&reference, &ad, 0.0).is_empty());
     }
 }

@@ -6,6 +6,7 @@ import { Check, Copy, Loader2, X } from "lucide-react";
 import { api, type NetCheck } from "../lib/api";
 import { useStore } from "../store";
 import { IS_MAC, t, tk, tr } from "../lib/i18n";
+import { playbackReport } from "../lib/playbackLog";
 
 interface Row { id: string; label: string; ok: boolean; ms?: number | null; detail: string }
 
@@ -84,11 +85,21 @@ export function NetworkCheck() {
     catch { useStore.getState().notify(t("复制失败，请重试")); }
   };
 
+  /** The playback health log (which path played, fallbacks, time to first sound, errors), for feedback. */
+  const copyLog = async () => {
+    const { text, count } = playbackReport();
+    if (!count) { useStore.getState().notify(t("还没有播放记录")); return; }
+    const version = await getVersion().catch(() => "?");
+    try { await navigator.clipboard.writeText(`SubCast ${version} · playback log\n${text}`); useStore.getState().notify(t("播放日志已复制，可以粘贴到反馈里")); }
+    catch { useStore.getState().notify(t("复制失败，请重试")); }
+  };
+
   return (
     <div className="net-check" id="network">
       <div className="row-actions">
         <button className="btn sm" onClick={() => void run()} disabled={busy}>{busy ? <><Loader2 size={13} className="spin" /> {t("正在检查…")}</> : t("网络诊断")}</button>
         {rows && <button className="btn ghost sm" onClick={() => void copy()}><Copy size={13} /> {t("复制结果")}</button>}
+        <button className="btn ghost sm" onClick={() => void copyLog()}><Copy size={13} /> {t("复制播放日志")}</button>
         {!rows && !busy && <span className="muted small">{t("视频加载不出来时，查一下是哪里不通")}</span>}
       </div>
       {verdict && <p className="net-verdict small">{verdict}</p>}

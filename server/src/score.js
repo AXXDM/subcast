@@ -27,6 +27,10 @@ export function qualityWeight(source, model) {
       return /bigmodel|doubao/.test(m) ? 0.92 : 0.9;
     case 'qwen3':
       return 0.9;
+    case 'polished':
+      // YouTube's own recognition with punctuation and sentence breaks restored by an LLM: readable and well
+      // timed, but the words are YouTube's, so a full local or cloud transcription still ranks above it.
+      return 0.85;
     case 'whisper':
       if (/large|turbo/.test(m)) return /distil/.test(m) ? 0.85 : 0.9;
       if (/medium/.test(m)) return 0.8;

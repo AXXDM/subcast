@@ -203,7 +203,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 /* ---- transcript ---- */
 .transcript { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .panel-bar { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
-.source-tag { font-size: 12px; color: var(--muted); }
+.source-tag { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 150px; }
 .seg-control { display: inline-flex; padding: 2px; border-radius: 8px; background: var(--soft); }
 .seg-control button { height: 24px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; cursor: pointer; font-size: 12px; color: var(--text-2); }
 .seg-control button.on { background: var(--panel); color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
@@ -217,6 +217,8 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 .line-time { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; padding-top: 3px; min-width: 38px; }
 .line.active .line-time { color: var(--accent-text); font-weight: 600; }
 .line-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+/* Speaker of a turn: a small muted name above its first line, no stripe. */
+.line-speaker { font-size: 11px; font-weight: 600; color: var(--muted); letter-spacing: .01em; }
 .line-retry { flex: none; align-self: flex-start; margin-top: 2px; display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 22px; min-width: 22px; padding: 0 5px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 11.5px; cursor: pointer; opacity: 0; pointer-events: none; transition: opacity .15s, background .15s, color .15s; }
 .line:hover .line-retry, .line:focus-within .line-retry, .line-retry:focus-visible { opacity: .75; pointer-events: auto; }
 .line-retry:hover { opacity: 1 !important; background: var(--soft-hover); color: var(--text); }
@@ -409,11 +411,16 @@ h1, h2, .ep-name { text-wrap: balance; }
 .notes-body p { font-size: 13.5px; line-height: 1.7; color: var(--text-2); margin: 0 0 10px; white-space: pre-wrap; }
 .tabs { height: 44px; padding-top: 6px; }
 
-/* status line: the one place an episode's subtitle state is shown */
-.status-line { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 6px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; color: var(--text-2); }
+/* status line: the primary toolbar row + secondary status/progress banner */
+.status-line { display: flex; align-items: center; gap: 6px; min-height: 40px; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 12.5px; color: var(--text-2); }
+.status-line .seg-control, .status-line .hl-toggle, .status-line .icon-btn, .status-line .panel-menu { flex: none; }
+.status-banner { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 12px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--soft) 55%, transparent); font-size: 12px; color: var(--text-2); }
+.status-banner .status-text { flex: 1 1 auto; min-width: 0; }
+.status-banner.wrap-text { flex-wrap: wrap; row-gap: 4px; }
+.status-banner.wrap-text .status-text { display: block; flex: 0 0 100%; overflow: visible; white-space: normal; overflow-wrap: anywhere; }
+.status-banner .bar.slim { flex: 0 0 72px; }
+.status-banner .btn { flex: none; }
 .status-text { --enter-y: 0px; display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; animation: enter var(--dur-2, 200ms) var(--ease-out, var(--ease)); }
-.status-line.wrap-text { flex-wrap: wrap; row-gap: 4px; }
-.status-line.wrap-text .status-text { display: block; flex: 0 0 100%; order: 1; overflow: visible; white-space: normal; overflow-wrap: anywhere; }
 .bar.slim { flex: 0 1 90px; height: 3px; }
 @keyframes enter { from { opacity: 0; transform: translateY(var(--enter-y, 4px)); } }
 .search-row { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--line); color: var(--muted); }
@@ -1892,8 +1899,8 @@ body.tape-seek .seek::-webkit-slider-thumb { border-radius: 3px; width: 12px; he
 .sync-code-val { display: block; padding: 7px 10px; border-radius: 8px; background: var(--soft); font-size: 12px; word-break: break-all; user-select: all; }
 .inline-ico { vertical-align: -2px; margin-right: 3px; }
 /* Subtitle language: a button and our own menu (no native select and its focus ring). */
-button.track-pick { border: 0; background: transparent; font: inherit; font-size: 12px; cursor: pointer; }
-button.track-pick span { max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.track-pick { border: 0; background: transparent; font: inherit; font-size: 12px; cursor: pointer; min-width: 0; flex-shrink: 1; }
+button.track-pick span { max-width: 88px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 button.track-pick:focus { outline: none; box-shadow: none; }
 button.track-pick:focus-visible { background: var(--line); color: var(--text); }
 .panel-menu-pop .pick-check { visibility: hidden; color: var(--text-2); }
@@ -2371,9 +2378,25 @@ canvas.confetti { position: fixed; inset: 0; width: 100%; height: 100%; pointer-
 .rate-pop .rate-check { visibility: hidden; color: var(--text-2); }
 .rate-pop button.on .rate-check { visibility: visible; }
 .video-fs { position: absolute; right: 10px; bottom: 10px; z-index: 7; width: 32px; height: 32px; display: grid; place-items: center; border: 0; border-radius: 8px; background: rgba(0,0,0,.55); color: #fff; cursor: pointer; backdrop-filter: blur(6px); opacity: 0; transition: opacity .2s var(--ease); }
-.video:hover .video-fs, .video-fs:focus-visible { opacity: 1; }
+.video:hover .video-fs, .video.q-open .video-fs, .video-fs:focus-visible { opacity: 1; }
 .video-fs:hover { background: rgba(0,0,0,.75); }
-.video-dock.floating .video-fs { display: none; }
+.video-quality-wrap { position: absolute; right: 48px; bottom: 10px; z-index: 8; }
+.video-quality-wrap.in-theater { right: 64px; bottom: 56px; z-index: 8; }
+.video-quality { height: 32px; display: inline-flex; align-items: center; gap: 5px; padding: 0 9px; border: 0; border-radius: 8px; background: rgba(0,0,0,.55); color: #fff; font: inherit; font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; cursor: pointer; backdrop-filter: blur(6px); opacity: 0; transition: opacity .2s var(--ease), background .15s; white-space: nowrap; }
+.video:hover .video-quality, .video.q-open .video-quality, .video-quality.on, .video-quality:focus-visible { opacity: 1; }
+.video-quality:hover, .video-quality.on { background: rgba(0,0,0,.78); }
+.video-quality-pop { position: absolute; right: 0; bottom: calc(100% + 6px); min-width: 176px; display: flex; flex-direction: column; padding: 5px; border: 1px solid rgba(255,255,255,.14); border-radius: 10px; background: rgba(20,20,24,.94); color: #fff; backdrop-filter: blur(12px); box-shadow: 0 12px 28px rgba(0,0,0,.38); }
+.video-quality-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px 6px; font-size: 11px; color: rgba(255,255,255,.65); border-bottom: 1px solid rgba(255,255,255,.1); margin-bottom: 3px; }
+.video-quality-badge { padding: 1px 6px; border-radius: 999px; background: rgba(255,255,255,.14); color: #fff; font-weight: 600; }
+.video-quality-pop button { display: flex; align-items: center; gap: 7px; height: 29px; padding: 0 9px; border: 0; border-radius: 7px; background: transparent; color: #fff; font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; white-space: nowrap; }
+.video-quality-pop button:hover:not(:disabled) { background: rgba(255,255,255,.12); }
+.video-quality-pop button:disabled { opacity: .55; cursor: default; }
+.video-quality-pop button.on { font-weight: 600; color: #ffab84; }
+.video-quality-pop .vq-check { visibility: hidden; flex: none; }
+.video-quality-pop button.on .vq-check { visibility: visible; }
+.video-quality-note { padding: 6px 8px; font-size: 11.5px; color: rgba(255,255,255,.72); line-height: 1.4; }
+.video-quality-sep { height: 1px; background: rgba(255,255,255,.1); margin: 4px 4px; }
+.video-dock.floating .video-fs, .video-dock.floating .video-quality-wrap { display: none; }
 /* The video lives in a fixed layer (z-index 30) over the page: an open speed menu has to rise above it. */
 .controls-slot:has(.rate-pop), .controls-dock:has(.rate-pop) { position: relative; z-index: 46; }
 .controls-dock:has(.rate-pop) { position: sticky; }

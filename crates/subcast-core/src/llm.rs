@@ -35,14 +35,53 @@ pub struct Message {
     pub content: String,
 }
 
+fn is_keychain_duplicate_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("already exists") || lower.contains("-25299") || lower.contains("duplicate")
+}
+
+fn is_keychain_duplicate(err: &keyring::Error) -> bool {
+    is_keychain_duplicate_msg(&err.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_delete_keychain(provider: &str) {
+    let _ = std::process::Command::new("/usr/bin/security")
+        .args(["delete-generic-password", "-s", KEYRING_SERVICE, "-a", provider])
+        .output();
+}
+
 pub fn set_key(provider: &str, key: &str) -> Result<()> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, provider)?;
     if key.is_empty() {
-        let _ = entry.delete_credential();
-    } else {
-        entry.set_password(key)?;
+        if let Err(err) = entry.delete_credential() {
+            #[cfg(target_os = "macos")]
+            if !matches!(err, keyring::Error::NoEntry) {
+                macos_delete_keychain(provider);
+            }
+            let _ = err;
+        }
+        return Ok(());
     }
-    Ok(())
+    match entry.set_password(key) {
+        Ok(()) => Ok(()),
+        Err(e) if is_keychain_duplicate(&e) => {
+            let _ = entry.delete_credential();
+            match entry.set_password(key) {
+                Ok(()) => Ok(()),
+                #[cfg(target_os = "macos")]
+                Err(e2) if is_keychain_duplicate(&e2) => {
+                    macos_delete_keychain(provider);
+                    entry.set_password(key).map_err(|e3| {
+                        let _ = e3;
+                        anyhow!("无法覆盖系统钥匙串中的旧密钥，请在「钥匙串访问」中删除 {KEYRING_SERVICE} 的 {provider} 条目后重试")
+                    })
+                }
+                Err(e2) => Err(e2.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn std_env_var(provider: &str) -> Option<&'static str> {
@@ -125,7 +164,7 @@ fn opencode_session() -> &'static str {
         let entry = keyring::Entry::new(KEYRING_SERVICE, "opencode-session").ok();
         if let Some(v) = entry.as_ref().and_then(|e| e.get_password().ok()).filter(|v| !v.is_empty()) { return v; }
         let v = uuid::Uuid::new_v4().to_string();
-        if let Some(e) = entry { let _ = e.set_password(&v); }
+        let _ = set_key("opencode-session", &v);
         v
     });
     &ID
@@ -638,5 +677,11 @@ mod think_off_tests {
         assert!(step_down_budget(&mut b, &mut omit, false) && b == 4_096 && !omit);
         assert!(step_down_budget(&mut b, &mut omit, false) && omit);
         assert!(!step_down_budget(&mut b, &mut omit, false));
+    }
+    #[test]
+    fn keychain_duplicate_error_detection() {
+        assert!(is_keychain_duplicate_msg("Platform secure storage failure: The specified item already exists in the keychain."));
+        assert!(is_keychain_duplicate_msg("OSStatus error -25299"));
+        assert!(!is_keychain_duplicate_msg("User interaction is not allowed"));
     }
 }

@@ -113,6 +113,7 @@ fn decode_segment(
     let secs = |ts: u64| match tb { Some(tb) => { let t = tb.calc_time(ts); t.seconds as f64 + t.frac } None => ts as f64 / rate as f64 };
     let mut r = Resampler::new(rate, RATE);
     let mut buf: Option<SampleBuffer<f32>> = None;
+    let mut first_sample_t: Option<f64> = None;
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -135,10 +136,25 @@ fn decode_segment(
         b.copy_interleaved_ref(decoded);
         for (i, frame) in b.samples().chunks(channels).enumerate() {
             let t = t0 + i as f64 / spec.rate as f64;
-            if t >= from && t <= to { r.push(frame.iter().sum::<f32>() / channels as f32); }
+            if t >= from && t <= to {
+                if first_sample_t.is_none() {
+                    first_sample_t = Some(t);
+                }
+                r.push(frame.iter().sum::<f32>() / channels as f32);
+            }
         }
     }
     let mut out = r.finish();
+    // Coarse seek can overshoot `from`; pad leading silence so out[0] always corresponds to `from`.
+    if let Some(t_first) = first_sample_t {
+        let gap_secs = t_first - from;
+        if gap_secs > 0.05 && gap_secs < (to - from) {
+            let pad = (gap_secs * RATE as f64).round() as usize;
+            let mut padded = vec![0.0f32; pad + out.len()];
+            padded[pad..].copy_from_slice(&out);
+            out = padded;
+        }
+    }
     if clip_pad {
         // Short fades, so the clip doesn't start or stop with a click.
         let fade = (RATE as usize / 50).min(out.len() / 2);

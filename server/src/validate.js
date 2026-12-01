@@ -12,7 +12,8 @@ export class HttpError extends Error {
 
 const invalid = (detail) => new HttpError(400, 'invalid_request', detail);
 
-export const SOURCES_UPLOAD = new Set(['whisper', 'qwen3', 'cloud']);
+// polished: YouTube's auto captions with punctuation and sentence breaks restored by an LLM (times from YouTube).
+export const SOURCES_UPLOAD = new Set(['whisper', 'qwen3', 'cloud', 'polished']);
 export const ENGINES = new Set(['google', 'llm']);
 export const REPORT_REASONS = new Set(['wrong_episode', 'bad_text', 'bad_translation', 'other']);
 
@@ -274,7 +275,7 @@ export function validateUpload(body) {
   if (typeof d !== 'number' || !Number.isFinite(d) || d <= 0 || d >= MAX_DURATION) {
     throw invalid('duration must be a number of seconds between 0 and 86400');
   }
-  if (!SOURCES_UPLOAD.has(body.source)) throw invalid('source must be one of whisper, qwen3, cloud');
+  if (!SOURCES_UPLOAD.has(body.source)) throw invalid('source must be one of whisper, qwen3, cloud, polished');
   if (typeof body.model !== 'string') throw invalid('model must be a string');
   const model = clean(body.model);
   if (!model || model.length > 100) throw invalid('model must be 1 to 100 characters');
