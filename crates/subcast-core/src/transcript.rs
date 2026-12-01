@@ -83,6 +83,9 @@ pub fn parse_youtube(body: &str) -> Vec<Segment> {
         }
         return out;
     }
+    if trimmed.starts_with("WEBVTT") || trimmed.contains("-->") {
+        return parse_cues(trimmed);
+    }
     static P: once_cell::sync::Lazy<Regex> =
         once_cell::sync::Lazy::new(|| Regex::new(r#"(?s)<(text|p)\b([^>]*)>(.*?)</(?:text|p)>"#).unwrap());
     static A: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r#"\b(start|dur|t|d)="([\d.]+)""#).unwrap());
@@ -234,6 +237,14 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert_eq!(s[1].text, "We're no");
         assert_eq!(clean(s).len(), 1);
+    }
+    #[test]
+    fn youtube_webvtt() {
+        let vtt = "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00.000,MPEGTS:26999999\nKind: captions\n\n00:00:00.000 --> 00:00:02.887\n第一个基本概念就是关于计算\n\n00:00:04.507 --> 00:00:05.000\n有种说法";
+        let s = parse_youtube(vtt);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].text, "第一个基本概念就是关于计算");
+        assert!((s[1].end - 5.0).abs() < 1e-6);
     }
     #[test]
     fn timed_split() {

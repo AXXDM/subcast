@@ -15,6 +15,8 @@ pub struct Show {
     pub updated_at: i64,
     #[serde(default)]
     pub unplayed: i64,
+    #[serde(default)]
+    pub new_count: i64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

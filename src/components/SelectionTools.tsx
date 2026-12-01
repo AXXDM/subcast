@@ -1,14 +1,17 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Check, Copy, Image as ImageIcon, Languages, Loader2, Scissors } from "lucide-react";
+import { Bookmark, Check, Copy, Image as ImageIcon, Languages, Loader2, MessageSquareText, Scissors } from "lucide-react";
 import { api, type Episode } from "../lib/api";
 import { createManualClip } from "../lib/highlights";
+import { parseClock } from "../lib/format";
 import { useJobs } from "../lib/jobs";
+import { addNote } from "../lib/notes";
 import { CJK } from "../lib/zh";
 import { showName } from "../lib/picks";
 import { useStore } from "../store";
 import { useClipTools } from "../lib/clipTools";
 import { t } from "../lib/i18n";
 import { openVideoClipDialog } from "./VideoClipDialog";
+import { Tooltip } from "./Tooltip";
 
 const PosterDialog = lazy(() => import("./PosterDialog").then((m) => ({ default: m.PosterDialog })));
 
@@ -21,12 +24,25 @@ export function SelectionTools() {
   const [sel, setSel] = useState<Sel | null>(null);
   const [tr, setTr] = useState<string | null>(null);
   const [trCopied, setTrCopied] = useState(false);
-  const [poster, setPoster] = useState<{ text: string; ts?: string } | null>(null);
+  const [poster, setPoster] = useState<{ text: string; ts?: string; episode?: Episode } | null>(null);
   const barRef = useRef<HTMLDivElement>(null);
   const [clampedX, setClampedX] = useState<number | null>(null);
   const view = useStore((s) => s.view);
   const current = useStore((s) => s.current);
   const [hasVideo, setHasVideo] = useState(false);
+
+  useEffect(() => {
+    const onPoster = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ text?: string; ts?: string | number; episode?: Episode }>).detail;
+      if (!detail?.text) return;
+      const tsStr = typeof detail.ts === "number"
+        ? `${Math.floor(detail.ts / 60)}:${String(Math.floor(detail.ts % 60)).padStart(2, "0")}`
+        : detail.ts;
+      setPoster({ text: detail.text, ts: tsStr, episode: detail.episode });
+    };
+    window.addEventListener("subcast-poster", onPoster);
+    return () => window.removeEventListener("subcast-poster", onPoster);
+  }, []);
   useEffect(() => {
     if (view.kind !== "episode") { setHasVideo(!!current?.videoId); return; }
     if (current?.id === view.id) { setHasVideo(!!current.videoId); return; }
@@ -100,6 +116,22 @@ export function SelectionTools() {
     const src = ep ? `——《${ep.title}》${ep.showTitle ? ` · ${showName(ep.showTitle)}` : ""}${sel.ts ? ` · ${sel.ts}` : ""}${ep.link ? `\n${ep.link}` : ""}` : "";
     try { await navigator.clipboard.writeText(`“${sel.text}”\n${src}`); useStore.getState().notify(t("已复制，带出处")); } catch { useStore.getState().notify(t("复制失败")); }
   };
+  const bookmark = async () => {
+    if (!sel) return;
+    const ep = await episode();
+    if (!ep) return;
+    const ts = sel.ts ? (parseClock(sel.ts) ?? undefined) : undefined;
+    const { duplicate } = await addNote({ ep, zh: sel.text, time: ts, source: sel.startIdx != null ? "transcript" : "deep" });
+    useStore.getState().notify(duplicate ? t("这句话已在收藏笔记中") : t("已收藏到笔记"));
+    setSel(null);
+  };
+  const askSel = () => {
+    if (!sel) return;
+    const ts = sel.ts ? (parseClock(sel.ts) ?? undefined) : undefined;
+    window.dispatchEvent(new CustomEvent("subcast-ask-selection", { detail: { text: sel.text, ts } }));
+    setSel(null);
+    window.getSelection()?.removeAllRanges();
+  };
   const translate = async () => {
     if (!sel) return;
     setTr("…");
@@ -136,8 +168,10 @@ export function SelectionTools() {
       {sel && (
         <div ref={barRef} className={`sel-bar ${sel.below ? "below" : ""}`} style={{ left: clampedX ?? sel.x, top: sel.y }} role="toolbar" aria-label={t("选中文字操作")}>
           <div className="sel-actions" onMouseDown={(e) => e.preventDefault()}>
+            <button onClick={() => void bookmark()}><Bookmark size={13} /> {t("收藏")}</button>
             <button onClick={copy}><Copy size={13} /> {t("复制")}</button>
             <button onClick={translate}><Languages size={13} /> {t("翻译")}</button>
+            <button onClick={askSel}><MessageSquareText size={13} /> {t("问问")}</button>
             <button onClick={() => { setPoster({ text: sel.text, ts: sel.ts }); setSel(null); }}><ImageIcon size={13} /> {t("生成海报")}</button>
             {clipTools && hasVideo && sel.startIdx != null && (
               <button onClick={() => void clipVideo()}><Scissors size={13} /> {t("剪视频")}</button>
@@ -148,9 +182,11 @@ export function SelectionTools() {
               {tr === "…" ? <Loader2 size={13} className="spin" /> : (
                 <>
                   <span>{tr}</span>
-                  <button type="button" className="icon-btn sm sel-tr-copy" title={t("复制")} aria-label={t("复制")} onClick={() => void copyTr()}>
-                    {trCopied ? <Check size={12} /> : <Copy size={12} />}
-                  </button>
+                  <Tooltip label={t("复制")}>
+                    <button type="button" className="icon-btn sm sel-tr-copy" aria-label={t("复制")} onClick={() => void copyTr()}>
+                      {trCopied ? <Check size={12} /> : <Copy size={12} />}
+                    </button>
+                  </Tooltip>
                 </>
               )}
             </div>
@@ -159,7 +195,7 @@ export function SelectionTools() {
       )}
       {poster && (
         <Suspense fallback={null}>
-          <PosterDialog text={poster.text} ts={poster.ts} getEpisode={episode} onClose={() => setPoster(null)} />
+          <PosterDialog text={poster.text} ts={poster.ts} getEpisode={async () => poster.episode ?? await episode()} onClose={() => setPoster(null)} />
         </Suspense>
       )}
     </>

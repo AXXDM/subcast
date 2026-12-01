@@ -29,6 +29,17 @@ export interface SyncReport { results: BackendSyncSummary[]; showsChanged: boole
 
 export interface ShowHit { episode: Episode; field: "title" | "notes" | "transcript"; snippet: string; time?: number | null }
 
+export interface LibraryHit {
+  episode: Episode;
+  showTitle: string;
+  source: "note" | "quote" | "summary" | "deep" | "transcript" | "notes" | "title";
+  time?: number | null;
+  snippet: string;
+  score: number;
+}
+export interface IndexedShow { id: string; title: string; count: number }
+export interface LibraryStats { indexedEpisodes: number; indexedShows: number; shows: IndexedShow[] }
+
 export interface Show {
   id: string;
   kind: "youtube" | "podcast" | "xiaoyuzhou" | "single" | "qiaomu";
@@ -40,6 +51,8 @@ export interface Show {
   description?: string;
   updatedAt: number;
   unplayed: number;
+  /** Episodes published since the user last opened the show view. */
+  newCount?: number;
 }
 
 /** One line of the network diagnosis (src-tauri network_check). */
@@ -149,7 +162,13 @@ export const api = {
   setProgress: (id: string, seconds: number) => invoke<void>("set_progress", { id, seconds }),
   setWatched: (id: string, watched: "done" | "unseen" | null) => invoke<void>("set_watched", { id, watched }),
   markShowWatched: (showId: string) => invoke<number>("mark_show_watched", { showId }),
+  markShowSeen: (showId: string) => invoke<void>("mark_show_seen", { showId }),
   searchShow: (showId: string, query: string) => invoke<ShowHit[]>("search_show", { showId, query }),
+  libraryStats: () => invoke<LibraryStats>("library_stats"),
+  searchLibrary: (
+    query: string,
+    opts?: { limit?: number; showIds?: string[]; sinceMs?: number; mode?: "highlights" | "overview"; extraTerms?: string[] },
+  ) => invoke<LibraryHit[]>("search_library", { query, ...opts }),
   searchPodcasts: (term: string, country?: string) => invoke<SearchResult[]>("search_podcasts", { term, country }),
   youtubeChannelFeed: (videoId: string) => invoke<string>("youtube_channel_feed", { videoId }),
   loadTranscript: (episodeId: string) => invoke<Transcript | null>("load_transcript", { episodeId }),
@@ -188,6 +207,7 @@ export const api = {
   exportAnki: (path: string, deck: string, model: string, notes: AnkiNote[]) => invoke<number>("export_anki", { path, deck, model, notes }),
   cachedShow: (input: string) => invoke<{ show: Show; episodes: Episode[]; fetchedAt: number } | null>("cached_show", { input }),
   qiaomuDetail: (episodeId: string) => invoke<{ audio?: string; deepRead?: string }>("qiaomu_detail", { episodeId }),
+  officialTranscriptDoc: (episodeId: string) => invoke<string | null>("official_transcript_doc", { episodeId }),
   listModels: (provider: Provider) => invoke<string[]>("list_models", { provider }),
   ttsSpeak: (text: string, voice: string, resource?: string) => invoke<string>("tts_speak", { text, voice, resource }),
   ttsSynthesize: (req: TtsRequest) => invoke<TtsResult>("tts_synthesize", { req }),
@@ -223,7 +243,7 @@ export const api = {
   deleteDownload: (episodeId: string) => invoke<void>("delete_download", { episodeId }),
   clearDownloads: () => invoke<void>("clear_downloads"),
   storageInfo: () => invoke<{ downloads: number; models: number; library: number; temp: number; audioCache: number; ttsCache?: number; ttsModels?: number }>("storage_info"),
-  alignAudio: (episodeId: string, force: boolean, model?: string) => invoke<Aligned>("align_audio", { episodeId, force, model }),
+  alignAudio: (episodeId: string, force: boolean, model?: string, playhead?: number) => invoke<Aligned>("align_audio", { episodeId, force, model, playhead }),
   saveTimeMap: (episodeId: string, map: TimeMap) => invoke<void>("save_time_map", { episodeId, map }),
   listAudioCache: () => invoke<Saved[]>("list_audio_cache"),
   /** A loopback address that fetches an episode's audio through SubCast (app 0.3.8+; older apps reject it). */
@@ -253,6 +273,13 @@ export const api = {
 
 let llmCounter = 0;
 
+export type ThinkingMode = "off" | "auto" | "high";
+let thinkingModeGetter: (() => ThinkingMode) | null = null;
+/** Registers a global getter so calls without an explicit thinking mode follow the user's model setting. */
+export function setThinkingModeGetter(fn: () => ThinkingMode) {
+  thinkingModeGetter = fn;
+}
+
 /** Streams one model reply. `onDelta` receives the text so far. */
 export async function llmChat(opts: {
   provider: Provider;
@@ -262,6 +289,7 @@ export async function llmChat(opts: {
   jsonMode?: boolean;
   /** Needs no deep thinking: ask the provider to turn thinking off or down, so the budget goes to the answer. */
   quick?: boolean;
+  thinkingMode?: ThinkingMode;
   onDelta?: (full: string) => void;
   signal?: AbortSignal;
 }): Promise<string> {
@@ -281,6 +309,7 @@ export async function llmChat(opts: {
   }
   const abort = () => void api.cancelJob(requestId);
   opts.signal?.addEventListener("abort", abort);
+  const resolvedThinking = opts.thinkingMode ?? (opts.quick ? "off" : thinkingModeGetter?.() ?? "auto");
   try {
     const { id, protocol, baseUrl, model } = opts.provider;
     return await invoke<string>("llm_chat", {
@@ -290,7 +319,8 @@ export async function llmChat(opts: {
       messages: opts.messages,
       maxTokens: opts.maxTokens,
       jsonMode: opts.jsonMode,
-      quick: opts.quick,
+      quick: resolvedThinking === "off" || !!opts.quick,
+      thinkingMode: resolvedThinking,
     });
   } finally {
     // The last pieces go out now, before the caller sees the result (it keeps them if the reply fails).

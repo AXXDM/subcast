@@ -2,6 +2,7 @@
 // Thresholds mirror `IS_WATCHED_SQL` in `src-tauri/src/db.rs` exactly.
 import { create } from "zustand";
 import { api, type Episode } from "./api";
+import { scheduleAutoSync } from "./sync";
 import { useStore } from "../store";
 
 export type WatchStatus = "unseen" | "in-progress" | "watched";
@@ -82,6 +83,7 @@ export async function markWatched(ep: Episode, done: boolean): Promise<void> {
   }
 
   await api.setWatched(ep.id, done ? "done" : "unseen");
+  scheduleAutoSync();
   void useStore.getState().reloadShows();
 }
 
@@ -115,6 +117,13 @@ export function markEnded(ep: Episode, seconds?: number): void {
   const finalSec = seconds && seconds > 0 ? seconds : (ep.duration ?? ep.progress ?? 0);
   if (finalSec > 0) void api.setProgress(ep.id, finalSec);
   void markWatched(ep, true);
+  if (useStore.getState().settings.autoCacheClean) {
+    void import("./offline").then(({ clearAudioCache, isSaved, removeDownload, useOffline }) => {
+      if (isSaved(ep.id)) void removeDownload(ep.id);
+      const cachedKeys = Object.keys(useOffline.getState().cached);
+      if (cachedKeys.length === 1 && cachedKeys[0] === ep.id) void clearAudioCache();
+    }).catch(() => {});
+  }
   const week = recordWeeklyCompletion(ep.id);
   if (week) {
     useStore.setState({
@@ -169,6 +178,7 @@ export async function markShowAllWatched(showId: string, episodes: Episode[]): P
     st.set({ current: { ...st.current, watchedOverride: "done" } });
   }
   const n = await api.markShowWatched(showId);
+  scheduleAutoSync();
   await useStore.getState().reloadShows();
   return n;
 }

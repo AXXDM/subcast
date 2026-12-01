@@ -1203,6 +1203,7 @@ async fn apply_merged_to_local(
                 description: None,
                 updated_at: 0,
                 unplayed: 0,
+                ..Default::default()
             };
             let conn = ctx.db.lock();
             let _ = db::upsert_show(&conn, &placeholder);

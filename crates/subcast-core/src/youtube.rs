@@ -4,6 +4,7 @@ use crate::model::Segment;
 use crate::net;
 use crate::transcript;
 use anyhow::{anyhow, Result};
+use futures_util::StreamExt;
 use regex::Regex;
 use serde_json::{json, Value};
 
@@ -260,6 +261,7 @@ pub async fn video_info(video_id: &str) -> Result<VideoInfo> {
         let info = video_info_from_player(&player);
         if !info.tracks.is_empty() { return Ok(info); }
         if fallback.is_none() && !info.title.is_empty() { fallback = Some(info); }
+        if player["videoDetails"]["isLive"].as_bool() == Some(true) { break; }
     }
     if let Some(info) = fallback {
         return Ok(info);
@@ -363,12 +365,112 @@ pub fn align(orig: &[Segment], other: &[Segment]) -> Vec<Option<String>> {
     out
 }
 
+fn parse_hls_vtt_playlist(playlist_url: &str, body: &str) -> Vec<(f64, String)> {
+    let base = reqwest::Url::parse(playlist_url).ok();
+    let mut cum_start = 0.0f64;
+    let mut pending_dur: Option<f64> = None;
+    let mut out = Vec::new();
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.is_empty() { continue; }
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            let num = rest.split(',').next().unwrap_or("").trim();
+            pending_dur = num.parse::<f64>().ok().filter(|&d| d > 0.0);
+            continue;
+        }
+        if line.starts_with('#') { continue; }
+        let dur = pending_dur.take().unwrap_or(5.0);
+        let url = if line.starts_with("http://") || line.starts_with("https://") {
+            line.to_string()
+        } else if let Some(joined) = base.as_ref().and_then(|b| b.join(line).ok()) {
+            joined.to_string()
+        } else {
+            continue;
+        };
+        out.push((cum_start, url));
+        cum_start += dur;
+    }
+    out
+}
+
+fn vtt_local_offset(seg_body: &str) -> Option<f64> {
+    static RE: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| {
+        Regex::new(r"X-TIMESTAMP-MAP=[^\r\n]*\bLOCAL:([0-9:.]+)").unwrap()
+    });
+    let caps = RE.captures(seg_body)?;
+    let mut total = 0.0;
+    for part in caps[1].split(':') {
+        total = total * 60.0 + part.parse::<f64>().ok()?;
+    }
+    Some(total)
+}
+
+fn shift_hls_vtt_cues(cum_start: f64, seg_body: &str) -> Vec<Segment> {
+    let mut cues = transcript::parse_cues(seg_body);
+    if cues.is_empty() { return cues; }
+    let has_map = seg_body.contains("X-TIMESTAMP-MAP=");
+    let needs_shift = has_map || (cum_start > 5.0 && cues.iter().all(|c| c.start < cum_start - 2.0));
+    if needs_shift {
+        let local_off = vtt_local_offset(seg_body).unwrap_or(0.0);
+        let delta = cum_start - local_off;
+        for c in &mut cues {
+            c.start = (c.start + delta).max(0.0);
+            c.end = (c.end + delta).max(c.start);
+        }
+    }
+    cues
+}
+
+async fn fetch_hls_vtt(playlist_url: &str, body: &str) -> Vec<Segment> {
+    let entries = parse_hls_vtt_playlist(playlist_url, body);
+    if entries.is_empty() { return vec![]; }
+    let mut ordered: Vec<(usize, f64, String)> = futures_util::stream::iter(entries.into_iter().enumerate())
+        .map(|(idx, (cum_start, seg_url))| async move {
+            let text = match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                net::client().get(&seg_url).send(),
+            ).await {
+                Ok(Ok(r)) if r.status().is_success() => r.text().await.unwrap_or_default(),
+                _ => String::new(),
+            };
+            (idx, cum_start, text)
+        })
+        .buffer_unordered(48)
+        .collect()
+        .await;
+    ordered.sort_by_key(|(idx, _, _)| *idx);
+    let mut out: Vec<Segment> = Vec::new();
+    for (_, cum_start, seg_body) in ordered {
+        if seg_body.trim().is_empty() { continue; }
+        for cue in shift_hls_vtt_cues(cum_start, &seg_body) {
+            if let Some(prev) = out.last_mut() {
+                if prev.text == cue.text && (cue.start - prev.end).abs() < 1.5 {
+                    prev.end = prev.end.max(cue.end);
+                    continue;
+                }
+            }
+            out.push(cue);
+        }
+    }
+    out
+}
+
 pub async fn fetch_track(track: &Track) -> Result<Vec<Segment>> {
-    let base = regex::Regex::new(r"&fmt=[^&]*").unwrap().replace_all(&track.base_url, "").to_string();
-    for url in [format!("{base}&fmt=json3"), base.clone()] {
+    let base = Regex::new(r"&fmt=[^&]*").unwrap().replace_all(&track.base_url, "").to_string();
+    let urls = if base.contains("hls_playlist") || base.contains(".m3u8") || !base.contains('?') {
+        vec![base]
+    } else {
+        vec![format!("{base}&fmt=json3"), base]
+    };
+    for url in urls {
         if let Ok(r) = net::client().get(&url).send().await {
+            if !r.status().is_success() { continue; }
             if let Ok(body) = r.text().await {
-                let segs = transcript::parse_youtube(&body);
+                let segs = if body.trim_start().starts_with("#EXTM3U") {
+                    fetch_hls_vtt(&url, &body).await
+                } else {
+                    transcript::parse_youtube(&body)
+                };
                 if !segs.is_empty() { return Ok(segs); }
             }
         }
@@ -470,5 +572,23 @@ mod tests {
         assert_eq!(info.author, "Channel Name");
         assert_eq!(info.author_url.as_deref(), Some("https://www.youtube.com/@sample"));
         assert!(parse_oembed(&json!({"title": ""})).is_none());
+    }
+    #[test]
+    fn parses_hls_vtt_playlist_and_shifts_cues() {
+        let m3u8 = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:5.0,\nhttps://rr9.googlevideo.com/seg0\n#EXTINF:295.0,\nseg1\n";
+        let entries = parse_hls_vtt_playlist("https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8", m3u8);
+        assert_eq!(entries.len(), 2);
+        assert!((entries[0].0 - 0.0).abs() < 1e-6);
+        assert!((entries[1].0 - 300.0).abs() < 1e-6 || (entries[1].0 - 5.0).abs() < 1e-6);
+        assert_eq!(entries[1].1, "https://manifest.googlevideo.com/api/manifest/hls_playlist/seg1");
+
+        let seg_vtt = "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00.000,MPEGTS:26999999\nKind: captions\n\n00:00:00.000 --> 00:00:02.887\n第一个基本概念就是关于计算\n\n00:00:04.507 --> 00:00:05.000\n有种说法\n";
+        let shifted = shift_hls_vtt_cues(300.0, seg_vtt);
+        assert_eq!(shifted.len(), 2);
+        assert!((shifted[0].start - 300.0).abs() < 1e-6);
+        assert!((shifted[0].end - 302.887).abs() < 1e-6);
+        assert_eq!(shifted[0].text, "第一个基本概念就是关于计算");
+        assert!((shifted[1].start - 304.507).abs() < 1e-6);
+        assert!((shifted[1].end - 305.0).abs() < 1e-6);
     }
 }

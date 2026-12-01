@@ -97,7 +97,18 @@ export const pickName = (p: Pick) => (isChineseUi() ? t(p.zh) : p.title);
 export const pickSub = (p: Pick) => (isChineseUi() && p.zh !== p.title ? p.title : p.by);
 
 const norm = (u: string) => u.trim().replace(/^https?:\/\//, "").replace(/\/+$/, "").toLowerCase();
-export const sameFeed = (a: string, b: string) => norm(a) === norm(b);
+
+export function youtubeChannelId(input: string) {
+  const match = input.trim().match(/^(?:https?:\/\/)?(?:[a-z0-9-]+\.)*youtube\.com\/(?:channel\/(UC[A-Za-z0-9_-]{22})(?=[/?#]|$)|feeds\/videos\.xml\?(?:[^#]*&)?(?:channel_id=(UC[A-Za-z0-9_-]{22})|playlist_id=UU(?:LF|LL|SH)?([A-Za-z0-9_-]{22}))(?=[&#]|$))/i);
+  return match?.[1] ?? match?.[2] ?? (match?.[3] ? `UC${match[3]}` : undefined);
+}
+
+export function sameFeed(left: string, right: string) {
+  const leftChannel = youtubeChannelId(left);
+  const rightChannel = youtubeChannelId(right);
+  if (leftChannel || rightChannel) return leftChannel === rightChannel;
+  return norm(left) === norm(right);
+}
 
 export interface LibraryShow { feedUrl: string; title: string; author?: string | null }
 

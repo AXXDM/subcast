@@ -24,6 +24,8 @@ const SYNCED_BLOBS = new Set([
   "chat-archive",
   "highlights",
   "notes-zh",
+  "ai-quotes",
+  "ai-chapters",
   "favorites",
   "notes",
 ]);

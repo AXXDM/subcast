@@ -1,6 +1,6 @@
 import { useShallow } from "zustand/react/shallow";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { BookMarked, ChevronDown, ChevronLeft, ChevronRight, CircleArrowUp, Compass, Download, Inbox, Link2, Loader2, PanelLeftClose, PanelLeftOpen, Pause, Play, Plus, RotateCcw, RotateCw, Search, Settings as Cog, X, ChartColumn, ListChecks } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, CircleArrowUp, Clock, Compass, GripVertical, Inbox, Library, Link2, ListChecks, ListMusic, Loader2, PanelLeftClose, PanelLeftOpen, Pause, Pin, PinOff, Play, Plus, RotateCcw, RotateCw, Search, Settings as Cog, Sparkles, X } from "lucide-react";
 import { api, errorText, type SearchResult } from "../lib/api";
 import { useStore, type View } from "../store";
 import { installUpdate, useUpdate } from "../lib/updater";
@@ -12,21 +12,23 @@ import { useShowName } from "../lib/zh";
 import { useJobs } from "../lib/jobs";
 import { BiTitle, ZhText } from "./Bi";
 import { useLayout } from "../lib/layout";
-import { useOffline } from "../lib/offline";
+import { isLibraryView, lastLibraryTab } from "./LibraryShell";
+import { toggleQueueDrawer, useLibrary } from "../lib/library";
+import { useNotes } from "../lib/notes";
+import { SleepTimerPopover } from "./SleepTimerPopover";
+import { Tooltip } from "./Tooltip";
 import logoUrl from "../assets/logo.png";
 import { showIcon } from "./Lists";
 import { EqBars, SearchArt, useKonami, useTaps } from "./Illustrations";
-import { useDueCount } from "../lib/words";
 import { recordFeatureUsed } from "../lib/launchTips";
 import { LiveEqMeter } from "./LiveEqMeter";
 import { LoadingIcon, pressPlay } from "./Players";
 import { useVideoDock } from "./VideoDock";
 
 export function Sidebar() {
-  const { shows, singleCount, view, go, set, showAliases, current, playing, loadingSince, justSubscribedId } = useStore(
+  const { shows, view, go, set, showAliases, current, playing, loadingSince, justSubscribedId } = useStore(
     useShallow((s) => ({
       shows: s.shows,
-      singleCount: s.singleCount,
       view: s.view,
       go: s.go,
       set: s.set,
@@ -58,18 +60,19 @@ export function Sidebar() {
   // A long list shows its first SUBS_SHORT, plus the open show wherever it sits.
   const long = !rail && shows.length > SUBS_LONG;
   const listed = long && !subsAll ? shows.filter((s, i) => i < SUBS_SHORT || is({ kind: "show", id: s.id })) : shows;
-  const unplayedAll = shows.reduce((n, s) => n + s.unplayed, 0);
-  const hasDownloads = useOffline((s) => Object.keys(s.saved).length + Object.keys(s.active).length > 0);
-  const wordsNav = useStore((s) => s.settings.learnOn && s.settings.learnSide);
-  const due = useDueCount();
+  const unplayedAll = shows.reduce((n, s) => n + (s.newCount ?? s.unplayed), 0);
+  const notesCount = useNotes((s) => s.items.length);
+  const inLibrary = isLibraryView(view.kind);
   // A render function, not a component: defined inside Sidebar, a component would remount its button on
   // every render and swallow clicks that land mid-render.
-  const nav = (v: View, icon: React.ReactNode, label: string, badge?: number) => (
-    <button key={v.kind} data-nav={v.kind} className={`nav ${is(v) ? "on" : ""}`} onClick={() => go(v)} title={rail ? (badge ? `${label} · ${badge}` : label) : undefined} aria-label={badge ? `${label} · ${badge}` : label}>
-      <span className="nav-ic">{icon}{rail && badge ? <span className="rail-dot" aria-hidden /> : null}</span>
-      <span className="label">{label}</span>
-      {badge ? <span className="nav-badge">{badge > 99 ? "99+" : badge}</span> : null}
-    </button>
+  const nav = (active: boolean, onClick: () => void, key: string, icon: React.ReactNode, label: string, badge?: number) => (
+    <Tooltip key={key} label={badge ? `${label} · ${badge}` : label} disabled={!rail}>
+      <button data-nav={key} className={`nav ${active ? "on" : ""}`} onClick={onClick} aria-label={badge ? `${label} · ${badge}` : label}>
+        <span className="nav-ic">{icon}{rail && badge ? <span className="rail-dot" aria-hidden /> : null}</span>
+        <span className="label">{label}</span>
+        {badge ? <span className="nav-badge">{badge > 99 ? "99+" : badge}</span> : null}
+      </button>
+    </Tooltip>
   );
   return (
     <aside className={`sidebar ${rail ? "rail" : ""}`}>
@@ -80,50 +83,67 @@ export function Sidebar() {
         {dance && <EqBars className="brand-eq" />}
       </div>
       <nav>
-        {nav({ kind: "latest" }, <Inbox size={16} />, t("首页"))}
-        {nav({ kind: "discover" }, <Compass size={16} />, t("发现"))}
-        {nav({ kind: "stats" }, <ChartColumn size={16} />, t("收听统计"))}
-        {(singleCount > 0 || view.kind === "singles") && nav({ kind: "singles" }, <Link2 size={16} />, t("我的单集"))}
-        {(hasDownloads || view.kind === "downloads") && nav({ kind: "downloads" }, <Download size={16} />, t("已下载"))}
-        {(wordsNav || view.kind === "words") && nav({ kind: "words" }, <BookMarked size={16} />, t("生词本"), due)}
+        {nav(is({ kind: "latest" }), () => go({ kind: "latest" }), "latest", <Inbox size={16} />, t("首页"))}
+        {nav(is({ kind: "discover" }), () => go({ kind: "discover" }), "discover", <Compass size={16} />, t("发现"))}
+        {nav(is({ kind: "recent" }), () => go({ kind: "recent" }), "recent", <Clock size={16} />, t("最近与收藏"))}
+        {nav(is({ kind: "research" }), () => go({ kind: "research" }), "research", <Sparkles size={16} />, t("跨播客研究"))}
+        {nav(inLibrary, () => go({ kind: lastLibraryTab() }), "library", <Library size={16} />, t("资料库"), notesCount || undefined)}
       </nav>
       <div className="side-sep" />
       <div className="side-head">
         <SideFold open={subsOpen} label={tx("sidebar", "订阅")} count={unplayedAll} onToggle={() => putLayout({ subsOpen: !subsOpen })} />
         <span className="side-head-actions">
-          {shows.length > 1 && <button className="icon-btn sm side-manage" title={t("管理订阅")} aria-label={t("管理订阅")} onClick={() => set({ manageOpen: true })}><ListChecks size={14} /></button>}
-          <button className="icon-btn sm" title={t("添加节目")} aria-label={t("添加节目")} onClick={() => set({ addOpen: true, addTab: "search" })}><Plus size={14} /></button>
+          {shows.length > 1 && (
+            <Tooltip label={t("管理订阅")}>
+              <button className="icon-btn sm side-manage" aria-label={t("管理订阅")} onClick={() => set({ manageOpen: true })}><ListChecks size={14} /></button>
+            </Tooltip>
+          )}
+          <Tooltip label={t("添加节目")}>
+            <button className="icon-btn sm" aria-label={t("添加节目")} onClick={() => set({ addOpen: true, addTab: "search" })}><Plus size={14} /></button>
+          </Tooltip>
         </span>
       </div>
       <div className="show-list">
-        {showSubs && listed.map((s) => (
-          <button key={s.id} className={`show-item ${is({ kind: "show", id: s.id }) ? "on" : ""}${justSubscribedId === s.id ? " fresh" : ""}`} onClick={() => go({ kind: "show", id: s.id })} title={showAliases?.[s.id]?.trim() || (rail ? showName(s.title) : s.title)}>
-            <span className="show-cover">{showIcon(s)}{rail && s.unplayed > 0 && <span className="rail-dot" />}</span>
-            <SideName id={s.id} title={s.title} />
-            {!rail && current?.showId === s.id && (playing || current) ? (
-              <LiveEqMeter episodeId={current.id} active={playing && !loadingSince} />
-            ) : (
-              s.unplayed > 0 && <span className="unplayed">{s.unplayed > 99 ? "99+" : s.unplayed}</span>
-            )}
-          </button>
-        ))}
+        {showSubs && listed.map((s) => {
+          const unread = s.newCount ?? s.unplayed;
+          const label = showAliases?.[s.id]?.trim() || (rail ? showName(s.title) : s.title);
+          return (
+            <Tooltip key={s.id} label={label} disabled={!rail}>
+              <button className={`show-item ${is({ kind: "show", id: s.id }) ? "on" : ""}${justSubscribedId === s.id ? " fresh" : ""}`} onClick={() => go({ kind: "show", id: s.id })}>
+                <span className="show-cover">{showIcon(s)}{rail && unread > 0 && <span className="rail-dot" />}</span>
+                <SideName id={s.id} title={s.title} />
+                {!rail && current?.showId === s.id && (playing || current) ? (
+                  <LiveEqMeter episodeId={current.id} active={playing && !loadingSince} />
+                ) : (
+                  unread > 0 && <span className="unplayed">{unread > 99 ? "99+" : unread}</span>
+                )}
+              </button>
+            </Tooltip>
+          );
+        })}
         {showSubs && long && <button type="button" className="side-more" aria-expanded={subsAll} onClick={() => putLayout({ subsAll: !subsAll })}>{subsAll ? t("收起") : t("显示全部（{n}）", { n: shows.length })}</button>}
         {!shows.length && <p className="muted small side-empty">{t("还没有订阅")}</p>}
         {curated.length > 0 && <>
           <div className="side-head second"><SideFold open={curatedOpen} label={t("乔木精读")} count={0} onToggle={() => putLayout({ curatedOpen: !curatedOpen })} /></div>
           {showCuratedList && curated.map((p) => (
-            <button key={p.id} className={`show-item curated ${is({ kind: "channel", input: p.input }) ? "on" : ""}`} onClick={() => go({ kind: "channel", input: p.input })} title={t("{name} · 点击查看，决定是否订阅", { name: pickName(p) })}>
-              <span className="show-cover"><img src={p.cover} alt="" loading="lazy" /></span>
-              <span className="show-names"><span className="show-title">{pickName(p)}</span>{isChineseUi() && p.zh !== p.title && <span className="show-orig">{p.title}</span>}</span>
-            </button>
+            <Tooltip key={p.id} label={t("{name} · 点击查看，决定是否订阅", { name: pickName(p) })} disabled={!rail}>
+              <button className={`show-item curated ${is({ kind: "channel", input: p.input }) ? "on" : ""}`} onClick={() => go({ kind: "channel", input: p.input })}>
+                <span className="show-cover"><img src={p.cover} alt="" loading="lazy" /></span>
+                <span className="show-names"><span className="show-title">{pickName(p)}</span>{isChineseUi() && p.zh !== p.title && <span className="show-orig">{p.title}</span>}</span>
+              </button>
+            </Tooltip>
           ))}
         </>}
       </div>
       <TaskChip />
       <div className="side-foot">
-        <button className={`nav settings-btn ${view.kind === "settings" ? "on" : ""}`} onClick={() => useStore.getState().openSettings()} title={rail ? t("设置") : undefined} aria-label={t("设置")}><span className="cog-wrap"><Cog size={16} /></span><span className="label">{t("设置")}</span></button>
+        <Tooltip label={t("设置")} shortcut="⌘," disabled={!rail}>
+          <button className={`nav settings-btn ${view.kind === "settings" ? "on" : ""}`} onClick={() => useStore.getState().openSettings()} aria-label={t("设置")}><span className="cog-wrap"><Cog size={16} /></span><span className="label">{t("设置")}</span></button>
+        </Tooltip>
         <UpgradeButton {...update} />
-        <button className="icon-btn side-toggle" onClick={() => putLayout({ sideOpen: rail })} title={rail ? t("展开侧栏（⌘B）") : t("收起为图标（⌘B）")} aria-label={rail ? t("展开侧栏") : t("收起侧栏")}>{rail ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}</button>
+        <Tooltip label={rail ? t("展开侧栏") : t("收起侧栏")} shortcut="⌘B">
+          <button className="icon-btn side-toggle" onClick={() => putLayout({ sideOpen: rail })} aria-label={rail ? t("展开侧栏") : t("收起侧栏")}>{rail ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}</button>
+        </Tooltip>
       </div>
     </aside>
   );
@@ -134,11 +154,13 @@ const SUBS_LONG = 12, SUBS_SHORT = 8;
 /** A sidebar group's header: click to fold the group; folded, it shows the group's unplayed total. */
 function SideFold({ open, label, count, onToggle }: { open: boolean; label: string; count: number; onToggle: () => void }) {
   return (
-    <button type="button" className="side-fold label" aria-expanded={open} title={open ? t("折叠") : t("展开")} onClick={onToggle}>
-      <ChevronDown size={12} className={`side-fold-ic ${open ? "" : "shut"}`} aria-hidden />
-      <span>{label}</span>
-      {!open && count > 0 && <span className="side-fold-count">{count > 99 ? "99+" : count}</span>}
-    </button>
+    <Tooltip label={open ? t("折叠") : t("展开")}>
+      <button type="button" className="side-fold label" aria-expanded={open} onClick={onToggle}>
+        <ChevronDown size={12} className={`side-fold-ic ${open ? "" : "shut"}`} aria-hidden />
+        <span>{label}</span>
+        {!open && count > 0 && <span className="side-fold-count">{count > 99 ? "99+" : count}</span>}
+      </button>
+    </Tooltip>
   );
 }
 
@@ -256,8 +278,12 @@ export function TopBar() {
   return (
     <div className="topbar" data-tauri-drag-region>
       <div className="nav-history">
-        <button className="round-btn" onClick={back} disabled={!history.length} title={t("返回（⌘[）")} aria-label={t("返回")}><ChevronLeft size={17} /></button>
-        <button className="round-btn" onClick={forward} disabled={!future.length} title={t("前进（⌘]）")} aria-label={t("前进")}><ChevronRight size={17} /></button>
+        <Tooltip label={t("返回")} shortcut="⌘[" side="bottom">
+          <button className="round-btn" onClick={back} disabled={!history.length} aria-label={t("返回")}><ChevronLeft size={17} /></button>
+        </Tooltip>
+        <Tooltip label={t("前进")} shortcut="⌘]" side="bottom">
+          <button className="round-btn" onClick={forward} disabled={!future.length} aria-label={t("前进")}><ChevronRight size={17} /></button>
+        </Tooltip>
       </div>
       <div className="search-wrap" ref={wrapRef}>
         <div className={`top-search ${open ? "focus" : ""}`}>
@@ -316,6 +342,37 @@ function TaskChip() {
   );
 }
 
+interface MiniPos { side: "right" | "left"; edgeX: number; bottomY: number }
+const MINI_POS_KEY = "subcast-mini-pos";
+const MINI_PIN_KEY = "subcast-mini-pinned";
+const DEFAULT_MINI_POS: MiniPos = { side: "right", edgeX: 20, bottomY: 20 };
+
+function readMiniPos(): { pos: MiniPos; custom: boolean } {
+  try {
+    const raw = localStorage.getItem(MINI_POS_KEY);
+    if (!raw) return { pos: DEFAULT_MINI_POS, custom: false };
+    const p = JSON.parse(raw) as Partial<MiniPos>;
+    if ((p.side === "left" || p.side === "right") && typeof p.edgeX === "number" && typeof p.bottomY === "number") {
+      return {
+        pos: { side: p.side, edgeX: Math.max(12, p.edgeX), bottomY: Math.max(12, p.bottomY) },
+        custom: true,
+      };
+    }
+  } catch { /* ignore */ }
+  return { pos: DEFAULT_MINI_POS, custom: false };
+}
+
+function writeMiniPos(pos: MiniPos | null) {
+  try {
+    if (!pos) localStorage.removeItem(MINI_POS_KEY);
+    else localStorage.setItem(MINI_POS_KEY, JSON.stringify(pos));
+  } catch { /* ignore */ }
+}
+
+function readMiniPinned(): boolean {
+  try { return localStorage.getItem(MINI_PIN_KEY) === "1"; } catch { return false; }
+}
+
 export function MiniPlayer() {
   const loading = useStore((s) => s.loadingSince);
   const floatingId = useVideoDock((d) => d.floating?.ep.id);
@@ -331,10 +388,126 @@ export function MiniPlayer() {
     skipForward: s.settings.skipForward ?? 30,
   })));
   const { panel, panelOpen } = useLayout(useShallow((l) => ({ panel: l.panel, panelOpen: l.panelOpen })));
+  const queueLen = useLibrary((s) => s.queue.length);
   const [dragRatio, setDragRatio] = useState<number | null>(null);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [sleepOpen, setSleepOpen] = useState(false);
+  const [pinned, setPinned] = useState<boolean>(readMiniPinned);
+  const [{ pos, custom }, setPosState] = useState(readMiniPos);
+  const [draggingPos, setDraggingPos] = useState(false);
+  const orbRef = useRef<HTMLButtonElement>(null);
+  const collapseTimer = useRef<number | undefined>(undefined);
+  const justDragged = useRef(false);
+  const dragSession = useRef<{
+    startX: number;
+    startY: number;
+    orbLeft: number;
+    orbBottom: number;
+    orbW: number;
+    orbH: number;
+    inset: number;
+    side: "left" | "right";
+    moved: boolean;
+  } | null>(null);
+
+  useEffect(() => () => window.clearTimeout(collapseTimer.current), []);
+
+  useEffect(() => {
+    const onResize = () => {
+      setPosState((cur) => {
+        const clampedEdgeX = Math.max(12, Math.min(cur.pos.edgeX, Math.max(12, window.innerWidth - 72)));
+        const clampedBottom = Math.max(12, Math.min(cur.pos.bottomY, Math.max(12, window.innerHeight - 72)));
+        if (clampedEdgeX === cur.pos.edgeX && clampedBottom === cur.pos.bottomY) return cur;
+        return { ...cur, pos: { ...cur.pos, edgeX: clampedEdgeX, bottomY: clampedBottom } };
+      });
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
   if (!current || (view.kind === "episode" && view.id === current.id) || (current.videoId && floatingId === current.id)) return null;
-  // Left-aligned with the page content; on an episode page it stays within the middle column.
-  const right = view.kind === "episode" && panelOpen ? panel + 24 : 24;
+
+  const expanded = pinned || hovered || focused || dragRatio != null || sleepOpen;
+  // On another episode's page with the right panel open, clear the splitter panel unless user placed a custom pos.
+  const effectiveEdgeX = !custom && pos.side === "right" && view.kind === "episode" && panelOpen ? panel + 20 : pos.edgeX;
+  const clampedEdgeX = Math.max(12, Math.min(effectiveEdgeX, Math.max(12, window.innerWidth - 72)));
+  const clampedBottomY = Math.max(12, Math.min(pos.bottomY, Math.max(12, window.innerHeight - 72)));
+
+  const togglePinned = () => {
+    const next = !pinned;
+    setPinned(next);
+    try { localStorage.setItem(MINI_PIN_KEY, next ? "1" : "0"); } catch { /* ignore */ }
+    if (!next) {
+      window.clearTimeout(collapseTimer.current);
+      setHovered(false);
+      setFocused(false);
+      (document.activeElement as HTMLElement | null)?.blur?.();
+    }
+  };
+
+  const resetPos = () => {
+    setPosState({ pos: DEFAULT_MINI_POS, custom: false });
+    writeMiniPos(null);
+  };
+
+  const startPosDrag = (e: React.PointerEvent<HTMLElement>) => {
+    if (e.button !== 0 || !orbRef.current) return;
+    e.stopPropagation();
+    const r = orbRef.current.getBoundingClientRect();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragSession.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      orbLeft: r.left,
+      orbBottom: window.innerHeight - r.bottom,
+      orbW: r.width || 44,
+      orbH: r.height || 44,
+      inset: expanded ? 7 : 0,
+      side: pos.side,
+      moved: false,
+    };
+  };
+
+  const movePosDrag = (e: React.PointerEvent<HTMLElement>) => {
+    const d = dragSession.current;
+    if (!d) return;
+    const dx = e.clientX - d.startX;
+    const dy = e.clientY - d.startY;
+    if (!d.moved && Math.hypot(dx, dy) < 5) return;
+    if (!d.moved) {
+      d.moved = true;
+      setDraggingPos(true);
+    }
+    const orbLeft = Math.max(12, Math.min(d.orbLeft + dx, Math.max(12, window.innerWidth - d.orbW - 16)));
+    const orbBottom = Math.max(12, Math.min(d.orbBottom - dy, Math.max(12, window.innerHeight - d.orbH - 16)));
+    const edgeX = d.side === "left" ? Math.max(12, orbLeft - d.inset) : Math.max(12, window.innerWidth - (orbLeft + d.orbW + d.inset));
+    setPosState({ pos: { side: d.side, edgeX: Math.round(edgeX), bottomY: Math.round(orbBottom - d.inset) }, custom: true });
+  };
+
+  const endPosDrag = (e: React.PointerEvent<HTMLElement>) => {
+    const d = dragSession.current;
+    if (!d) return;
+    dragSession.current = null;
+    if (!d.moved) return;
+    justDragged.current = true;
+    window.setTimeout(() => { justDragged.current = false; }, 120);
+    setDraggingPos(false);
+    if (orbRef.current) {
+      const r = orbRef.current.getBoundingClientRect();
+      const centerX = r.left + r.width / 2;
+      const nextSide: "left" | "right" = centerX < window.innerWidth / 2 ? "left" : "right";
+      const nextEdgeX = nextSide === "left"
+        ? Math.max(12, Math.round(r.left - d.inset))
+        : Math.max(12, Math.round(window.innerWidth - r.right - d.inset));
+      const nextBottomY = Math.max(12, Math.round(window.innerHeight - r.bottom - d.inset));
+      const finalPos: MiniPos = { side: nextSide, edgeX: nextEdgeX, bottomY: nextBottomY };
+      setPosState({ pos: finalPos, custom: true });
+      writeMiniPos(finalPos);
+    }
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+  };
+
   const ratioFrom = (el: HTMLDivElement, clientX: number) => {
     const rect = el.getBoundingClientRect();
     return Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)));
@@ -359,45 +532,137 @@ export function MiniPlayer() {
   };
   const shownTime = dragRatio != null && length ? Math.round(dragRatio * length) : time;
   const shownPct = dragRatio != null ? dragRatio * 100 : length ? Math.min(100, (time / length) * 100) : 0;
+  const ringR = 20.75;
+  const ringC = 2 * Math.PI * ringR;
+  const ringOffset = ringC * (1 - shownPct / 100);
   const dismiss = () => {
     const s = useStore.getState();
     if (s.playing) s.player?.toggle();
     s.set({ current: null, playing: false, player: null, loadingSince: null });
   };
+
+  const posStyle: React.CSSProperties = {
+    bottom: `${clampedBottomY}px`,
+    ...(pos.side === "left" ? { left: `${clampedEdgeX}px`, right: "auto" } : { right: `${clampedEdgeX}px`, left: "auto" }),
+  };
+
   return (
-    <div className="mini" style={{ "--mini-right": `${right}px` } as React.CSSProperties}>
-      <button className={`play-btn sm ${loading ? "loading" : ""}`} onClick={() => { if (current.videoId && !player) { openEpisode(current); } else { pressPlay(); } }} disabled={!player && !loading && !current.videoId} aria-busy={!!loading} title={loading ? t("正在加载…（点击取消）") : undefined} aria-label={loading ? t("正在加载…（点击取消）") : playing ? t("暂停") : t("播放")}>
-        {loading ? <LoadingIcon size={16} /> : playing ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}
-      </button>
-      {current.cover && <img className="mini-cover" src={current.cover} alt="" />}
-      <div className="mini-meta" role="button" tabIndex={0} onClick={() => openEpisode(current)} onKeyDown={(e) => e.key === "Enter" && openEpisode(current)}>
-        <p className="ep-name"><ZhText text={current.title} /></p>
-        <div className="mini-sub">
-          {current.showTitle && current.showId !== "single" && <span className="meta-line clamp1">{showName(current.showTitle)}</span>}
-          <span className="mini-time">{clock(shownTime)}{length ? ` / ${clock(length)}` : ""}</span>
+    <div
+      className={`mini${expanded ? " expanded" : ""}${playing ? " is-playing" : ""}${pinned ? " is-pinned" : ""}${pos.side === "left" ? " from-left" : ""}${draggingPos ? " is-dragging" : ""}`}
+      style={posStyle}
+      onMouseEnter={() => { window.clearTimeout(collapseTimer.current); setHovered(true); }}
+      onMouseLeave={() => {
+        window.clearTimeout(collapseTimer.current);
+        collapseTimer.current = window.setTimeout(() => setHovered(false), 260);
+      }}
+      onFocusCapture={() => setFocused(true)}
+      onBlurCapture={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocused(false);
+      }}
+    >
+      <div className="mini-drawer" aria-hidden={!expanded}>
+        <div className="mini-drawer-inner">
+          <Tooltip label={t("拖动位置（双击重置）")} side="top" disabled={!expanded || draggingPos}>
+            <div
+              className="mini-grip"
+              role="presentation"
+              onPointerDown={startPosDrag}
+              onPointerMove={movePosDrag}
+              onPointerUp={endPosDrag}
+              onPointerCancel={endPosDrag}
+              onDoubleClick={resetPos}
+            >
+              <GripVertical size={13} />
+            </div>
+          </Tooltip>
+          <Tooltip label={t("回到这一集")} side="top" disabled={!expanded || draggingPos}>
+            <div className="mini-meta" role="button" tabIndex={expanded ? 0 : -1} onClick={() => openEpisode(current)} onKeyDown={(e) => e.key === "Enter" && openEpisode(current)}>
+              <p className="ep-name"><ZhText text={current.title} /></p>
+              <div className="mini-sub">
+                {current.showTitle && current.showId !== "single" && <span className="meta-line clamp1">{showName(current.showTitle)}</span>}
+                <span className="mini-time">{clock(shownTime)}{length ? ` / ${clock(length)}` : ""}</span>
+              </div>
+              <div
+                className={`mini-seek${dragRatio != null ? " dragging" : ""}`}
+                role="slider"
+                aria-label={t("播放进度")}
+                aria-valuemin={0}
+                aria-valuemax={Math.max(1, Math.round(length))}
+                aria-valuenow={shownTime}
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={onSeekDown}
+                onPointerMove={onSeekMove}
+                onPointerUp={onSeekUp}
+                onPointerCancel={() => setDragRatio(null)}
+              >
+                <div className="bar"><div style={{ width: `${shownPct}%` }} /></div>
+              </div>
+            </div>
+          </Tooltip>
+          <div className="mini-skips">
+            <Tooltip label={t("后退 {n} 秒", { n: skipBack })} shortcut="←">
+              <button className="icon-btn sm" tabIndex={expanded ? 0 : -1} disabled={!player} aria-label={t("后退 {n} 秒", { n: skipBack })} onClick={() => player?.seek(Math.max(0, time - skipBack))}><RotateCcw size={14} /></button>
+            </Tooltip>
+            <Tooltip label={t("前进 {n} 秒", { n: skipForward })} shortcut="→">
+              <button className="icon-btn sm" tabIndex={expanded ? 0 : -1} disabled={!player} aria-label={t("前进 {n} 秒", { n: skipForward })} onClick={() => player?.seek(time + skipForward)}><RotateCw size={14} /></button>
+            </Tooltip>
+            <SleepTimerPopover compact onOpenChange={setSleepOpen} />
+            <Tooltip label={t("播放列表")} shortcut="Q">
+              <button type="button" tabIndex={expanded ? 0 : -1} className={`icon-btn sm queue-toggle ${queueLen ? "has" : ""}`} aria-label={t("播放列表")} onClick={toggleQueueDrawer}>
+                <ListMusic size={14} />
+                {queueLen > 0 && <span className="queue-badge">{queueLen}</span>}
+              </button>
+            </Tooltip>
+            <Tooltip label={pinned ? t("收起为悬浮球") : t("固定展开")}>
+              <button
+                type="button"
+                tabIndex={expanded ? 0 : -1}
+                className={`icon-btn sm mini-pin${pinned ? " on" : ""}`}
+                aria-pressed={pinned}
+                aria-label={pinned ? t("收起为悬浮球") : t("固定展开")}
+                onClick={togglePinned}
+              >
+                {pinned ? <PinOff size={13.5} /> : <Pin size={13.5} />}
+              </button>
+            </Tooltip>
+            <Tooltip label={t("关闭")}>
+              <button className="icon-btn sm mini-close" tabIndex={expanded ? 0 : -1} aria-label={t("关闭")} onClick={dismiss}><X size={14} /></button>
+            </Tooltip>
+          </div>
         </div>
-        <div
-          className={`mini-seek${dragRatio != null ? " dragging" : ""}`}
-          role="slider"
-          aria-label={t("播放进度")}
-          aria-valuemin={0}
-          aria-valuemax={Math.max(1, Math.round(length))}
-          aria-valuenow={shownTime}
-          title={t("点击或拖动跳转进度")}
-          onClick={(e) => e.stopPropagation()}
-          onPointerDown={onSeekDown}
-          onPointerMove={onSeekMove}
-          onPointerUp={onSeekUp}
-          onPointerCancel={() => setDragRatio(null)}
+      </div>
+
+      <Tooltip label={loading ? t("正在加载…（点击取消）") : `${playing ? t("暂停") : t("播放")} · ${current.title}`} shortcut={loading ? undefined : "Space"} side="top" disabled={draggingPos}>
+        <button
+          ref={orbRef}
+          type="button"
+          className={`mini-orb${loading ? " loading" : ""}`}
+          disabled={!player && !loading && !current.videoId}
+          aria-busy={!!loading}
+          aria-label={loading ? t("正在加载…（点击取消）") : playing ? t("暂停") : t("播放")}
+          onPointerDown={startPosDrag}
+          onPointerMove={movePosDrag}
+          onPointerUp={endPosDrag}
+          onPointerCancel={endPosDrag}
+          onDoubleClick={(e) => { e.stopPropagation(); openEpisode(current); }}
+          onClick={() => {
+            if (justDragged.current) { justDragged.current = false; return; }
+            if (current.videoId && !player) openEpisode(current);
+            else pressPlay();
+          }}
         >
-          <div className="bar"><div style={{ width: `${shownPct}%` }} /></div>
-        </div>
-      </div>
-      <div className="mini-skips">
-        <button className="icon-btn sm" disabled={!player} title={t("后退 {n} 秒（←）", { n: skipBack })} aria-label={t("后退 {n} 秒", { n: skipBack })} onClick={() => player?.seek(Math.max(0, time - skipBack))}><RotateCcw size={14} /></button>
-        <button className="icon-btn sm" disabled={!player} title={t("前进 {n} 秒（→）", { n: skipForward })} aria-label={t("前进 {n} 秒", { n: skipForward })} onClick={() => player?.seek(time + skipForward)}><RotateCw size={14} /></button>
-        <button className="icon-btn sm mini-close" title={t("关闭")} aria-label={t("关闭")} onClick={dismiss}><X size={14} /></button>
-      </div>
+          <svg viewBox="0 0 44 44" className="mini-ring" aria-hidden="true">
+            <circle cx="22" cy="22" r={ringR} className="mini-ring-track" />
+            <circle cx="22" cy="22" r={ringR} className="mini-ring-fill" strokeDasharray={ringC} strokeDashoffset={ringOffset} />
+          </svg>
+          <span className="mini-orb-cover">
+            {current.cover ? <img src={current.cover} alt="" draggable={false} /> : <span className="cover-fallback" />}
+            <span className="mini-orb-scrim" aria-hidden="true">
+              {loading ? <LoadingIcon size={15} /> : playing ? <Pause size={15} fill="currentColor" /> : <Play size={15} fill="currentColor" />}
+            </span>
+          </span>
+        </button>
+      </Tooltip>
     </div>
   );
 }

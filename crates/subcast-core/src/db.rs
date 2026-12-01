@@ -59,12 +59,18 @@ pub fn open(path: &Path) -> Result<Connection> {
     if !has_watched {
         conn.execute_batch("ALTER TABLE episodes ADD COLUMN watched_override TEXT;")?;
     }
+    // When each show was last opened: `new_count` counts episodes published after that so old back catalogues
+    // do not flood the sidebar badge.
+    let has_seen: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('shows') WHERE name='seen_at'", [], |r| r.get::<_, i64>(0))? > 0;
+    if !has_seen {
+        conn.execute_batch("ALTER TABLE shows ADD COLUMN seen_at INTEGER; UPDATE shows SET seen_at=CAST(strftime('%s','now') AS INTEGER)*1000;")?;
+    }
     Ok(conn)
 }
 
 pub fn upsert_show(conn: &Connection, s: &Show) -> Result<()> {
     conn.execute(
-        "INSERT INTO shows(id,kind,title,author,cover,feed_url,link,description,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+        "INSERT INTO shows(id,kind,title,author,cover,feed_url,link,description,updated_at,seen_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,CAST(strftime('%s','now') AS INTEGER)*1000)
          ON CONFLICT(id) DO UPDATE SET title=excluded.title, author=excluded.author, cover=COALESCE(excluded.cover, shows.cover),
          link=excluded.link, description=excluded.description, updated_at=excluded.updated_at",
         params![s.id, s.kind, s.title, s.author, s.cover, s.feed_url, s.link, s.description, s.updated_at],
@@ -265,6 +271,7 @@ fn show_from(r: &rusqlite::Row) -> rusqlite::Result<Show> {
     Ok(Show {
         id: r.get(0)?, kind: r.get(1)?, title: r.get(2)?, author: r.get(3)?, cover: r.get(4)?, feed_url: r.get(5)?,
         link: r.get(6)?, description: r.get(7)?, updated_at: r.get(8)?, unplayed: r.get(9).unwrap_or(0),
+        new_count: r.get(10).unwrap_or(0),
     })
 }
 
@@ -275,11 +282,19 @@ const IS_WATCHED_SQL: &str = "(COALESCE(e.watched_override, '') = 'done' OR (e.w
 pub fn list_shows(conn: &Connection) -> Result<Vec<Show>> {
     let sql = format!(
         "SELECT s.id,s.kind,s.title,s.author,s.cover,s.feed_url,s.link,s.description,s.updated_at,
-         (SELECT COUNT(*) FROM episodes e WHERE e.show_id=s.id AND NOT {IS_WATCHED_SQL}) FROM shows s WHERE s.kind != 'single' ORDER BY s.title COLLATE NOCASE"
+         (SELECT COUNT(*) FROM episodes e WHERE e.show_id=s.id AND NOT {IS_WATCHED_SQL}),
+         (SELECT COUNT(*) FROM episodes e WHERE e.show_id=s.id AND e.progress=0 AND NOT {IS_WATCHED_SQL} AND e.published > COALESCE(s.seen_at, 0))
+         FROM shows s WHERE s.kind != 'single' ORDER BY s.title COLLATE NOCASE"
     );
     let mut st = conn.prepare(&sql)?;
     let rows = st.query_map([], show_from)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+/// Marks a show as opened now so its `new_count` badge resets.
+pub fn mark_show_seen(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute("UPDATE shows SET seen_at=CAST(strftime('%s','now') AS INTEGER)*1000 WHERE id=?1", [id])?;
+    Ok(())
 }
 
 pub fn get_show(conn: &Connection, id: &str) -> Result<Option<Show>> {
@@ -520,7 +535,7 @@ pub fn save_transcript(conn: &Connection, t: &Transcript) -> Result<()> {
     )?;
     // A new transcript invalidates translations and summaries made from the old one, while keeping chat and episode metadata.
     conn.execute(
-        "DELETE FROM blobs WHERE episode_id=?1 AND kind NOT IN ('chat', 'chat-archive', 'notes-full', 'ctx', 'single-author', 'single-author-url', 'youtube-channel-feed', 'rss-rewrite-id')",
+        "DELETE FROM blobs WHERE episode_id=?1 AND kind NOT IN ('chat', 'chat-archive', 'notes-full', 'ctx', 'official-doc', 'single-author', 'single-author-url', 'youtube-channel-feed', 'rss-rewrite-id')",
         [&t.episode_id],
     )?;
     Ok(())
@@ -575,6 +590,8 @@ pub fn is_synced_blob(episode_id: &str, kind: &str) -> bool {
             | "chat"
             | "chat-archive"
             | "highlights"
+            | "ai-quotes"
+            | "ai-chapters"
             | "notes-zh"
     )
 }
@@ -765,7 +782,7 @@ pub fn list_synced_blobs(conn: &Connection) -> Result<Vec<SyncBlobRow>> {
         "SELECT b.episode_id, b.kind, b.data, COALESCE(s.updated_at, 1)
          FROM blobs b
          LEFT JOIN sync_blobs s ON s.episode_id = b.episode_id AND s.kind = b.kind
-         WHERE b.kind IN ('summary','summary-from','summary-model','deep-read','article','chat','chat-archive','highlights','notes-zh','favorites','notes')
+         WHERE b.kind IN ('summary','summary-from','summary-model','deep-read','article','chat','chat-archive','highlights','ai-quotes','ai-chapters','notes-zh','favorites','notes')
            AND b.data != ''",
     )?;
     let rows = st.query_map([], |r| {
@@ -1040,7 +1057,7 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE shows(
                 id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, author TEXT, cover TEXT,
-                feed_url TEXT NOT NULL, link TEXT, description TEXT, updated_at INTEGER NOT NULL DEFAULT 0);
+                feed_url TEXT NOT NULL, link TEXT, description TEXT, updated_at INTEGER NOT NULL DEFAULT 0, seen_at INTEGER);
              CREATE TABLE episodes(
                 id TEXT PRIMARY KEY, show_id TEXT NOT NULL, guid TEXT NOT NULL, title TEXT NOT NULL,
                 published INTEGER, duration REAL, audio_url TEXT, video_id TEXT, link TEXT, cover TEXT, notes TEXT,
@@ -1158,5 +1175,27 @@ mod tests {
             .query_row("SELECT seconds FROM listens WHERE episode_id='single_vid2'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(kept_listen, 45.0);
+    }
+
+    #[test]
+    fn seen_at_tracks_new_episodes_without_breaking_unplayed() {
+        let mut conn = open(Path::new(":memory:")).unwrap();
+        let show = Show { id: "s".into(), kind: "podcast".into(), title: "S".into(), feed_url: "https://x/feed".into(), ..Default::default() };
+        upsert_show(&conn, &show).unwrap();
+        let now = now_ms();
+        let ep = |id: &str, at: i64| Episode { id: id.into(), show_id: "s".into(), guid: id.into(), title: id.into(), published: Some(at), ..Default::default() };
+        // Historical episodes before subscribing do not inflate `new_count`, while `unplayed` still counts all unwatched.
+        upsert_episodes(&mut conn, &[ep("old", now - 86_400_000), ep("new", now + 60_000)]).unwrap();
+        let s = &list_shows(&conn).unwrap()[0];
+        assert_eq!(s.unplayed, 2);
+        assert_eq!(s.new_count, 1);
+        // Re-subscribing preserves `seen_at`.
+        upsert_show(&conn, &show).unwrap();
+        assert_eq!(list_shows(&conn).unwrap()[0].new_count, 1);
+        // Opening the show resets `new_count` via `mark_show_seen` without altering `unplayed`.
+        conn.execute("UPDATE shows SET seen_at=?1", [now + 120_000]).unwrap();
+        assert_eq!(list_shows(&conn).unwrap()[0].new_count, 0);
+        assert_eq!(list_shows(&conn).unwrap()[0].unplayed, 2);
+        mark_show_seen(&conn, "s").unwrap();
     }
 }

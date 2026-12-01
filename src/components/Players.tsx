@@ -2,15 +2,18 @@ import { useShallow } from "zustand/react/shallow";
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Check, ExternalLink, Loader2, Maximize2, Minimize2, Pause, Play, RotateCcw, RotateCw, Volume1, Volume2, VolumeX } from "lucide-react";
+import { Check, ExternalLink, ListMusic, Loader2, Maximize2, Minimize2, Pause, Play, RotateCcw, RotateCw, Volume1, Volume2, VolumeX } from "lucide-react";
 import { followVolume, gainOf, setLevel, toggleMute, useVolume } from "../lib/volume";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, browserLocked, isBotCheck, needsBrowserAccess, signInExpired, type Episode } from "../lib/api";
+import { chapterAt, type Chapter } from "../lib/chapters";
 import { useYouTubeSignIn } from "./YouTubeAccount";
 import { BrowserAccess } from "./BrowserAccess";
+import { SleepTimerPopover } from "./SleepTimerPopover";
+import { Tooltip } from "./Tooltip";
 import { clock } from "../lib/format";
 import { isYouTubeEmbedUnreachable, loadYouTube, markYouTubeEmbedUnreachable } from "../lib/youtube";
-import { offerPlayer, useStore, withdrawPlayer } from "../store";
+import { offerPlayer, saveLocalCheckpoint, useStore, withdrawPlayer } from "../store";
 import { useClipTools } from "../lib/clipTools";
 import { subtitleModeFor, subtitleModePatch } from "../lib/settings";
 import { IS_MAC, t, tr } from "../lib/i18n";
@@ -18,7 +21,8 @@ import { audioSrc, noteCached, useOffline } from "../lib/offline";
 import { alignCurrent, toContent, toPlay } from "../lib/timemap";
 import { useJobs } from "../lib/jobs";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { playNext } from "../lib/library";
+import { playNext, toggleQueueDrawer, useLibrary } from "../lib/library";
+import { consumeEndOfEpisodeSleepTimer } from "../lib/sleepTimer";
 import { markEnded, notePlaybackProgress } from "../lib/watched";
 import { useZh } from "../lib/zh";
 import { SeekHighlights } from "./HighlightViews";
@@ -136,6 +140,7 @@ function track(ep: Episode, raw: number, length?: number): number | undefined {
   s.set({ time, rawTime: raw, gapEnd: gapEnd ?? null, ...(length ? { length } : {}) });
   if (Math.abs(time - lastSaved) > SAVE_EVERY) {
     lastSaved = time;
+    saveLocalCheckpoint(ep.id, time);
     void api.setProgress(ep.id, time);
     notePlaybackProgress(ep, time, length || ep.duration);
   }
@@ -156,16 +161,41 @@ function mediaProblem(code?: number): string {
   return t("地址打不开或格式不支持");
 }
 
+interface AudioGraph {
+  ctx: AudioContext;
+  highpass: BiquadFilterNode;
+  peaking: BiquadFilterNode;
+  compressor: DynamicsCompressorNode;
+  analyser: AnalyserNode;
+  buf: Float32Array<ArrayBuffer>;
+}
+
+const isLoopbackOrLocal = (url?: string) =>
+  !url || url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:") || url.startsWith("asset:") || url.startsWith("tauri:") || url.startsWith("blob:");
+
 /** The audio element lives at the app root so playback continues while browsing. */
 export function AudioEngine() {
   const current = useStore((s) => s.current);
-  const rate = useStore((s) => s.settings.playbackRate);
+  const { rate, trimSilence, voiceBoost, showSkips } = useStore(
+    useShallow((s) => ({
+      rate: s.settings.playbackRate,
+      trimSilence: !!s.settings.trimSilence,
+      voiceBoost: !!s.settings.voiceBoost,
+      showSkips: s.settings.showSkips,
+    })),
+  );
   const ref = useRef<HTMLAudioElement>(null);
+  const graphRef = useRef<AudioGraph | null>(null);
+  const silenceSince = useRef(0);
+  const outroDone = useRef("");
   const audio = current && !current.videoId ? current : null;
   const saved = useOffline((s) => (audio ? (s.saved[audio.id] ?? s.cached[audio.id])?.path : undefined));
   // The address is fixed per episode so a download finishing mid-episode does not cut in; it takes over at the next pause.
   const [chosen, setChosen] = useState<{ id: string; src?: string } | null>(null);
-  const src = audio ? (chosen?.id === audio.id ? chosen.src : playable(audio)) : undefined;
+  const rawSrc = audio ? (chosen?.id === audio.id ? chosen.src : playable(audio)) : undefined;
+  const needsWebAudio = trimSilence || voiceBoost;
+  const [corsProxy, setCorsProxy] = useState<{ orig: string; proxy: string } | null>(null);
+  const src = rawSrc && needsWebAudio && !isLoopbackOrLocal(rawSrc) && corsProxy?.orig === rawSrc ? corsProxy.proxy : rawSrc;
   const setSrc = (s?: string) => audio && setChosen({ id: audio.id, src: s });
   useEffect(() => {
     if (!audio) return;
@@ -173,8 +203,110 @@ export function AudioEngine() {
     if (chosen?.id !== audio.id || (!chosen.src && next)) setSrc(next);
   }, [audio?.id, audio?.audioUrl]);
   useEffect(() => { if (audio && saved && ref.current?.paused !== false) setSrc(playable(audio)); }, [saved]);
+
+  // Route remote audio through loopback proxy (CORS *) only when Web Audio DSP/trimming is active.
+  useEffect(() => {
+    if (!needsWebAudio || !rawSrc || isLoopbackOrLocal(rawSrc)) return;
+    if (corsProxy?.orig === rawSrc) return;
+    let dead = false;
+    void api.audioStream(rawSrc).then((proxy) => {
+      if (!dead) setCorsProxy({ orig: rawSrc, proxy });
+    }).catch(() => {});
+    return () => { dead = true; };
+  }, [needsWebAudio, rawSrc]);
+
+  const ensureGraph = () => {
+    const el = ref.current;
+    if (!el || graphRef.current || typeof AudioContext === "undefined") return;
+    try {
+      const ctx = new AudioContext();
+      const source = ctx.createMediaElementSource(el);
+      const highpass = ctx.createBiquadFilter();
+      highpass.type = "highpass";
+      highpass.frequency.value = 90;
+      const peaking = ctx.createBiquadFilter();
+      peaking.type = "peaking";
+      peaking.frequency.value = 2800;
+      peaking.Q.value = 1.0;
+      const compressor = ctx.createDynamicsCompressor();
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(highpass);
+      highpass.connect(peaking);
+      peaking.connect(compressor);
+      compressor.connect(analyser);
+      analyser.connect(ctx.destination);
+      graphRef.current = {
+        ctx,
+        highpass,
+        peaking,
+        compressor,
+        analyser,
+        buf: new Float32Array(analyser.fftSize),
+      };
+    } catch {
+      // Ignore if MediaElementSource cannot attach cleanly.
+    }
+  };
+
+  // Sync voice boost EQ/compressor curves cleanly whenever toggled or active.
+  useEffect(() => {
+    const g = graphRef.current;
+    if (!g) return;
+    g.highpass.frequency.value = voiceBoost ? 95 : 10;
+    g.peaking.gain.value = voiceBoost ? 3.8 : 0;
+    g.compressor.threshold.value = voiceBoost ? -22 : 0;
+    g.compressor.ratio.value = voiceBoost ? 3.5 : 1;
+  }, [voiceBoost, audio?.id]);
+
+  // Silence trimming loop: nudges speed to 1.45x on extended dead air without altering pitch jars.
+  useEffect(() => {
+    const el = ref.current;
+    if (!trimSilence || !audio || !el) return;
+    const id = window.setInterval(() => {
+      const g = graphRef.current;
+      if (!g || el.paused || el.readyState < 2) {
+        silenceSince.current = 0;
+        return;
+      }
+      g.analyser.getFloatTimeDomainData(g.buf);
+      let sum = 0;
+      for (let i = 0; i < g.buf.length; i++) sum += g.buf[i] * g.buf[i];
+      const rms = Math.sqrt(sum / g.buf.length);
+      if (rms < 0.012) {
+        if (!silenceSince.current) silenceSince.current = performance.now();
+        else if (performance.now() - silenceSince.current > 450) {
+          const boost = Math.min(3, rate * 1.45);
+          if (Math.abs(el.playbackRate - boost) > 0.05) el.playbackRate = boost;
+        }
+      } else {
+        silenceSince.current = 0;
+        if (Math.abs(el.playbackRate - rate) > 0.05) el.playbackRate = rate;
+      }
+    }, 90);
+    return () => {
+      window.clearInterval(id);
+      silenceSince.current = 0;
+      if (ref.current) ref.current.playbackRate = rate;
+    };
+  }, [trimSilence, audio?.id, rate]);
+
   /** What a failed load has tried for this episode: one retry of the address, then SubCast's own route to it. */
   const tries = useRef({ id: "", retried: false, routed: false });
+  // Auto fallback through loopback proxy if direct audio load stalls > 20s.
+  useEffect(() => {
+    const el = ref.current;
+    if (!audio || !src || !el || !audio.audioUrl || src !== audio.audioUrl || tries.current.routed) return;
+    const timer = window.setTimeout(() => {
+      if (el.readyState === 0 && !el.paused && useStore.getState().current?.id === audio.id && !tries.current.routed) {
+        tries.current.routed = true;
+        void api.audioStream(audio.audioUrl!).then((via) => {
+          if (useStore.getState().current?.id === audio.id) setSrc(via);
+        }).catch(() => {});
+      }
+    }, 20_000);
+    return () => window.clearTimeout(timer);
+  }, [audio?.id, src]);
   // Subtitles made from another cut of the episode (other ads, a re-edit): line them up with what plays.
   const hasSubtitles = useJobs((s) => !!(audio && s.transcripts[audio.id]?.segments.length));
   useEffect(() => {
@@ -200,12 +332,14 @@ export function AudioEngine() {
   useEffect(() => {
     const el = ref.current;
     if (!el || !audio) return;
+    outroDone.current = "";
     const handle = {
       seek: (t: number) => { el.currentTime = toPlay(mapOf(audio.id), t); el.play().catch(() => {}); },
       seekRaw: (t: number) => { el.currentTime = t; el.play().catch(() => {}); },
       // A load that failed leaves the element dead until it loads again.
       toggle: () => { if (!el.paused) { el.pause(); return; } if (el.error) el.load(); void el.play().catch(() => {}); },
       play: () => { if (el.error) el.load(); void el.play().catch(() => {}); },
+      pause: () => { el.pause(); },
       setRate: (r: number) => { el.playbackRate = r; },
       episodeId: audio.id,
     };
@@ -217,10 +351,12 @@ export function AudioEngine() {
   useEffect(() => { if (ref.current) ref.current.playbackRate = rate; }, [rate, audio?.id]);
 
   if (!audio || !src) return null;
+  const skipCfg = showSkips?.[audio.showId];
   return (
     <audio
       ref={ref}
       src={src}
+      crossOrigin={needsWebAudio ? "anonymous" : undefined}
       // Fetch metadata up front without racing the page's subtitle/detail requests for full-file bandwidth.
       preload="metadata"
       onLoadedMetadata={(e) => {
@@ -229,9 +365,11 @@ export function AudioEngine() {
         // It loaded: a later drop (the network mid-episode) gets its own quick retry.
         tries.current.retried = false;
         const s = useStore.getState();
-        const start = toPlay(mapOf(audio.id), carry.current ?? (s.current?.id === audio.id ? s.time : audio.progress));
+        let start = toPlay(mapOf(audio.id), carry.current ?? (s.current?.id === audio.id ? s.time : audio.progress));
+        const intro = skipCfg?.intro ?? 0;
+        if (intro > 0 && start < intro && el.duration > intro + 15) start = intro;
         carry.current = null;
-        if (start > 5 && start < el.duration - 10) el.currentTime = start;
+        if (start > 2 && start < el.duration - 10) el.currentTime = start;
         track(audio, el.currentTime, el.duration);
         if (resume.current) { resume.current = false; el.play().catch(() => {}); }
       }}
@@ -239,10 +377,25 @@ export function AudioEngine() {
         const el = e.currentTarget;
         // A new address has nothing loaded yet: its 0 is not where we are.
         if (el.readyState === 0 || carry.current != null) return;
+        const outro = skipCfg?.outro ?? 0;
+        if (outro > 0 && !el.paused && el.duration > outro + 20 && el.currentTime >= el.duration - outro && outroDone.current !== audio.id) {
+          outroDone.current = audio.id;
+          el.pause();
+          markEnded(audio, toContent(mapOf(audio.id), el.duration).at);
+          if (!consumeEndOfEpisodeSleepTimer()) void playNext();
+          return;
+        }
         const gapEnd = track(audio, el.currentTime);
         if (gapEnd && useStore.getState().settings.skipAds && !el.paused) el.currentTime = gapEnd;
       }}
-      onPlay={() => { useStore.getState().set({ playing: true }); if (ref.current && ref.current.readyState < 3) waiting(true); }}
+      onPlay={() => {
+        if (needsWebAudio) {
+          ensureGraph();
+          void graphRef.current?.ctx.resume().catch(() => {});
+        }
+        useStore.getState().set({ playing: true });
+        if (ref.current && ref.current.readyState < 3) waiting(true);
+      }}
       onWaiting={() => waiting(true)}
       onPlaying={() => waiting(false)}
       onPause={(e) => {
@@ -250,11 +403,15 @@ export function AudioEngine() {
         useStore.getState().set({ playing: false });
         // Progress is kept in subtitle time, like everything outside the player.
         const at = toContent(mapOf(audio.id), e.currentTarget.currentTime).at;
+        saveLocalCheckpoint(audio.id, at);
         void api.setProgress(audio.id, at);
         notePlaybackProgress(audio, at, e.currentTarget.duration || audio.duration);
         if (saved && src !== playable(audio) && !tries.current.routed) setSrc(playable(audio));
       }}
-      onEnded={(e) => { markEnded(audio, toContent(mapOf(audio.id), e.currentTarget.duration || e.currentTarget.currentTime).at); playNext(); }}
+      onEnded={(e) => {
+        markEnded(audio, toContent(mapOf(audio.id), e.currentTarget.duration || e.currentTarget.currentTime).at);
+        if (!consumeEndOfEpisodeSleepTimer()) void playNext();
+      }}
       onError={(e) => {
         const el = e.currentTarget;
         const remote = audio.audioUrl;
@@ -630,6 +787,12 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError }: { ep: Episode; onF
                 } else requestPlay();
               },
               play: () => requestPlay(),
+              pause: () => {
+                window.clearTimeout(startCheck);
+                player.pauseVideo();
+                waiting(false);
+                useStore.getState().set({ playing: false });
+              },
               setRate: (r: number) => player.setPlaybackRate(r),
               // YouTube's embedded player goes no faster than 2×.
               maxRate: 2,
@@ -654,7 +817,7 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError }: { ep: Episode; onF
             useStore.getState().set({ playing: e.data === 1 });
             if (e.data === 1) hideYouTubeCaptions(player);
             if (e.data === 2) { const t = player.getCurrentTime(); void api.setProgress(ep.id, t); notePlaybackProgress(ep, t, player.getDuration?.() ?? ep.duration); }
-            if (e.data === 0) { markEnded(ep, player.getDuration?.() ?? player.getCurrentTime()); playNext(); }
+            if (e.data === 0) { markEnded(ep, player.getDuration?.() ?? player.getCurrentTime()); if (!consumeEndOfEpisodeSleepTimer()) void playNext(); }
           },
           onError: (e: any) => {
             // 101/150: the owner disallows embedding. 152/153 are player/referrer problems on this side, not the owner's choice.
@@ -733,6 +896,7 @@ function NativeVideo({ ep, src, kind, onFullscreen, onFail, onLoaded }: { ep: Ep
       seek: (t: number) => { el.currentTime = t; void el.play().catch(() => {}); },
       toggle: () => (el.paused ? void el.play().catch(() => {}) : el.pause()),
       play: () => void el.play().catch(() => {}),
+      pause: () => el.pause(),
       setRate: (r: number) => { el.playbackRate = r; },
       episodeId: ep.id,
     };
@@ -769,7 +933,7 @@ function NativeVideo({ ep, src, kind, onFullscreen, onFail, onLoaded }: { ep: Ep
         onWaiting={() => waiting(true)}
         onPlaying={() => { setPaused(false); waiting(false); }}
         onPause={(e) => { setPaused(true); waiting(false); useStore.getState().set({ playing: false }); void api.setProgress(ep.id, e.currentTarget.currentTime); notePlaybackProgress(ep, e.currentTarget.currentTime, e.currentTarget.duration || ep.duration); }}
-        onEnded={(e) => { setPaused(false); markEnded(ep, e.currentTarget.duration); playNext(); }} />
+        onEnded={(e) => { setPaused(false); markEnded(ep, e.currentTarget.duration); if (!consumeEndOfEpisodeSleepTimer()) void playNext(); }} />
       <div className="video-shield" onClick={() => toggleVideo(ep)} onDoubleClick={onFullscreen} />
       <PlayHint ep={ep} show={!started} onClick={() => toggleVideo(ep)} />
       {started && paused && <span className="paused-mark" onClick={() => toggleVideo(ep)}><Play size={22} fill="currentColor" /></span>}
@@ -777,8 +941,9 @@ function NativeVideo({ ep, src, kind, onFullscreen, onFail, onLoaded }: { ep: Ep
   );
 }
 
-export function Controls({ compact = false, video = false }: { compact?: boolean; video?: boolean }) {
+export function Controls({ compact = false, video = false, chapters }: { compact?: boolean; video?: boolean; chapters?: Chapter[] }) {
   const clipTools = useClipTools();
+  const queueLen = useLibrary((s) => s.queue.length);
   // Whole seconds: the clock and bar move once a second instead of re-rendering on every time update.
   // The bar and clock follow the player's own clock (`rawTime`), which can differ from subtitle time.
   const { currentId, time, length, playing, player, playbackRate, skipBack, skipForward, loadingSince } = useStore(useShallow((s) => ({
@@ -800,6 +965,7 @@ export function Controls({ compact = false, video = false }: { compact?: boolean
 
   const shown = drag ?? time;
   const tip = drag != null ? { time: drag, pct: length ? (drag / length) * 100 : 0 } : hover;
+  const tipChapter = tip && chapters?.length ? chapterAt(chapters, tip.time)?.current : undefined;
   const updateHover = (clientX: number) => {
     const el = seekWrap.current;
     if (!el || !length) return;
@@ -809,17 +975,23 @@ export function Controls({ compact = false, video = false }: { compact?: boolean
   };
   return (
     <div className={`controls ${compact ? "compact" : ""}`}>
-      <button className="icon-btn skip-btn" title={t("后退 {n} 秒（←）", { n: skipBack })} aria-label={t("后退 {n} 秒", { n: skipBack })} onClick={() => player?.seek(Math.max(0, sub() - skipBack))} disabled={!player}>
-        <RotateCcw size={18} />
-        <span className="skip-num">{skipBack}</span>
-      </button>
-      <button className={`play-btn ${loadingSince ? "loading" : ""}`} title={loadingSince ? t("正在加载…（点击取消）") : playing ? t("暂停（空格）") : t("播放（空格）")} onClick={pressPlay} disabled={!player && !loadingSince} aria-busy={!!loadingSince}>
-        {loadingSince ? <LoadingIcon size={20} /> : playing ? <Pause size={20} fill="currentColor" /> : <Play size={20} fill="currentColor" />}
-      </button>
-      <button className="icon-btn skip-btn" title={t("前进 {n} 秒（→）", { n: skipForward })} aria-label={t("前进 {n} 秒", { n: skipForward })} onClick={() => player?.seek(sub() + skipForward)} disabled={!player}>
-        <RotateCw size={18} />
-        <span className="skip-num">{skipForward}</span>
-      </button>
+      <Tooltip label={t("后退 {n} 秒", { n: skipBack })} shortcut="←">
+        <button className="icon-btn skip-btn" aria-label={t("后退 {n} 秒", { n: skipBack })} onClick={() => player?.seek(Math.max(0, sub() - skipBack))} disabled={!player}>
+          <RotateCcw size={18} />
+          <span className="skip-num">{skipBack}</span>
+        </button>
+      </Tooltip>
+      <Tooltip label={loadingSince ? t("正在加载…（点击取消）") : playing ? t("暂停") : t("播放")} shortcut={loadingSince ? undefined : "Space"}>
+        <button className={`play-btn ${loadingSince ? "loading" : ""}`} aria-label={loadingSince ? t("正在加载…（点击取消）") : playing ? t("暂停") : t("播放")} onClick={pressPlay} disabled={!player && !loadingSince} aria-busy={!!loadingSince}>
+          {loadingSince ? <LoadingIcon size={20} /> : playing ? <Pause size={20} fill="currentColor" /> : <Play size={20} fill="currentColor" />}
+        </button>
+      </Tooltip>
+      <Tooltip label={t("前进 {n} 秒", { n: skipForward })} shortcut="→">
+        <button className="icon-btn skip-btn" aria-label={t("前进 {n} 秒", { n: skipForward })} onClick={() => player?.seek(sub() + skipForward)} disabled={!player}>
+          <RotateCw size={18} />
+          <span className="skip-num">{skipForward}</span>
+        </button>
+      </Tooltip>
       <span className="time">{clock(shown)}</span>
       <div
         className="seek-wrap"
@@ -828,9 +1000,16 @@ export function Controls({ compact = false, video = false }: { compact?: boolean
         onMouseLeave={() => setHover(null)}
       >
         {!compact && clipTools && <SeekHighlights episodeId={currentId} length={length} onSeek={(sec) => player?.seek(sec)} />}
+        {!compact && chapters && chapters.length > 0 && length > 0 && (
+          <div className="seek-ticks" aria-hidden>
+            {chapters.filter((c) => c.start > 0 && c.start < length).map((c, idx) => (
+              <span key={`${c.start}-${idx}`} className="seek-tick" style={{ left: `${(c.start / length) * 100}%` }} />
+            ))}
+          </div>
+        )}
         {tip && length > 0 && (
           <span className="seek-tip" style={{ left: `clamp(24px, ${tip.pct}%, calc(100% - 24px))` }} aria-hidden>
-            {clock(tip.time)}
+            {clock(tip.time)}{tipChapter ? ` · ${tipChapter.title}` : ""}
           </span>
         )}
         <input
@@ -852,7 +1031,18 @@ export function Controls({ compact = false, video = false }: { compact?: boolean
       <span className="time">{length ? clock(length) : "--:--"}</span>
       <VolumeControl />
       <RateMenu rate={playbackRate} max={player?.maxRate} />
-      {!compact && video && <button className="icon-btn fs-btn" title={t("全屏（F）")} aria-label={t("全屏")} onClick={() => toggleTheater(true)}><Maximize2 size={17} /></button>}
+      <SleepTimerPopover compact={compact} />
+      <Tooltip label={t("播放列表")} shortcut="Q">
+        <button type="button" className={`icon-btn queue-toggle ${queueLen ? "has" : ""}`} aria-label={t("播放列表")} onClick={toggleQueueDrawer}>
+          <ListMusic size={compact ? 15 : 16} />
+          {queueLen > 0 && <span className="queue-badge">{queueLen}</span>}
+        </button>
+      </Tooltip>
+      {!compact && video && (
+        <Tooltip label={t("全屏")} shortcut="F">
+          <button className="icon-btn fs-btn" aria-label={t("全屏")} onClick={() => toggleTheater(true)}><Maximize2 size={17} /></button>
+        </Tooltip>
+      )}
     </div>
   );
 }
@@ -872,7 +1062,9 @@ function RateMenu({ rate, max }: { rate: number; max?: number }) {
   const shown = max && rate > max ? max : rate;
   return (
     <div className="rate-menu" ref={box}>
-      <button className={`rate-btn${shown >= 2 ? " fast" : ""}`} onClick={() => setOpen(!open)} title={t("播放速度")} aria-haspopup="menu" aria-expanded={open}>{shown >= 2 && <span className="rate-bars" aria-hidden><i /><i /><i /></span>}{shown}×</button>
+      <Tooltip label={t("播放速度")} disabled={open}>
+        <button className={`rate-btn${shown >= 2 ? " fast" : ""}`} onClick={() => setOpen(!open)} aria-label={t("播放速度")} aria-haspopup="menu" aria-expanded={open}>{shown >= 2 && <span className="rate-bars" aria-hidden><i /><i /><i /></span>}{shown}×</button>
+      </Tooltip>
       {open && (
         <div className="rate-pop" role="menu" aria-label={t("播放速度")}>
           {[...RATES].reverse().map((r) => {
@@ -891,9 +1083,12 @@ function RateMenu({ rate, max }: { rate: number; max?: number }) {
 }
 
 function setRate(r: number) {
-  const { saveSettings, player } = useStore.getState();
+  const { settings, saveSettings, player, current } = useStore.getState();
   player?.setRate(r);
-  void saveSettings({ playbackRate: r });
+  const showRates = current?.showId && current.showId !== "single"
+    ? { ...(settings.showRates ?? {}), [current.showId]: r }
+    : undefined;
+  void saveSettings({ playbackRate: r, ...(showRates ? { showRates } : {}) });
 }
 
 /** Speaker button (click mutes) with a floating slider above it on hover or keyboard focus so the seek bar never shifts. */
@@ -904,12 +1099,14 @@ function VolumeControl() {
   const pct = Math.round(shown * 100);
   return (
     <div className="volume" onWheel={(e) => { if (e.deltaY) setLevel(shown - Math.sign(e.deltaY) * 0.05); }}>
-      <button className="icon-btn" onClick={() => toggleMute()} title={muted ? t("取消静音（M）") : t("静音（M）")} aria-label={muted ? t("取消静音") : t("静音")}><Icon size={17} /></button>
+      <Tooltip label={muted ? t("取消静音") : t("静音")} shortcut="M" side="bottom">
+        <button className="icon-btn" onClick={() => toggleMute()} aria-label={muted ? t("取消静音") : t("静音")}><Icon size={17} /></button>
+      </Tooltip>
       <div className="volume-pop">
         <input className="seek volume-slider" type="range" min={0} max={1} step={0.01} value={shown}
           onChange={(e) => setLevel(Number(e.target.value))}
           style={{ "--fill": `${pct}%` } as React.CSSProperties}
-          aria-label={t("音量")} aria-valuetext={`${pct}%`} title={`${t("音量")} ${pct}%`} />
+          aria-label={t("音量")} aria-valuetext={`${pct}%`} />
         <span className="num small muted volume-pct">{pct}%</span>
       </div>
     </div>
@@ -928,12 +1125,15 @@ export function cycleMode() {
 
 /** Steps the speed up or down one notch (for shortcuts). */
 export function stepRate(dir: 1 | -1) {
-  const { settings, saveSettings, player, notify } = useStore.getState();
+  const { settings, saveSettings, player, notify, current } = useStore.getState();
   const cur = settings.playbackRate;
   const max = player?.maxRate ?? RATES[RATES.length - 1];
   const r = Math.min(max, dir > 0 ? (RATES.find((x) => x > cur + 0.001) ?? cur) : ([...RATES].reverse().find((x) => x < cur - 0.001) ?? cur));
   player?.setRate(r);
-  void saveSettings({ playbackRate: r });
+  const showRates = current?.showId && current.showId !== "single"
+    ? { ...(settings.showRates ?? {}), [current.showId]: r }
+    : undefined;
+  void saveSettings({ playbackRate: r, ...(showRates ? { showRates } : {}) });
   notify(`${r}×`);
 }
 
