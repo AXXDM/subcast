@@ -2,13 +2,15 @@
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { Check, Cloud, FolderOpen, Globe, Loader2, RefreshCw } from "lucide-react";
-import { api, errorText, type BackendSyncSummary } from "../lib/api";
+import { Check, Cloud, Copy, Eye, EyeOff, FolderOpen, Globe, Loader2, QrCode, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import { api, errorText, type BackendSyncSummary, type CloudPairingInfo } from "../lib/api";
+import { ask } from "../lib/confirm";
 import { IS_MAC, t, tr } from "../lib/i18n";
 import { DEFAULT_SYNC, type SyncSettings as SyncCfg } from "../lib/settings";
 import { useSyncState } from "../lib/sync";
 import { useStore } from "../store";
 import { KeyRow, NO_AUTO } from "./KeyField";
+import { Tooltip } from "./Tooltip";
 
 const WEBDAV_ACCOUNT = "sync.webdav";
 
@@ -57,9 +59,12 @@ export function SyncSettings() {
     run: s.run,
   })));
   const sync: SyncCfg = { ...DEFAULT_SYNC, ...(settings.sync ?? {}) };
-  const [tab, setTab] = useState<"icloud" | "webdav">(() =>
-    sync.webdavEnabled && !sync.icloudEnabled ? "webdav" : IS_MAC ? "icloud" : "webdav",
-  );
+  const [tab, setTab] = useState<"cloud" | "icloud" | "webdav">(() => {
+    if (sync.cloudEnabled) return "cloud";
+    if (sync.webdavEnabled && !sync.icloudEnabled) return "webdav";
+    if (sync.icloudEnabled) return "icloud";
+    return IS_MAC ? "icloud" : "cloud";
+  });
 
   useEffect(() => {
     void refreshStatus(sync.icloudDir);
@@ -69,6 +74,12 @@ export function SyncSettings() {
     saveSettings({ sync: { ...sync, ...patch } }, lazy);
 
   const icloud = status?.icloud;
+  const cloudPaired = !!status?.cloudPaired;
+  const cloudBadge = sync.cloudEnabled
+    ? t("已开启")
+    : cloudPaired
+      ? t("已配对")
+      : t("未开启");
   const icloudBadge = !icloud
     ? ""
     : !icloud.available
@@ -85,6 +96,20 @@ export function SyncSettings() {
         <p className="muted small">{t("在桌面版与移动版之间同步订阅列表、自定义节目名、播放进度以及导读、精读与问答。")}</p>
       </div>
       <div className="engine-switch sync-cards">
+        <button
+          type="button"
+          className={`engine ${tab === "cloud" ? "on" : ""}`}
+          onClick={() => setTab("cloud")}
+        >
+          <QrCode size={18} />
+          <div>
+            <p className="sync-card-title">
+              <span>{t("云同步")}</span>
+              <span className={`sync-badge ${sync.cloudEnabled ? "on" : ""}`}>{cloudBadge}</span>
+            </p>
+            <p className="muted small">{t("免注册 · 端到端加密 · 扫码跨设备互通")}</p>
+          </div>
+        </button>
         <button
           type="button"
           className={`engine ${tab === "icloud" ? "on" : ""}`}
@@ -110,12 +135,23 @@ export function SyncSettings() {
               <span>WebDAV</span>
               <span className={`sync-badge ${sync.webdavEnabled ? "on" : ""}`}>{webdavBadge}</span>
             </p>
-            <p className="muted small">{t("坚果云、Nextcloud 等，全平台互通")}</p>
+            <p className="muted small">{t("坚果云、Nextcloud 等，自备网盘")}</p>
           </div>
         </button>
       </div>
 
-      {tab === "icloud" ? (
+      {tab === "cloud" ? (
+        <CloudSyncPanel
+          sync={sync}
+          paired={cloudPaired}
+          lastSummary={status?.lastCloud}
+          busy={busy != null}
+          onPatch={patchSync}
+          onRefreshStatus={() => refreshStatus(sync.icloudDir)}
+          onSync={() => void run("cloud")}
+          onNotify={notify}
+        />
+      ) : tab === "icloud" ? (
         <ICloudPanel
           sync={sync}
           icloud={icloud}
@@ -161,6 +197,266 @@ export function SyncSettings() {
           />
           {t("启动、切回窗口或内容变更时自动同步")}
         </label>
+      </div>
+    </div>
+  );
+}
+
+function QrMatrix({ value }: { value: string }) {
+  const [svg, setSvg] = useState<{ count: number; path: string } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void import("qrcode-generator").then(({ default: qrcode }) => {
+      if (!alive || !value) return;
+      const qr = qrcode(0, "M");
+      qr.addData(value);
+      qr.make();
+      const n = qr.getModuleCount();
+      let d = "";
+      for (let r = 0; r < n; r++) {
+        for (let c = 0; c < n; c++) {
+          if (qr.isDark(r, c)) d += `M${c} ${r}h1v1h-1z`;
+        }
+      }
+      setSvg({ count: n, path: d });
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [value]);
+
+  if (!svg) return <div className="sync-qr sync-qr-empty" aria-hidden />;
+  const pad = 2;
+  const size = svg.count + pad * 2;
+  return (
+    <svg
+      className="sync-qr"
+      viewBox={`${-pad} ${-pad} ${size} ${size}`}
+      shapeRendering="crispEdges"
+      role="img"
+      aria-label={t("跨设备同步配对二维码")}
+    >
+      <rect x={-pad} y={-pad} width={size} height={size} fill="#ffffff" />
+      <path d={svg.path} fill="#111111" />
+    </svg>
+  );
+}
+
+function maskSyncCode(code: string): string {
+  const parts = code.split("-");
+  if (parts.length <= 3) return code;
+  return `${parts[0]}-${parts[1]}-••••-••••-••••-••••-••••-${parts[parts.length - 1]}`;
+}
+
+function CloudSyncPanel({
+  sync,
+  paired,
+  lastSummary,
+  busy,
+  onPatch,
+  onRefreshStatus,
+  onSync,
+  onNotify,
+}: {
+  sync: SyncCfg;
+  paired: boolean;
+  lastSummary?: BackendSyncSummary | null;
+  busy: boolean;
+  onPatch: (patch: Partial<SyncCfg>, lazy?: boolean) => Promise<void>;
+  onRefreshStatus: () => Promise<unknown>;
+  onSync: () => void;
+  onNotify: (msg: string) => void;
+}) {
+  const [info, setInfo] = useState<CloudPairingInfo | null>(null);
+  const [joinInput, setJoinInput] = useState("");
+  const [working, setWorking] = useState<"create" | "join" | "leave" | null>(null);
+  const [showCode, setShowCode] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    void api.syncCloudInfo(sync.cloudUrl).then((res) => {
+      if (alive) setInfo(res);
+    }).catch(() => {
+      if (alive) setInfo(null);
+    });
+    return () => { alive = false; };
+  }, [paired, sync.cloudUrl]);
+
+  const handleCreate = async () => {
+    setWorking("create");
+    try {
+      const created = await api.syncCloudCreate(sync.cloudUrl);
+      setInfo(created);
+      await onPatch({ cloudEnabled: true });
+      await onRefreshStatus();
+      onSync();
+    } catch (e) {
+      onNotify(errorText(e));
+    } finally {
+      setWorking(null);
+    }
+  };
+
+  const handleJoin = async () => {
+    const raw = joinInput.trim();
+    if (!raw) return;
+    setWorking("join");
+    try {
+      const joined = await api.syncCloudJoin(raw, sync.cloudUrl);
+      setInfo(joined);
+      setJoinInput("");
+      await onPatch({
+        cloudEnabled: true,
+        ...(joined.cloudUrl ? { cloudUrl: joined.cloudUrl } : {}),
+      });
+      await onRefreshStatus();
+      onSync();
+    } catch (e) {
+      onNotify(errorText(e));
+    } finally {
+      setWorking(null);
+    }
+  };
+
+  const handleLeave = async (deleteRemote: boolean) => {
+    const ok = await ask({
+      title: deleteRemote ? t("清空云端同步数据？") : t("退出此设备的云同步？"),
+      message: deleteRemote
+        ? t("将删除云端保存的加密同步数据，并清除本机的配对口令，其他已配对设备也将无法继续同步。本机已有的节目与笔记不会被删除。")
+        : t("仅从本机移除配对口令，云端和其他设备的数据保持不变。之后可通过扫码或重新输入口令恢复。"),
+      ok: deleteRemote ? t("清空并退出") : t("退出"),
+      danger: deleteRemote,
+    });
+    if (!ok) return;
+    setWorking("leave");
+    try {
+      await api.syncCloudLeave(deleteRemote, sync.cloudUrl);
+      setInfo(null);
+      await onPatch({ cloudEnabled: false });
+      await onRefreshStatus();
+      onNotify(deleteRemote ? t("已清空云端数据并退出") : t("已退出此设备的云同步"));
+    } catch (e) {
+      onNotify(errorText(e));
+    } finally {
+      setWorking(null);
+    }
+  };
+
+  const copyCode = async () => {
+    if (!info) return;
+    try {
+      await navigator.clipboard.writeText(info.syncCode);
+      setCopied(true);
+      onNotify(t("同步口令已复制，请妥善保管"));
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      onNotify(t("复制失败"));
+    }
+  };
+
+  if (!info && !paired) {
+    return (
+      <div className="provider-form">
+        <p className="muted small">
+          <ShieldCheck size={13} className="inline-ico" /> {t("无需注册账号。开启后会生成一把只保存在你设备里的加密口令，Windows、Mac 与手机扫码即可共享同一同步空间，服务器只存密文。")}
+        </p>
+        <div className="row-actions">
+          <button
+            type="button"
+            className="btn sm primary"
+            disabled={busy || working != null}
+            onClick={() => void handleCreate()}
+          >
+            {working === "create" ? <Loader2 size={13} className="spin" /> : <QrCode size={13} />} {t("开启云同步（生成配对码）")}
+          </button>
+        </div>
+        <div className="sync-join-box">
+          <p className="small">{t("已在另一台设备开启云同步？粘贴同步口令或配对链接加入")}</p>
+          <div className="sync-join-row">
+            <input
+              {...NO_AUTO}
+              value={joinInput}
+              onChange={(e) => setJoinInput(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") void handleJoin(); }}
+              placeholder={t("粘贴 SC1-... 同步口令或配对链接")}
+            />
+            <button
+              type="button"
+              className="btn sm"
+              disabled={!joinInput.trim() || busy || working != null}
+              onClick={() => void handleJoin()}
+            >
+              {working === "join" ? <Loader2 size={13} className="spin" /> : null} {t("加入并同步")}
+            </button>
+          </div>
+        </div>
+        <SyncSummaryLine summary={lastSummary} />
+      </div>
+    );
+  }
+
+  return (
+    <div className="provider-form">
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={sync.cloudEnabled}
+          onChange={async (e) => {
+            const checked = e.target.checked;
+            await onPatch({ cloudEnabled: checked });
+            if (checked) onSync();
+          }}
+        />
+        {t("开启端到端加密云同步")}
+      </label>
+      {info && (
+        <div className="sync-cloud-pair">
+          <div className="sync-qr-wrap">
+            <QrMatrix value={info.qrUri} />
+            <span className="small muted">{t("手机扫码加入")}</span>
+          </div>
+          <div className="sync-code-box">
+            <p className="small">{t("同步口令（相当于你的加密同步密码）")}</p>
+            <code className="sync-code-val num">{showCode ? info.syncCode : maskSyncCode(info.syncCode)}</code>
+            <div className="row-actions">
+              <Tooltip label={showCode ? t("隐藏完整口令") : t("显示完整口令")}>
+                <button type="button" className="btn sm ghost" onClick={() => setShowCode((v) => !v)}>
+                  {showCode ? <EyeOff size={13} /> : <Eye size={13} />} {showCode ? t("隐藏") : t("显示")}
+                </button>
+              </Tooltip>
+              <button type="button" className="btn sm" onClick={() => void copyCode()}>
+                {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? t("已复制") : t("复制口令")}
+              </button>
+            </div>
+            <p className="muted small">{t("可在 Windows、Mac 或手机端扫码或粘贴此口令互通；丢失后无法找回旧云端密文，请妥善保存。")}</p>
+          </div>
+        </div>
+      )}
+      <SyncSummaryLine summary={lastSummary} />
+      <div className="row-actions">
+        <button
+          type="button"
+          className="btn sm primary"
+          disabled={busy || working != null}
+          onClick={onSync}
+        >
+          {busy ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />} {t("立即同步")}
+        </button>
+        <button
+          type="button"
+          className="btn sm ghost"
+          disabled={busy || working != null}
+          onClick={() => void handleLeave(false)}
+        >
+          {t("退出此设备")}
+        </button>
+        <button
+          type="button"
+          className="btn sm ghost"
+          disabled={busy || working != null}
+          onClick={() => void handleLeave(true)}
+        >
+          <Trash2 size={13} /> {t("清空云端数据")}
+        </button>
       </div>
     </div>
   );

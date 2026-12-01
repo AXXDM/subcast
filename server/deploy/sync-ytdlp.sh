@@ -5,7 +5,7 @@
 # Cron: 17 */6 * * * root /opt/qiaomu-apps/subcast-api/deploy/sync-ytdlp.sh >> /var/log/subcast-ytdlp.log 2>&1
 set -euo pipefail
 DEST=${DEST:-/www/wwwroot/subcast-tools/yt-dlp}
-FILES=(yt-dlp_macos yt-dlp.exe yt-dlp_linux yt-dlp_linux_aarch64)
+FILES=(yt-dlp_macos yt-dlp_macos.zip yt-dlp.exe yt-dlp_linux yt-dlp_linux_aarch64)
 mkdir -p "$DEST"
 tag=$(curl -fsSL -H "Accept: application/vnd.github+json" https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')
 [ -n "$tag" ] || { echo "no tag"; exit 1; }

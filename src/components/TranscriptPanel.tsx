@@ -14,14 +14,16 @@ import { SubtitleExport } from "./SubtitleExport";
 import type { EpisodeContext } from "../lib/ai";
 import { CassetteArt, FlatLineArt, NightNote, TrayArt, WaveToTextArt } from "./Illustrations";
 import { bytes } from "../lib/offline";
-import { api, errorText, rawErrorText, type Episode, type ModelInfo, type Segment } from "../lib/api";
+import { api, browserLocked, errorText, isBotCheck, needsBrowserAccess, rawErrorText, signInExpired, type Episode, type ModelInfo, type Segment } from "../lib/api";
 import { clock, sizeMb } from "../lib/format";
 import { generateTranscript, llmReady, loadTranscript, loadTranslation, needsTranslation, retranslateLine, stopTranslation, switchYoutubeTrack, translateEpisode, useJobs, type AsrJob } from "../lib/jobs";
 import { untranslatedIndices } from "../lib/translationCheck";
 import { providerFor, useStore } from "../store";
 import { useClipTools } from "../lib/clipTools";
 import { ASR_SERVICES, CLOUD_ASR_MAIN, subtitleModeFor, subtitleModePatch, type Settings } from "../lib/settings";
-import { lang, t, tk, tr, useLang } from "../lib/i18n";
+import { IS_MAC, lang, t, tk, tr, useLang } from "../lib/i18n";
+import { BrowserAccess, browserName } from "./BrowserAccess";
+import { useYouTubeSignIn } from "./YouTubeAccount";
 import { looksEnglish } from "../lib/dict";
 import { EpisodeWords, LearnText, LearnTip, WordCard, useLearnMarks, type CardTarget, type LearnMarks } from "./Learn";
 import { ShadowBar, useShadowing } from "./Shadowing";
@@ -1347,6 +1349,10 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
   const { models, refresh } = useModels();
   const { downloading, start, cancel } = useModelDownload(refresh);
   const [picker, setPicker] = useState<{ mode: "pick" | "switch" | "error"; anchor: HTMLElement } | null>(null);
+  const [ytBrowser, setYtBrowser] = useState(settings.ytCookiesBrowser || (IS_MAC ? "chrome" : "firefox"));
+  useEffect(() => {
+    if (settings.ytCookiesBrowser) setYtBrowser(settings.ytCookiesBrowser);
+  }, [settings.ytCookiesBrowser]);
   const model = models.find((m) => m.id === settings.asrModel) ?? models[0];
   const cloud = settings.asrEngine !== "local" ? settings.cloudAsr[settings.asrEngine] : undefined;
   const [cloudKey, setCloudKey] = useState<boolean | null>(null);
@@ -1372,6 +1378,14 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
   const rerun = () => {
     retry();
     void generate();
+  };
+  const ytSignIn = useYouTubeSignIn(() => {
+    if (useJobs.getState().asr[ep.id]?.stage === "error") rerun();
+    else void loadTranscript(ep);
+  });
+  const retryWithBrowser = async () => {
+    await saveSettings({ ytCookiesBrowser: ytBrowser });
+    rerun();
   };
   // Once a way of transcribing is ready (local model downloaded, or a cloud service the listener chose with its
   // key), pressing play on an episode that has no subtitles anywhere (cache, publisher, shared library: all
@@ -1434,7 +1448,50 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
   }
   if (asr && asr.stage !== "done") {
     if (asr.stage === "error") {
-      const msg = asr.message ? tr(asr.message) : "";
+      const rawMsg = asr.message ?? "";
+      if (needsBrowserAccess(rawMsg)) {
+        const b = settings.ytCookiesBrowser || (IS_MAC ? "chrome" : "firefox");
+        return (
+          <GenCard icon={<CassetteArt mode="tangled" />} title={t("需要允许读取浏览器登录")} note={t("授予权限后会自动继续生成字幕。")}>
+            <BrowserAccess browser={b} onRetry={rerun} />
+          </GenCard>
+        );
+      }
+      if (isBotCheck(rawMsg)) {
+        const lockedErr = browserLocked(rawMsg);
+        const expiredErr = signInExpired(rawMsg);
+        const browserLabel = browserName(ytBrowser);
+        const note = lockedErr
+          ? t("{name} 加密了登录信息无法读取。在 SubCast 里登录一次 YouTube 即可继续生成字幕，以后不用再借用浏览器。", { name: browserLabel })
+          : expiredErr
+            ? t("之前在 SubCast 里登录的 YouTube 已失效，重新登录一次即可自动继续生成字幕。")
+            : t("这与识别模型无关，是 YouTube 拦截了当前网络的音频下载。在 SubCast 里登录一次 YouTube 后会自动继续生成字幕，也可以切换代理节点再试。");
+        return (
+          <GenCard icon={<CassetteArt mode="tangled" />} title={t("YouTube 要求验证「不是机器人」")} note={note}>
+            <div className="asr-error-actions">
+              <button className="btn primary asr-cta" disabled={ytSignIn.waiting} onClick={() => void ytSignIn.start()}>
+                {ytSignIn.waiting ? t("在弹出的窗口里登录…") : t("登录 YouTube 并重新生成")}
+              </button>
+              <button type="button" className="asr-btn-switch" onClick={rerun}>
+                <span>{t("重新识别")}</span>
+              </button>
+            </div>
+            {!lockedErr && (
+              <div className="asr-bot-fallback">
+                <span>{t("或借用浏览器登录：")}</span>
+                <select value={ytBrowser} onChange={(e) => setYtBrowser(e.target.value)} aria-label={t("浏览器")}>
+                  {(IS_MAC ? ["chrome", "safari", "edge", "firefox", "brave"] : ["firefox", "chrome", "edge", "brave"]).map((b) => (
+                    <option key={b} value={b}>{browserName(b)}</option>
+                  ))}
+                </select>
+                <button type="button" className="btn ghost sm" onClick={() => void retryWithBrowser()}>{t("重试")}</button>
+              </div>
+            )}
+            <button type="button" className="link-btn gen-more" onClick={() => useStore.getState().openSettings("network")}>{t("网络诊断")}</button>
+          </GenCard>
+        );
+      }
+      const msg = rawMsg ? tr(rawMsg) : "";
       const isKeyErr = /API Key|密钥|401|未配置|权限/i.test(msg);
       return (
         <>
@@ -1491,9 +1548,16 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
           : t("用本机模型生成，音频只在这台电脑上处理。生成后自动翻译成中文。")}
       >
         {official === "error" && officialError && (
-          <Tooltip label={tr(officialError)} side="top">
-            <div className="asr-error-box">{t("节目自带的字幕没读到：{error}", { error: plainError(tr(officialError)) })}</div>
-          </Tooltip>
+          <>
+            <Tooltip label={tr(officialError)} side="top">
+              <div className="asr-error-box">{t("节目自带的字幕没读到：{error}", { error: plainError(tr(officialError)) })}</div>
+            </Tooltip>
+            {isBotCheck(officialError) && (
+              <button type="button" className="link-btn gen-alt" disabled={ytSignIn.waiting} onClick={() => void ytSignIn.start()}>
+                {ytSignIn.waiting ? t("在弹出的窗口里登录…") : t("登录 YouTube 并重试")}
+              </button>
+            )}
+          </>
         )}
         <button type="button" className="asr-engine-chip" aria-haspopup="menu" aria-expanded={picker?.mode === "pick"} onClick={(e) => togglePicker(e.currentTarget, "pick")}>
           <span className="asr-engine-chip-label">{t("识别引擎")}</span>

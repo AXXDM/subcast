@@ -30,7 +30,7 @@ fn ours(domain: &str) -> bool {
 /// web view answers: call off the main thread and off the async workers (spawn_blocking).
 fn cookies() -> Vec<tauri::webview::Cookie<'static>> {
     let Some(app) = APP.get() else { return vec![] };
-    let Some(w) = app.get_webview_window(LABEL).or_else(|| app.get_webview_window("main")) else { return vec![] };
+    let Some(w) = app.get_webview_window("main").or_else(|| app.get_webview_window(LABEL)) else { return vec![] };
     w.cookies().unwrap_or_default().into_iter().filter(|c| c.domain().is_some_and(ours)).collect()
 }
 
@@ -91,6 +91,7 @@ pub fn open(app: &AppHandle) -> Result<()> {
         .user_agent(AGENT);
     // Same proxy as the main window: WebView2 won't open a second window with other browser arguments.
     if let Some(p) = crate::webview_proxy() { builder = builder.proxy_url(p); }
+    let handle_close = app.clone();
     builder
         .on_page_load(move |w, p| {
             if !matches!(p.event(), tauri::webview::PageLoadEvent::Finished) { return; }
@@ -106,9 +107,16 @@ pub fn open(app: &AppHandle) -> Result<()> {
         })
         .build()
         .map_err(|e| anyhow!("没能打开登录窗口：{e}"))?; // i18n-ignore (the interface shows its own text)
-    // Windows and Linux put the app's menu bar (File, Edit, Window, Help) on every window; a sign-in page has no use for it.
-    #[cfg(not(target_os = "macos"))]
-    { if let Some(w) = app.get_webview_window(LABEL) { let _ = w.remove_menu(); } }
+    if let Some(w) = app.get_webview_window(LABEL) {
+        w.on_window_event(move |ev| {
+            if matches!(ev, tauri::WindowEvent::Destroyed) {
+                let _ = handle_close.emit("youtube-sign-in-closed", true);
+            }
+        });
+        // Windows and Linux put the app's menu bar (File, Edit, Window, Help) on every window; a sign-in page has no use for it.
+        #[cfg(not(target_os = "macos"))]
+        let _ = w.remove_menu();
+    }
     Ok(())
 }
 

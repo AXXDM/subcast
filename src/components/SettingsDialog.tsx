@@ -3,7 +3,7 @@ import { sizeMb } from "../lib/format";
 import { ask } from "../lib/confirm";
 import { useShallow } from "zustand/react/shallow";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { BookOpen, Check, ChevronDown, Cloud, Cpu, ExternalLink, FolderOpen, Github, History, Loader2, MessageCircle, Play, RefreshCw, Terminal, Trash2, Volume2, Wrench, X, Captions, HardDrive, Info, Keyboard, SlidersHorizontal, Sparkles, GraduationCap, type LucideIcon } from "lucide-react";
+import { BookOpen, Check, ChevronDown, Cloud, Cpu, ExternalLink, FolderOpen, Github, History, Loader2, MessageCircle, Mic, Play, RefreshCw, Terminal, Trash2, Volume2, Wrench, X, Captions, HardDrive, Info, Keyboard, SlidersHorizontal, Sparkles, GraduationCap, type LucideIcon } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import { ASR_SERVICES, CLOUD_ASR_MAIN, type ThemeSetting } from "../lib/settings";
 import { stopSpeaking } from "../lib/tts";
@@ -161,9 +161,9 @@ function SettingRow({ title, note, control, disabled }: { title: string; note?: 
 /** Settings, a page of its own (it was a dialog): room for categorized sections, and the player stays usable. */
 export function SettingsView() {
   const { settings, saveSettings, set, notify, settingsSection, settingsNonce } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings, set: s.set, notify: s.notify, settingsSection: s.settingsSection, settingsNonce: s.settingsNonce })));
-  type Section = "subtitles" | "ai" | "tts" | "learn" | "general" | "sync" | "advanced" | "about";
+  type Section = "subtitles" | "asr" | "ai" | "tts" | "learn" | "general" | "sync" | "advanced" | "about";
   // Old section names (links from elsewhere in the app) land in their new home.
-  const LEGACY: Record<string, Section> = { overview: "subtitles", reading: "subtitles", asr: "subtitles", model: "ai", tts: "tts", learn: "learn", general: "general", shortcuts: "general", storage: "general", sync: "sync", network: "advanced", agents: "advanced", advanced: "advanced", about: "about", subtitles: "subtitles", ai: "ai" };
+  const LEGACY: Record<string, Section> = { overview: "subtitles", reading: "subtitles", asr: "asr", model: "ai", tts: "tts", learn: "learn", general: "general", shortcuts: "general", storage: "general", sync: "sync", network: "advanced", agents: "advanced", advanced: "advanced", about: "about", subtitles: "subtitles", ai: "ai" };
   const [section, setSection] = useState<Section>(LEGACY[settingsSection ?? "subtitles"] ?? "subtitles");
   // Asked for a section while the page is already open (a "去设置" link): go there.
   useEffect(() => {
@@ -199,6 +199,7 @@ export function SettingsView() {
   const bodyRef = useRef<HTMLDivElement>(null);
   const NAV: [Section, string, LucideIcon, boolean?][] = [
     ["subtitles", tk("字幕"), Captions],
+    ["asr", tk("语音识别"), Mic],
     ["ai", tk("AI"), Sparkles],
     ["tts", tk("朗读"), Volume2],
     ["learn", tk("学英语"), GraduationCap],
@@ -242,45 +243,43 @@ export function SettingsView() {
           ))}
         </nav>
         <div className="settings-body" ref={bodyRef}>
-          {section === "subtitles" && (
-            <>
-              <ReadingSettings />
-              <section className="setup-block">
-                <p className="setup-title">{t("如果没有字幕时")}</p>
-                <p className="muted small">{t("先查节目自带的和别人分享的字幕，都没有时才听写。")}</p>
-                <div className="engine-switch">
-                  <button className={`engine ${settings.asrEngine === "local" ? "on" : ""}`} onClick={() => saveSettings({ asrEngine: "local" })}>
-                    <Cpu size={18} /><div><p>{t("本机模型")}</p><p className="muted small">{t("免费，音频不出本机")}</p></div>
-                  </button>
-                  <button className={`engine ${settings.asrEngine !== "local" ? "on" : ""}`} onClick={() => saveSettings({ asrEngine: settings.asrEngine !== "local" ? settings.asrEngine : "doubao" })}>
-                    <Cloud size={18} /><div><p>{t("云端服务")}</p><p className="muted small">{t("更快，需要 Key，按量付费")}</p></div>
-                  </button>
-                </div>
-                {settings.asrEngine === "local" ? (
-                  <>
-                    <div className="model-list">{models.filter((m) => m.id === "qwen3-asr").map(modelRow)}</div>
-                    {elsewhere.length > 0 && !models.find((m) => m.id === "qwen3-asr")?.installed && (
-                      <p className="model-elsewhere small">{t("在 {where} 里找到了 Qwen3-ASR，但它是 {format} 格式，SubCast 的识别程序只能用 GGUF 格式，没法直接共用。下载上面的 Qwen3-ASR（约 960 MB）只需一次。", { where: [...new Set(elsewhere.map((e) => tr(e.app)))].join("、"), format: [...new Set(elsewhere.map((e) => tr(e.format)))].join(" / ") })}</p>
-                    )}
-                    <button className="adv-toggle" aria-expanded={moreLocal} onClick={() => setMoreLocal(!moreLocal)}><ChevronDown size={12} className={moreLocal ? "flip" : ""} /> {t("其他模型")}</button>
-                    {moreLocal && (
-                      <>
-                        <div className="model-list">{models.filter((m) => m.id !== "qwen3-asr").map(modelRow)}</div>
-                        <button className="link-btn small" onClick={async () => { await api.rescanModels(); void refresh(); notify(t("已重新查找本机的识别模型")); }}><RefreshCw size={12} /> {t("重新查找本机已有的模型")}</button>
-                      </>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <div className="provider-tabs">
-                      {ASR_SERVICES.filter((a) => moreCloud || CLOUD_ASR_MAIN.includes(a.id) || settings.asrEngine === a.id).map((a) => <button key={a.id} className={`chip ${settings.asrEngine === a.id ? "on" : ""}`} onClick={() => saveSettings({ asrEngine: a.id })}>{t(a.name)}</button>)}
-                      {!moreCloud && <button className="chip" onClick={() => setMoreCloud(true)}>{t("更多")}</button>}
-                    </div>
-                    {settings.cloudAsr[settings.asrEngine] && <CloudAsrEditor key={settings.asrEngine} a={settings.cloudAsr[settings.asrEngine]} onChange={(na) => saveSettings({ cloudAsr: { ...settings.cloudAsr, [na.id]: na } }, true)} />}
-                  </>
-                )}
-              </section>
-            </>
+          {section === "subtitles" && <ReadingSettings />}
+          {section === "asr" && (
+            <section className="setup-block">
+              <p className="setup-title">{t("语音识别")}</p>
+              <p className="muted small">{t("本机模型用于没有字幕时听写、音频时间轴对齐和跟读打分；云端服务更快，仅用于听写字幕。")}</p>
+              <div className="engine-switch">
+                <button className={`engine ${settings.asrEngine === "local" ? "on" : ""}`} onClick={() => saveSettings({ asrEngine: "local" })}>
+                  <Cpu size={18} /><div><p>{t("本机模型")}</p><p className="muted small">{t("免费，音频不出本机")}</p></div>
+                </button>
+                <button className={`engine ${settings.asrEngine !== "local" ? "on" : ""}`} onClick={() => saveSettings({ asrEngine: settings.asrEngine !== "local" ? settings.asrEngine : "deepseek" })}>
+                  <Cloud size={18} /><div><p>{t("云端服务")}</p><p className="muted small">{t("更快，需要 Key，按量付费")}</p></div>
+                </button>
+              </div>
+              {settings.asrEngine === "local" ? (
+                <>
+                  <div className="model-list">{models.filter((m) => m.id === "qwen3-asr").map(modelRow)}</div>
+                  {elsewhere.length > 0 && !models.find((m) => m.id === "qwen3-asr")?.installed && (
+                    <p className="model-elsewhere small">{t("在 {where} 里找到了 Qwen3-ASR，但它是 {format} 格式，SubCast 的识别程序只能用 GGUF 格式，没法直接共用。下载上面的 Qwen3-ASR（约 960 MB）只需一次。", { where: [...new Set(elsewhere.map((e) => tr(e.app)))].join("、"), format: [...new Set(elsewhere.map((e) => tr(e.format)))].join(" / ") })}</p>
+                  )}
+                  <button className="adv-toggle" aria-expanded={moreLocal} onClick={() => setMoreLocal(!moreLocal)}><ChevronDown size={12} className={moreLocal ? "flip" : ""} /> {t("其他模型")}</button>
+                  {moreLocal && (
+                    <>
+                      <div className="model-list">{models.filter((m) => m.id !== "qwen3-asr").map(modelRow)}</div>
+                      <button className="link-btn small" onClick={async () => { await api.rescanModels(); void refresh(); notify(t("已重新查找本机的识别模型")); }}><RefreshCw size={12} /> {t("重新查找本机已有的模型")}</button>
+                    </>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="provider-tabs">
+                    {ASR_SERVICES.filter((a) => moreCloud || CLOUD_ASR_MAIN.includes(a.id) || settings.asrEngine === a.id).map((a) => <button key={a.id} className={`chip ${settings.asrEngine === a.id ? "on" : ""}`} onClick={() => saveSettings({ asrEngine: a.id })}>{t(a.name)}</button>)}
+                    {!moreCloud && <button className="chip" onClick={() => setMoreCloud(true)}>{t("更多")}</button>}
+                  </div>
+                  {settings.cloudAsr[settings.asrEngine] && <CloudAsrEditor key={settings.asrEngine} a={settings.cloudAsr[settings.asrEngine]} onChange={(na) => saveSettings({ cloudAsr: { ...settings.cloudAsr, [na.id]: na } }, true)} />}
+                </>
+              )}
+            </section>
           )}
           {section === "ai" && <ModelSettings ProviderEditor={ProviderEditor} />}
           {section === "tts" && <TtsSettings />}
@@ -372,7 +371,7 @@ export function SettingsView() {
                     <StorageTotal rev={storageRev} />
                     <ChevronDown size={14} className={showStorage ? "flip" : ""} />
                   </button>
-                  {showStorage && <div className="sg-fold-body"><Storage onAsr={() => setSection("subtitles")} onTts={() => setSection("tts")} onChanged={() => setStorageRev((n) => n + 1)} /></div>}
+                  {showStorage && <div className="sg-fold-body"><Storage onAsr={() => setSection("asr")} onTts={() => setSection("tts")} onChanged={() => setStorageRev((n) => n + 1)} /></div>}
                 </div>
               </section>
             </>
@@ -422,10 +421,11 @@ export function SettingsView() {
                   <div className="ls-row sg-block-row"><YouTubeAccount /></div>
                   <SettingRow
                     title={t("YouTube 要求验证时")}
+                    note={!IS_MAC ? t("Windows 上 Chrome / Edge 启用了 v20 Cookie 加密无法外部读取；建议优先使用「登录 YouTube」、Firefox，或切换非机房代理节点。") : undefined}
                     control={
                       <select className="sg-select sg-select-wide" aria-label={t("YouTube 要求验证时")} value={settings.ytCookiesBrowser ?? ""} onChange={(e) => void saveSettings({ ytCookiesBrowser: e.target.value })}>
                         <option value="">{t("用 SubCast 里登录的账号，没登录就问我")}</option>
-                        {(IS_MAC ? ["chrome", "safari", "edge", "firefox", "brave"] : ["chrome", "edge", "firefox", "brave"]).map((b) => <option key={b} value={b}>{t("借用 {name} 的 YouTube 登录", { name: b[0].toUpperCase() + b.slice(1) })}</option>)}
+                        {(IS_MAC ? ["chrome", "safari", "edge", "firefox", "brave"] : ["firefox", "chrome", "edge", "brave"]).map((b) => <option key={b} value={b}>{t("借用 {name} 的 YouTube 登录", { name: b[0].toUpperCase() + b.slice(1) })}</option>)}
                       </select>
                     }
                   />

@@ -132,8 +132,9 @@ pub fn defaults_json() -> Value {
     m.insert("providers".into(), Value::Object(providers));
     m.insert("cloudAsr".into(), Value::Object(cloud_asr));
     m.insert("ttsServices".into(), Value::Object(tts_services));
-    let kvs: [(&str, Value); 39] = [
+    let kvs: [(&str, Value); 42] = [
         ("chatProvider", "deepseek".into()),
+        ("guideProvider", "".into()),
         ("translateProvider", "deepseek".into()),
         ("translateMode", "auto".into()),
         ("onboarded", false.into()),
@@ -152,6 +153,8 @@ pub fn defaults_json() -> Value {
         ("ttsVoice", "zh_female_vv_uranus_bigtts".into()),
         ("ttsResource", "seed-tts-2.0".into()),
         ("chatModel", "".into()),
+        ("guideModel", "".into()),
+        ("translateModel", "".into()),
         ("chatPrompt", "".into()),
         ("chatPromptOn", true.into()),
         ("quickPrompts", Value::Null),
@@ -357,13 +360,38 @@ pub fn resolve_chat_provider(ctx: &CoreCtx, id_override: Option<&str>, model_ove
         .ok_or_else(|| anyhow!("请先在设置里连接 AI 模型"))
 }
 
+pub fn resolve_guide_provider(ctx: &CoreCtx, id_override: Option<&str>, model_override: Option<&str>) -> Result<ResolvedProvider> {
+    let s = load_effective(ctx)?;
+    let guide_p = s["guideProvider"].as_str().filter(|x| !x.is_empty());
+    let id = id_override
+        .filter(|x| !x.is_empty())
+        .or(guide_p)
+        .or_else(|| s["chatProvider"].as_str())
+        .unwrap_or("deepseek");
+    let guide_model = if id_override.is_none() {
+        model_override
+            .filter(|x| !x.is_empty())
+            .or_else(|| s["guideModel"].as_str().filter(|x| !x.is_empty()))
+            .or_else(|| if guide_p.is_none() { s["chatModel"].as_str().filter(|x| !x.is_empty()) } else { None })
+    } else {
+        model_override
+    };
+    resolve_id_from_settings(&s, id, guide_model)
+        .ok_or_else(|| anyhow!("请先在设置里连接 AI 模型"))
+}
+
 pub fn resolve_translate_provider(ctx: &CoreCtx, id_override: Option<&str>, model_override: Option<&str>) -> Option<ResolvedProvider> {
     let s = load_effective(ctx).ok()?;
     let id = id_override
         .filter(|x| !x.is_empty())
         .or_else(|| s["translateProvider"].as_str())
         .unwrap_or("deepseek");
-    resolve_id_from_settings(&s, id, model_override)
+    let tr_model = if id_override.is_none() {
+        model_override.filter(|x| !x.is_empty()).or_else(|| s["translateModel"].as_str().filter(|x| !x.is_empty()))
+    } else {
+        model_override
+    };
+    resolve_id_from_settings(&s, id, tr_model)
 }
 
 pub fn resolve_cloud_asr(ctx: &CoreCtx, engine_id: Option<&str>, model_override: Option<&str>) -> Result<Option<cloud::CloudAsr>> {

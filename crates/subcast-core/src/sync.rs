@@ -9,8 +9,9 @@ use anyhow::{anyhow, Result};
 use once_cell::sync::Lazy;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
@@ -18,6 +19,11 @@ use tokio::sync::Mutex as AsyncMutex;
 pub const SYNC_FILE_NAME: &str = "subcast-sync.json";
 pub const SYNC_SCHEMA_VERSION: u32 = 2;
 pub const WEBDAV_KEY_ACCOUNT: &str = "sync.webdav";
+pub const CLOUD_KEY_ACCOUNT: &str = "sync.cloud";
+pub const DEFAULT_CLOUD_SYNC_URL: &str = "https://subcast.qiaomu.ai";
+const CLOUD_WIRE_VERSION: u8 = 1;
+const SYNC_KEY_LEN: usize = 20;
+const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const TOMBSTONE_TTL_MS: i64 = 90 * 24 * 3600 * 1000;
 const MAX_SYNC_EPISODES: usize = 5000;
 
@@ -26,6 +32,10 @@ static SYNC_LOCK: Lazy<AsyncMutex<()>> = Lazy::new(|| AsyncMutex::new(()));
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncConfig {
+    #[serde(default)]
+    pub cloud_enabled: bool,
+    #[serde(default)]
+    pub cloud_url: String,
     #[serde(default)]
     pub icloud_enabled: bool,
     #[serde(default)]
@@ -166,9 +176,21 @@ pub struct BackendSyncSummary {
     pub error: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudPairingInfo {
+    pub sync_code: String,
+    pub qr_uri: String,
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_url: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 struct StoredSyncStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud: Option<BackendSyncSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     icloud: Option<BackendSyncSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,6 +201,10 @@ struct StoredSyncStatus {
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatus {
     pub icloud: ICloudStatus,
+    #[serde(default)]
+    pub cloud_paired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cloud: Option<BackendSyncSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_icloud: Option<BackendSyncSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -915,9 +941,337 @@ async fn write_webdav_snapshot(
     webdav_put_atomic(&file_url, &tmp_url, user, pass, body).await
 }
 
+// ---- Zero-registration E2EE Cloud Sync transport ----------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct CloudKeys {
+    space_id: String,
+    auth_token: String,
+    enc_key: [u8; 32],
+}
+
+pub fn encode_sync_code(raw: &[u8; SYNC_KEY_LEN]) -> String {
+    let mut chars = String::with_capacity(32);
+    let mut buffer: u32 = 0;
+    let mut bits_left: u8 = 0;
+    for &byte in raw {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits_left += 8;
+        while bits_left >= 5 {
+            bits_left -= 5;
+            let idx = ((buffer >> bits_left) & 0x1f) as usize;
+            chars.push(BASE32_ALPHABET[idx] as char);
+        }
+    }
+    if bits_left > 0 {
+        let idx = ((buffer << (5 - bits_left)) & 0x1f) as usize;
+        chars.push(BASE32_ALPHABET[idx] as char);
+    }
+    let mut out = String::from("SC1");
+    for chunk in chars.as_bytes().chunks(4) {
+        out.push('-');
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+    }
+    out
+}
+
+pub fn decode_sync_code(input: &str) -> Result<[u8; SYNC_KEY_LEN]> {
+    let cleaned: String = input
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .collect();
+    let payload = cleaned.strip_prefix("SC1").unwrap_or(&cleaned);
+    if payload.len() != 32 {
+        return Err(anyhow!("同步口令格式无效，请检查后重试"));
+    }
+    let mut out = [0u8; SYNC_KEY_LEN];
+    let mut out_idx = 0usize;
+    let mut buffer: u32 = 0;
+    let mut bits_left: u8 = 0;
+    for b in payload.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'2'..=b'7' => 26 + (b - b'2'),
+            _ => return Err(anyhow!("同步口令包含无效字符，请检查后重试")),
+        };
+        buffer = (buffer << 5) | u32::from(val);
+        bits_left += 5;
+        if bits_left >= 8 {
+            bits_left -= 8;
+            if out_idx < SYNC_KEY_LEN {
+                out[out_idx] = ((buffer >> bits_left) & 0xff) as u8;
+                out_idx += 1;
+            }
+        }
+    }
+    if out_idx != SYNC_KEY_LEN || bits_left != 0 {
+        return Err(anyhow!("同步口令长度无效"));
+    }
+    Ok(out)
+}
+
+pub fn parse_pairing_input(input: &str) -> Result<([u8; SYNC_KEY_LEN], Option<String>)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("请输入同步口令或扫描配对二维码"));
+    }
+    if let Ok(url) = reqwest::Url::parse(trimmed) {
+        if url.scheme().eq_ignore_ascii_case("subcast") {
+            let mut key_param: Option<String> = None;
+            let mut url_param: Option<String> = None;
+            for (k, v) in url.query_pairs() {
+                if k == "k" && !v.trim().is_empty() {
+                    key_param = Some(v.into_owned());
+                } else if k == "u" && !v.trim().is_empty() {
+                    let u = v.trim().trim_end_matches('/').to_string();
+                    if u.starts_with("http://") || u.starts_with("https://") {
+                        url_param = Some(u);
+                    }
+                }
+            }
+            let code = key_param.ok_or_else(|| anyhow!("配对链接里缺少同步口令"))?;
+            return Ok((decode_sync_code(&code)?, url_param));
+        }
+    }
+    Ok((decode_sync_code(trimmed)?, None))
+}
+
+fn derive_cloud_keys(raw: &[u8; SYNC_KEY_LEN]) -> CloudKeys {
+    let mut h_space = Sha256::new();
+    h_space.update(b"subcast:sync:v1:space:");
+    h_space.update(raw);
+    let space_hex = hex::encode(h_space.finalize());
+
+    let mut h_auth = Sha256::new();
+    h_auth.update(b"subcast:sync:v1:auth:");
+    h_auth.update(raw);
+    let auth_token = hex::encode(h_auth.finalize());
+
+    let mut h_enc = Sha256::new();
+    h_enc.update(b"subcast:sync:v1:enc:");
+    h_enc.update(raw);
+    let enc_digest = h_enc.finalize();
+    let mut enc_key = [0u8; 32];
+    enc_key.copy_from_slice(&enc_digest);
+
+    CloudKeys {
+        space_id: space_hex[..32].to_string(),
+        auth_token,
+        enc_key,
+    }
+}
+
+fn effective_cloud_base(cloud_url: &str) -> Result<String> {
+    let raw = cloud_url.trim().trim_end_matches('/');
+    if raw.is_empty() {
+        return Ok(DEFAULT_CLOUD_SYNC_URL.to_string());
+    }
+    if !(raw.starts_with("http://") || raw.starts_with("https://")) {
+        return Err(anyhow!("请填写有效的云同步服务器地址（以 https:// 开头）"));
+    }
+    Ok(raw.to_string())
+}
+
+fn make_pairing_info(raw: &[u8; SYNC_KEY_LEN], cloud_url: &str) -> CloudPairingInfo {
+    let sync_code = encode_sync_code(raw);
+    let keys = derive_cloud_keys(raw);
+    let custom_url = {
+        let trimmed = cloud_url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() && trimmed != DEFAULT_CLOUD_SYNC_URL {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    };
+    let mut qr_uri = format!("subcast://sync?k={}", urlencoding::encode(&sync_code));
+    if let Some(ref u) = custom_url {
+        qr_uri.push_str("&u=");
+        qr_uri.push_str(&urlencoding::encode(u));
+    }
+    CloudPairingInfo {
+        sync_code,
+        qr_uri,
+        space_id: keys.space_id,
+        cloud_url: custom_url,
+    }
+}
+
+fn encrypt_cloud_blob(enc_key: &[u8; 32], aad: &[u8], plain_json: &[u8]) -> Result<Vec<u8>> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(plain_json)?;
+    let compressed = encoder.finish()?;
+
+    let mut nonce_bytes = [0u8; 12];
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
+        .map_err(|_| anyhow!("生成加密随机数失败"))?;
+
+    let unbound = UnboundKey::new(&AES_256_GCM, enc_key).map_err(|_| anyhow!("同步密钥初始化失败"))?;
+    let key = LessSafeKey::new(unbound);
+    let mut in_out = compressed;
+    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(aad), &mut in_out)
+        .map_err(|_| anyhow!("加密同步数据失败"))?;
+
+    let mut wire = Vec::with_capacity(1 + 12 + in_out.len());
+    wire.push(CLOUD_WIRE_VERSION);
+    wire.extend_from_slice(&nonce_bytes);
+    wire.extend_from_slice(&in_out);
+    Ok(wire)
+}
+
+fn decrypt_cloud_blob(enc_key: &[u8; 32], aad: &[u8], wire: &[u8]) -> Result<String> {
+    use flate2::read::GzDecoder;
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+
+    if wire.len() <= 1 + 12 + 16 || wire[0] != CLOUD_WIRE_VERSION {
+        return Err(anyhow!("云端同步数据版本不支持或已损坏"));
+    }
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(&wire[1..13]);
+    let mut buf = wire[13..].to_vec();
+
+    let unbound = UnboundKey::new(&AES_256_GCM, enc_key).map_err(|_| anyhow!("同步密钥初始化失败"))?;
+    let key = LessSafeKey::new(unbound);
+    let plain = key
+        .open_in_place(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(aad), &mut buf)
+        .map_err(|_| anyhow!("同步密钥不匹配或云端数据已损坏"))?;
+
+    let mut decoder = GzDecoder::new(&*plain);
+    let mut text = String::new();
+    decoder.read_to_string(&mut text).map_err(|_| anyhow!("云端同步数据解压失败"))?;
+    Ok(text)
+}
+
+pub fn cloud_create_space(cloud_url: &str) -> Result<CloudPairingInfo> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut raw = [0u8; SYNC_KEY_LEN];
+    SystemRandom::new()
+        .fill(&mut raw)
+        .map_err(|_| anyhow!("生成同步密钥失败"))?;
+    let info = make_pairing_info(&raw, cloud_url);
+    llm::set_key(CLOUD_KEY_ACCOUNT, &info.sync_code)?;
+    Ok(info)
+}
+
+pub fn cloud_join_space(input: &str, fallback_url: &str) -> Result<CloudPairingInfo> {
+    let (raw, extracted_url) = parse_pairing_input(input)?;
+    let chosen_url = extracted_url.as_deref().unwrap_or(fallback_url);
+    let info = make_pairing_info(&raw, chosen_url);
+    llm::set_key(CLOUD_KEY_ACCOUNT, &info.sync_code)?;
+    Ok(info)
+}
+
+pub fn cloud_pairing_info(cloud_url: &str) -> Result<Option<CloudPairingInfo>> {
+    let Some(saved) = llm::get_key(CLOUD_KEY_ACCOUNT) else {
+        return Ok(None);
+    };
+    let Ok(raw) = decode_sync_code(&saved) else {
+        return Ok(None);
+    };
+    Ok(Some(make_pairing_info(&raw, cloud_url)))
+}
+
+pub async fn cloud_leave_space(delete_remote: bool, cloud_url: &str) -> Result<()> {
+    if delete_remote {
+        if let Some(saved) = llm::get_key(CLOUD_KEY_ACCOUNT) {
+            if let Ok(raw) = decode_sync_code(&saved) {
+                let keys = derive_cloud_keys(&raw);
+                let base = effective_cloud_base(cloud_url)?;
+                let url = format!("{base}/api/v1/sync/{}", keys.space_id);
+                let res = send_retry(|| {
+                    net::client()
+                        .delete(&url)
+                        .bearer_auth(&keys.auth_token)
+                        .send()
+                })
+                .await?;
+                let code = res.status().as_u16();
+                if code != 404 && !res.status().is_success() {
+                    return Err(anyhow!("清空云端同步数据失败（HTTP {code}）"));
+                }
+            }
+        }
+    }
+    llm::set_key(CLOUD_KEY_ACCOUNT, "")?;
+    Ok(())
+}
+
+async fn cloud_get_bytes(url: &str, auth_token: &str) -> Result<Option<Vec<u8>>> {
+    let res = send_retry(|| net::client().get(url).bearer_auth(auth_token).send()).await?;
+    let code = res.status().as_u16();
+    if code == 404 {
+        return Ok(None);
+    }
+    if code == 401 || code == 403 {
+        return Err(anyhow!("云同步密钥无效或已失效"));
+    }
+    if !res.status().is_success() {
+        return Err(anyhow!("读取云端同步数据失败（HTTP {code}）"));
+    }
+    Ok(Some(res.bytes().await?.to_vec()))
+}
+
+async fn cloud_put_bytes(url: &str, auth_token: &str, body: Vec<u8>) -> Result<()> {
+    let res = send_retry(|| {
+        net::client()
+            .put(url)
+            .bearer_auth(auth_token)
+            .header("Content-Type", "application/octet-stream")
+            .body(body.clone())
+            .send()
+    })
+    .await?;
+    let code = res.status().as_u16();
+    if code == 401 || code == 403 {
+        return Err(anyhow!("云同步密钥无效或已失效"));
+    }
+    if code == 413 {
+        return Err(anyhow!("云同步空间已满，请清理部分内容或使用自托管服务"));
+    }
+    if !res.status().is_success() {
+        return Err(anyhow!("上传云端同步数据失败（HTTP {code}）"));
+    }
+    Ok(())
+}
+
+fn cloud_snapshot_aad(space_id: &str) -> Vec<u8> {
+    format!("subcast:sync:v1:{space_id}:snapshot").into_bytes()
+}
+
+fn cloud_episode_aad(space_id: &str, ep_id: &str) -> Vec<u8> {
+    format!("subcast:sync:v1:{space_id}:ep:{ep_id}").into_bytes()
+}
+
+async fn read_cloud_snapshot(base_url: &str, keys: &CloudKeys) -> Result<Option<SyncSnapshot>> {
+    let url = format!("{base_url}/api/v1/sync/{}/snapshot", keys.space_id);
+    let Some(wire) = cloud_get_bytes(&url, &keys.auth_token).await? else {
+        return Ok(None);
+    };
+    let text = decrypt_cloud_blob(&keys.enc_key, &cloud_snapshot_aad(&keys.space_id), &wire)?;
+    parse_snapshot(&text).map(Some)
+}
+
+async fn write_cloud_snapshot(base_url: &str, keys: &CloudKeys, snap: &SyncSnapshot) -> Result<()> {
+    let json = serde_json::to_vec(snap)?;
+    let wire = encrypt_cloud_blob(&keys.enc_key, &cloud_snapshot_aad(&keys.space_id), &json)?;
+    let url = format!("{base_url}/api/v1/sync/{}/snapshot", keys.space_id);
+    cloud_put_bytes(&url, &keys.auth_token, wire).await
+}
+
 // ---- Storage abstraction for two-tier bundle sync ---------------------------------------------------
 
 enum SyncStorage<'a> {
+    Cloud {
+        base_url: &'a str,
+        keys: &'a CloudKeys,
+    },
     ICloud {
         dir: &'a Path,
     },
@@ -933,6 +1287,17 @@ enum SyncStorage<'a> {
 impl SyncStorage<'_> {
     async fn read_episode(&self, ep_id: &str) -> Result<Option<EpisodeSyncBundle>> {
         let raw = match self {
+            SyncStorage::Cloud { base_url, keys } => {
+                let url = format!("{base_url}/api/v1/sync/{}/episodes/{ep_id}", keys.space_id);
+                match cloud_get_bytes(&url, &keys.auth_token).await? {
+                    Some(wire) => Some(decrypt_cloud_blob(
+                        &keys.enc_key,
+                        &cloud_episode_aad(&keys.space_id, ep_id),
+                        &wire,
+                    )?),
+                    None => None,
+                }
+            }
             SyncStorage::ICloud { dir } => read_icloud_file(dir, &format!("episodes/{ep_id}.json")).await?,
             SyncStorage::WebDav { base_dir_url, user, pass, .. } => {
                 let (_, file_url, _) = webdav_episode_urls(base_dir_url, ep_id);
@@ -945,9 +1310,19 @@ impl SyncStorage<'_> {
     }
 
     async fn write_episode(&mut self, bundle: &EpisodeSyncBundle) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(bundle)?;
         match self {
+            SyncStorage::Cloud { base_url, keys } => {
+                let bytes = serde_json::to_vec(bundle)?;
+                let wire = encrypt_cloud_blob(
+                    &keys.enc_key,
+                    &cloud_episode_aad(&keys.space_id, &bundle.episode_id),
+                    &bytes,
+                )?;
+                let url = format!("{base_url}/api/v1/sync/{}/episodes/{}", keys.space_id, bundle.episode_id);
+                cloud_put_bytes(&url, &keys.auth_token, wire).await
+            }
             SyncStorage::ICloud { dir } => {
+                let bytes = serde_json::to_vec_pretty(bundle)?;
                 write_icloud_file(dir, &format!("episodes/{}.json", bundle.episode_id), &bytes)
             }
             SyncStorage::WebDav {
@@ -957,6 +1332,7 @@ impl SyncStorage<'_> {
                 pass,
                 episodes_dir_ready,
             } => {
+                let bytes = serde_json::to_vec_pretty(bundle)?;
                 let (ep_dir, file_url, tmp_url) = webdav_episode_urls(base_dir_url, &bundle.episode_id);
                 if !*episodes_dir_ready {
                     let mut all_dirs = root_dirs.to_vec();
@@ -989,6 +1365,7 @@ fn load_stored_status(ctx: &CoreCtx) -> StoredSyncStatus {
 fn save_stored_summary(ctx: &CoreCtx, summary: &BackendSyncSummary) {
     let mut cur = load_stored_status(ctx);
     match summary.backend.as_str() {
+        "cloud" => cur.cloud = Some(summary.clone()),
         "icloud" => cur.icloud = Some(summary.clone()),
         "webdav" => cur.webdav = Some(summary.clone()),
         _ => {}
@@ -1003,8 +1380,13 @@ pub fn sync_status(ctx: &CoreCtx, custom_dir: Option<&str>) -> Result<SyncStatus
     let dir = custom_dir.or(Some(cfg.icloud_dir.as_str()));
     let icloud = icloud_status(dir);
     let stored = load_stored_status(ctx);
+    let cloud_paired = llm::get_key(CLOUD_KEY_ACCOUNT)
+        .and_then(|s| decode_sync_code(&s).ok())
+        .is_some();
     Ok(SyncStatus {
         icloud,
+        cloud_paired,
+        last_cloud: stored.cloud,
         last_icloud: stored.icloud,
         last_webdav: stored.webdav,
     })
@@ -1416,11 +1798,12 @@ async fn sync_episode_contents(
     Ok((merged_index, updated_content))
 }
 
-async fn run_backend(
+async fn run_backend_with_cloud_override(
     ctx: &CoreCtx,
     backend: &str,
     cfg: &SyncConfig,
     eff: &serde_json::Value,
+    cloud_code_override: Option<&str>,
 ) -> (BackendSyncSummary, bool, bool) {
     let (local, local_bundles) = match build_local_snapshot(ctx, eff, cfg.sync_progress, cfg.sync_content) {
         Ok(s) => s,
@@ -1448,6 +1831,64 @@ async fn run_backend(
 
     let res: Result<(BackendSyncSummary, bool, bool)> = async {
         match backend {
+            "cloud" => {
+                let code = cloud_code_override
+                    .map(str::to_string)
+                    .or_else(|| llm::get_key(CLOUD_KEY_ACCOUNT))
+                    .ok_or_else(|| anyhow!("请先创建或加入云同步空间"))?;
+                let raw = decode_sync_code(&code)?;
+                let keys = derive_cloud_keys(&raw);
+                let base_url = effective_cloud_base(&cfg.cloud_url)?;
+                let remote = read_cloud_snapshot(&base_url, &keys).await?;
+                let mut merged = merge_snapshots(
+                    &local,
+                    remote.as_ref(),
+                    cfg.sync_progress,
+                    cfg.sync_content,
+                    crate::now_ms(),
+                );
+                let (added, removed, eps, settings_changed, app_blobs_changed) =
+                    apply_merged_to_local(ctx, &local, &merged, cfg.sync_progress, cfg.sync_content).await?;
+                let updated_content = if cfg.sync_content {
+                    let mut storage = SyncStorage::Cloud {
+                        base_url: &base_url,
+                        keys: &keys,
+                    };
+                    let (idx, cnt) = sync_episode_contents(
+                        ctx,
+                        &mut storage,
+                        &local.content_index,
+                        &local_bundles,
+                        remote.as_ref().map(|r| &r.content_index),
+                    )
+                    .await?;
+                    merged.content_index = idx;
+                    cnt
+                } else {
+                    0
+                };
+                let needs_write = match remote.as_ref() {
+                    None => !local_is_empty,
+                    Some(r) => !snapshots_content_equal(r, &merged),
+                };
+                if needs_write {
+                    write_cloud_snapshot(&base_url, &keys, &merged).await?;
+                }
+                Ok((
+                    BackendSyncSummary {
+                        backend: "cloud".into(),
+                        synced_at: crate::now_ms(),
+                        added_shows: added,
+                        removed_shows: removed,
+                        updated_episodes: eps,
+                        updated_content,
+                        uploaded: needs_write,
+                        error: None,
+                    },
+                    settings_changed,
+                    app_blobs_changed || updated_content > 0,
+                ))
+            }
             "icloud" => {
                 let st = icloud_status(Some(cfg.icloud_dir.as_str()));
                 if !st.available || st.path.is_empty() {
@@ -1589,15 +2030,28 @@ async fn run_backend(
     }
 }
 
+async fn run_backend(
+    ctx: &CoreCtx,
+    backend: &str,
+    cfg: &SyncConfig,
+    eff: &serde_json::Value,
+) -> (BackendSyncSummary, bool, bool) {
+    run_backend_with_cloud_override(ctx, backend, cfg, eff, None).await
+}
+
 pub async fn sync_run(ctx: &CoreCtx, target: Option<&str>) -> Result<SyncReport> {
     let _guard = SYNC_LOCK.lock().await;
     let (cfg, eff) = read_config(ctx)?;
     let backends: Vec<&str> = match target {
+        Some("cloud") => vec!["cloud"],
         Some("icloud") => vec!["icloud"],
         Some("webdav") => vec!["webdav"],
         Some(_) => return Err(anyhow!("未知的同步方式")),
         None => {
             let mut list = Vec::new();
+            if cfg.cloud_enabled {
+                list.push("cloud");
+            }
             if cfg.icloud_enabled {
                 list.push("icloud");
             }
@@ -2007,6 +2461,195 @@ mod tests {
             "https://www.youtube.com/channel/UCLA_DiR1FfKNvjuUpBHmylQ"
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cloud_code_and_uri_roundtrip() {
+        let raw: [u8; SYNC_KEY_LEN] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32,
+            0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x55, 0xaa, 0x11, 0x99,
+        ];
+        let info = make_pairing_info(&raw, "");
+        assert!(info.sync_code.starts_with("SC1-"));
+        assert_eq!(decode_sync_code(&info.sync_code).unwrap(), raw);
+        let lower_no_dash = info.sync_code.to_lowercase().replace('-', "");
+        assert_eq!(decode_sync_code(&lower_no_dash).unwrap(), raw);
+
+        let (parsed_raw, parsed_url) = parse_pairing_input(&info.qr_uri).unwrap();
+        assert_eq!(parsed_raw, raw);
+        assert!(parsed_url.is_none());
+
+        let custom = make_pairing_info(&raw, "https://sync.example.com/");
+        assert!(custom.qr_uri.contains("u=https%3A%2F%2Fsync.example.com"));
+        let (parsed_raw2, parsed_url2) = parse_pairing_input(&custom.qr_uri).unwrap();
+        assert_eq!(parsed_raw2, raw);
+        assert_eq!(parsed_url2.as_deref(), Some("https://sync.example.com"));
+    }
+
+    #[test]
+    fn cloud_crypto_roundtrip_and_tamper_rejection() {
+        let raw = [7u8; SYNC_KEY_LEN];
+        let keys = derive_cloud_keys(&raw);
+        let aad = cloud_snapshot_aad(&keys.space_id);
+        let msg = r#"{"hello":"world","count":42}"#;
+        let wire = encrypt_cloud_blob(&keys.enc_key, &aad, msg.as_bytes()).unwrap();
+        assert_eq!(wire[0], CLOUD_WIRE_VERSION);
+        let plain = decrypt_cloud_blob(&keys.enc_key, &aad, &wire).unwrap();
+        assert_eq!(plain, msg);
+
+        // Wrong AAD (e.g. swapping snapshot vs episode ciphertext) must fail AEAD verification.
+        assert!(decrypt_cloud_blob(&keys.enc_key, &cloud_episode_aad(&keys.space_id, "ep1"), &wire).is_err());
+
+        // Tampered ciphertext byte must fail.
+        let mut bad = wire.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        assert!(decrypt_cloud_blob(&keys.enc_key, &aad, &bad).is_err());
+    }
+
+    #[tokio::test]
+    async fn cloud_sync_roundtrip_two_devices_mock_server() {
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let objects: Arc<StdMutex<HashMap<String, Vec<u8>>>> = Arc::new(StdMutex::new(HashMap::new()));
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let srv = Arc::new(server);
+        let srv_bg = srv.clone();
+        let objects_bg = objects.clone();
+        std::thread::spawn(move || {
+            for mut req in srv_bg.incoming_requests() {
+                let url = req.url().to_string();
+                let method = req.method().as_str().to_string();
+                let mut body = Vec::new();
+                let _ = req.as_reader().read_to_end(&mut body);
+                let mut map = objects_bg.lock().unwrap();
+                match (method.as_str(), url.as_str()) {
+                    ("PUT", path) => {
+                        map.insert(path.to_string(), body);
+                        let _ = req.respond(tiny_http::Response::from_string(r#"{"ok":true}"#).with_status_code(200));
+                    }
+                    ("GET", path) => {
+                        if let Some(bytes) = map.get(path) {
+                            let _ = req.respond(tiny_http::Response::from_data(bytes.clone()).with_status_code(200));
+                        } else {
+                            let _ = req.respond(tiny_http::Response::empty(404));
+                        }
+                    }
+                    _ => {
+                        let _ = req.respond(tiny_http::Response::empty(405));
+                    }
+                }
+            }
+        });
+
+        let raw = [0x42u8; SYNC_KEY_LEN];
+        let code = encode_sync_code(&raw);
+
+        let base = std::env::temp_dir().join(format!("subcast-cloud-sync-test-{}", uuid::Uuid::new_v4()));
+        let ctx_a = CoreCtx::open(Some(base.join("a"))).unwrap();
+        let ctx_b = CoreCtx::open(Some(base.join("b"))).unwrap();
+
+        let feed = "https://ex.com/cloud-test.xml";
+        let show_id = crate::short_hash(feed, 16);
+        let ep_id = crate::short_hash(&format!("{show_id}:guid-1"), 20);
+        {
+            let mut conn = ctx_a.db.lock();
+            db::upsert_show(
+                &conn,
+                &Show {
+                    id: show_id.clone(),
+                    kind: "podcast".into(),
+                    title: "Cloud Show".into(),
+                    feed_url: feed.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            db::upsert_episodes(
+                &mut conn,
+                &[Episode {
+                    id: ep_id.clone(),
+                    show_id: show_id.clone(),
+                    guid: "guid-1".into(),
+                    title: "Episode 1".into(),
+                    published: Some(1000),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+            db::set_progress(&conn, &ep_id, 321.0).unwrap();
+            db::set_blob(&conn, &ep_id, "summary", "Encrypted guide summary").unwrap();
+        }
+
+        let cfg = SyncConfig {
+            cloud_enabled: true,
+            cloud_url: base_url.clone(),
+            sync_progress: true,
+            sync_content: true,
+            ..Default::default()
+        };
+        let eff_a = serde_json::json!({});
+        let (sum_a, _, _) = run_backend_with_cloud_override(&ctx_a, "cloud", &cfg, &eff_a, Some(&code)).await;
+        assert!(sum_a.error.is_none(), "sum_a err: {:?}", sum_a.error);
+        assert!(sum_a.uploaded);
+
+        // Verify stored bytes on server are NOT plaintext JSON.
+        {
+            let map = objects.lock().unwrap();
+            assert!(!map.is_empty());
+            for raw_bytes in map.values() {
+                assert_eq!(raw_bytes[0], CLOUD_WIRE_VERSION);
+                assert!(!String::from_utf8_lossy(raw_bytes).contains("Encrypted guide summary"));
+            }
+        }
+
+        // Device B syncs from cloud using only the sync code and recovers progress + encrypted summary.
+        {
+            let mut conn = ctx_b.db.lock();
+            db::upsert_show(
+                &conn,
+                &Show {
+                    id: show_id.clone(),
+                    kind: "podcast".into(),
+                    title: "Cloud Show".into(),
+                    feed_url: feed.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            db::upsert_episodes(
+                &mut conn,
+                &[Episode {
+                    id: ep_id.clone(),
+                    show_id: show_id.clone(),
+                    guid: "guid-1".into(),
+                    title: "Episode 1".into(),
+                    published: Some(1000),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        }
+        let eff_b = serde_json::json!({});
+        let (sum_b, _, blobs_changed) =
+            run_backend_with_cloud_override(&ctx_b, "cloud", &cfg, &eff_b, Some(&code)).await;
+        assert!(sum_b.error.is_none(), "sum_b err: {:?}", sum_b.error);
+        assert_eq!(sum_b.updated_episodes, 1);
+        assert_eq!(sum_b.updated_content, 1);
+        assert!(blobs_changed);
+        {
+            let conn = ctx_b.db.lock();
+            assert_eq!(db::get_episode(&conn, &ep_id).unwrap().unwrap().progress, 321.0);
+            assert_eq!(
+                db::get_blob(&conn, &ep_id, "summary").unwrap().as_deref(),
+                Some("Encrypted guide summary")
+            );
+        }
+
+        srv.unblock();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

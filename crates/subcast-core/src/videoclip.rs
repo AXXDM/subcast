@@ -1063,17 +1063,7 @@ async fn download_youtube_section_once(
     .stderr(std::process::Stdio::piped());
 
     let mut child = cmd.spawn().context("无法启动 yt-dlp")?;
-    let stderr = child.stderr.take();
-    let tail = tokio::spawn(async move {
-        let mut text = String::new();
-        if let Some(s) = stderr {
-            let mut lines = BufReader::new(s).lines();
-            while let Ok(Some(l)) = lines.next_line().await {
-                if !l.trim().is_empty() { text = l; }
-            }
-        }
-        text
-    });
+    let tail = asr::spawn_ytdlp_stderr_tail(child.stderr.take());
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill().await;
@@ -1098,25 +1088,93 @@ async fn download_youtube_section_once(
     Err(anyhow!("没有找到下载的视频片段"))
 }
 
+pub const MONTAGE_TRANSITION_SECS: f64 = 0.5;
+
+/// Normalizes a montage transition style and returns `(ffmpeg_xfade_name, duration_sec)`.
+pub fn resolve_montage_transition(transition: Option<&str>, min_part_dur: f64) -> (&'static str, f64) {
+    let kind = match transition.unwrap_or("fade").trim() {
+        "none" => return ("none", 0.0),
+        "fadeblack" => "fadeblack",
+        "slideleft" => "slideleft",
+        _ => "fade",
+    };
+    let td = MONTAGE_TRANSITION_SECS.min((min_part_dur * 0.3).max(0.0));
+    if td < 0.08 { ("none", 0.0) } else { (kind, td) }
+}
+
+/// Builds the FFmpeg `-filter_complex` graph for joining `durations.len()` prepared video parts,
+/// using `xfade` + `acrossfade` when `td > 0` or direct `concat` when `trans == "none"`.
+pub fn build_montage_graph(durations: &[f64], transition: Option<&str>) -> (String, f64, f64) {
+    let total: f64 = durations.iter().sum();
+    let min_dur = durations.iter().copied().fold(f64::INFINITY, f64::min);
+    let (kind, td) = resolve_montage_transition(transition, min_dur);
+    if durations.len() < 2 || kind == "none" || td <= 0.0 {
+        let mut graph = String::new();
+        for k in 0..durations.len() {
+            graph.push_str(&format!("[{k}:v]setsar=1,format=yuv420p[v{k}];"));
+        }
+        for k in 0..durations.len() {
+            graph.push_str(&format!("[v{k}][{k}:a]"));
+        }
+        graph.push_str(&format!("concat=n={}:v=1:a=1[v][a]", durations.len()));
+        return (graph, total, 0.0);
+    }
+
+    let mut graph = String::new();
+    for k in 0..durations.len() {
+        graph.push_str(&format!(
+            "[{k}:v]setsar=1,format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{k}];[{k}:a]aresample=48000,asetpts=PTS-STARTPTS[a{k}];"
+        ));
+    }
+    let last = durations.len() - 1;
+    let audio_curve = if kind == "fadeblack" { "exp" } else { "qsin" };
+    let mut acc = durations[0];
+    for k in 1..durations.len() {
+        let offset = (acc - td).max(0.05);
+        let in_v = if k == 1 { "v0".to_string() } else { format!("vx{}", k - 1) };
+        let out_v = if k == last { "v".to_string() } else { format!("vx{k}") };
+        graph.push_str(&format!(
+            "[{in_v}][v{k}]xfade=transition={kind}:duration={td:.3}:offset={offset:.3}[{out_v}];"
+        ));
+        let in_a = if k == 1 { "a0".to_string() } else { format!("ax{}", k - 1) };
+        let out_a = if k == last { "a".to_string() } else { format!("ax{k}") };
+        let sep = if k == last { "" } else { ";" };
+        graph.push_str(&format!(
+            "[{in_a}][a{k}]acrossfade=d={td:.3}:c1={audio_curve}:c2={audio_curve}[{out_a}]{sep}"
+        ));
+        acc += durations[k] - td;
+    }
+    (graph, acc.max(0.5), td)
+}
+
 /// Several stretches of one video cut together in order (a montage): each is fetched (and cached) on its own,
 /// then joined with one encode. Burned-in subtitle detection and frames come from the joined file.
 pub async fn prepare_montage(
     data: &Path,
     video_id: &str,
     ranges: &[(f64, f64)],
+    transition: Option<&str>,
     cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(&str, f64, &str),
 ) -> Result<PreparedClip> {
     if ranges.len() < 2 { bail!("片段时间范围无效"); }
     let dir = clips_work_dir(data, video_id);
     tokio::fs::create_dir_all(&dir).await?;
-    let key: String = ranges.iter().map(|(a, b)| format!("{}-{}", (a * 1000.0).round() as u64, (b * 1000.0).round() as u64)).collect::<Vec<_>>().join("_");
+    let min_r = ranges.iter().map(|(a, b)| b - a).fold(f64::INFINITY, f64::min);
+    let (trans_kind, td_est) = resolve_montage_transition(transition, min_r);
+    let key: String = format!(
+        "{}_{}_{}ms",
+        ranges.iter().map(|(a, b)| format!("{}-{}", (a * 1000.0).round() as u64, (b * 1000.0).round() as u64)).collect::<Vec<_>>().join("_"),
+        trans_kind,
+        (td_est * 1000.0).round() as u64,
+    );
     let dest = dir.join(format!("montage-{:x}.mp4", { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); key.hash(&mut h); h.finish() }));
     let total: f64 = ranges.iter().map(|(a, b)| b - a).sum();
+    let est_out = (total - td_est * (ranges.len().saturating_sub(1) as f64)).max(0.5);
     let ffmpeg = ensure_ffmpeg(data, &cancel, |_, _| {}).await?;
     if dest.is_file() && std::fs::metadata(&dest).map(|m| m.len() > 10_000).unwrap_or(false) {
         on_progress("done", 1.0, "已复用缓存片段");
-        return Ok(finish_prepared(&ffmpeg, &dest, total, true).await);
+        return Ok(finish_prepared(&ffmpeg, &dest, est_out, true).await);
     }
     let n = ranges.len() as f64;
     let mut paths = Vec::new();
@@ -1128,23 +1186,34 @@ pub async fn prepare_montage(
         paths.push((PathBuf::from(part.path), part.lead, part.duration));
     }
     on_progress("trim", 0.88, "正在拼接片段…");
+    let durs: Vec<f64> = paths.iter().map(|p| p.2).collect();
+    let (graph, out_total, _) = build_montage_graph(&durs, Some(trans_kind));
+    let build_args = |fc: &str, out: &Path| {
+        let mut args: Vec<String> = vec!["-y".into()];
+        for (p, lead, d) in &paths { args.extend(["-ss".into(), format!("{lead:.3}"), "-t".into(), format!("{d:.3}"), "-i".into(), p.to_string_lossy().into_owned()]); }
+        args.extend(["-filter_complex".into(), fc.to_string(), "-map".into(), "[v]".into(), "-map".into(), "[a]".into()]);
+        if has_videotoolbox(&ffmpeg) { args.extend(["-c:v".into(), "h264_videotoolbox".into(), "-b:v".into(), "12M".into()]); }
+        else { args.extend(["-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "18".into()]); }
+        args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-movflags".into(), "+faststart".into(), out.to_string_lossy().into_owned()]);
+        args
+    };
     let tmp = dest.with_extension("part.mp4");
-    let mut args: Vec<String> = vec!["-y".into()];
-    // Each part from its own lead, for its own length.
-    for (p, lead, d) in &paths { args.extend(["-ss".into(), format!("{lead:.3}"), "-t".into(), format!("{d:.3}"), "-i".into(), p.to_string_lossy().into_owned()]); }
-    // Same size for every part (they come from one video), then one concat.
-    let mut graph = String::new();
-    for k in 0..paths.len() { graph.push_str(&format!("[{k}:v]setsar=1,format=yuv420p[v{k}];")); }
-    for k in 0..paths.len() { graph.push_str(&format!("[v{k}][{k}:a]")); }
-    graph.push_str(&format!("concat=n={}:v=1:a=1[v][a]", paths.len()));
-    args.extend(["-filter_complex".into(), graph, "-map".into(), "[v]".into(), "-map".into(), "[a]".into()]);
-    if has_videotoolbox(&ffmpeg) { args.extend(["-c:v".into(), "h264_videotoolbox".into(), "-b:v".into(), "12M".into()]); }
-    else { args.extend(["-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "18".into()]); }
-    args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-movflags".into(), "+faststart".into(), tmp.to_string_lossy().into_owned()]);
-    run_ffmpeg_with_progress(&ffmpeg, None, &args, total, &cancel, |p| on_progress("trim", 0.88 + p * 0.1, "正在拼接片段…")).await?;
+    let args = build_args(&graph, &tmp);
+    let join_res = run_ffmpeg_with_progress(&ffmpeg, None, &args, out_total, &cancel, |p| on_progress("trim", 0.88 + p * 0.1, "正在拼接片段…")).await;
+    let final_total = match join_res {
+        Ok(()) => out_total,
+        Err(err) if trans_kind != "none" && !cancel.load(Ordering::Relaxed) => {
+            eprintln!("montage transition ({trans_kind}) failed, falling back to hard concat: {err}");
+            let (fallback_graph, fallback_total, _) = build_montage_graph(&durs, Some("none"));
+            let fallback_args = build_args(&fallback_graph, &tmp);
+            run_ffmpeg_with_progress(&ffmpeg, None, &fallback_args, fallback_total, &cancel, |p| on_progress("trim", 0.88 + p * 0.1, "正在拼接片段…")).await?;
+            fallback_total
+        }
+        Err(err) => return Err(err),
+    };
     tokio::fs::rename(&tmp, &dest).await?;
     on_progress("done", 1.0, "片段已就绪");
-    Ok(finish_prepared(&ffmpeg, &dest, total, false).await)
+    Ok(finish_prepared(&ffmpeg, &dest, final_total, false).await)
 }
 
 /// Fetches (or reuses cached) `[start, end]` raw H.264 clip for `video_id`.
@@ -1933,6 +2002,28 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn montage_transition_graph_builds_xfade_and_concat() {
+        let (hard, total_h, td_h) = build_montage_graph(&[10.0, 12.0, 8.0], Some("none"));
+        assert_eq!(td_h, 0.0);
+        assert!((total_h - 30.0).abs() < 1e-6);
+        assert!(hard.contains("concat=n=3:v=1:a=1[v][a]"));
+
+        let (fadeblack, total_fb, td_fb) = build_montage_graph(&[10.0, 12.0, 8.0], Some("fadeblack"));
+        assert!((td_fb - 0.5).abs() < 1e-6);
+        assert!((total_fb - 29.0).abs() < 1e-6);
+        assert!(fadeblack.contains("xfade=transition=fadeblack:duration=0.500:offset=9.500[vx1]"));
+        assert!(fadeblack.contains("[vx1][v2]xfade=transition=fadeblack:duration=0.500:offset=21.000[v]"));
+        assert!(fadeblack.contains("[a0][a1]acrossfade=d=0.500:c1=exp:c2=exp[ax1]"));
+        assert!(fadeblack.contains("[ax1][a2]acrossfade=d=0.500:c1=exp:c2=exp[a]"));
+
+        let (fade, total_f, td_f) = build_montage_graph(&[10.0, 12.0], Some("fade"));
+        assert!((td_f - 0.5).abs() < 1e-6);
+        assert!((total_f - 21.5).abs() < 1e-6);
+        assert!(fade.contains("xfade=transition=fade:duration=0.500:offset=9.500[v]"));
+        assert!(fade.contains("acrossfade=d=0.500:c1=qsin:c2=qsin[a]"));
+    }
+
     fn minimal_rgba_png_b64(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> String {
         use flate2::{write::ZlibEncoder, Compression};
         use std::io::Write;
@@ -2218,7 +2309,7 @@ mod render_live {
     async fn montage_from_cache() {
         let data = dirs::data_dir().unwrap().join("ai.qiaomu.subcast");
         let t = std::time::Instant::now();
-        let p = prepare_montage(&data, "xgAJkGC89rM", &[(545.0, 560.0), (600.0, 615.0)], Arc::new(AtomicBool::new(false)), |s, p, m| eprintln!("{s} {p:.2} {m}")).await.unwrap();
+        let p = prepare_montage(&data, "xgAJkGC89rM", &[(545.0, 560.0), (600.0, 615.0)], None, Arc::new(AtomicBool::new(false)), |s, p, m| eprintln!("{s} {p:.2} {m}")).await.unwrap();
         eprintln!("montage took {:?}: {}x{} {:.2}s burned={} frames={}", t.elapsed(), p.width, p.height, p.duration, p.has_burned_subtitles, p.frames.len());
         assert!((p.duration - 30.0).abs() < 0.3, "{}", p.duration);
         assert_eq!((p.width, p.height), (1920, 1080));

@@ -47,6 +47,7 @@ pub struct Track {
     pub auto: bool,
 }
 
+#[derive(Clone, Debug)]
 pub struct VideoInfo {
     pub title: String,
     pub author: String,
@@ -59,6 +60,8 @@ pub struct VideoInfo {
     pub channel_id: Option<String>,
     /// Channel/uploader URL (e.g. from oEmbed `author_url`), used to resolve channel RSS when `channel_id` is absent.
     pub author_url: Option<String>,
+    /// Set when InnerTube reported a playability restriction (e.g. bot check) before watch-HTML / oEmbed fallback.
+    pub playability_error: Option<String>,
 }
 
 fn original_language(player: &Value) -> Option<String> {
@@ -107,6 +110,7 @@ fn video_info_from_player(player: &Value) -> VideoInfo {
         original_language: original_language(player),
         channel_id: channel_id_of(d),
         author_url: None,
+        playability_error: None,
     }
 }
 
@@ -212,6 +216,7 @@ pub fn parse_watch_html(html: &str) -> Option<VideoInfo> {
         original_language: None,
         channel_id,
         author_url: None,
+        playability_error: None,
     })
 }
 
@@ -231,6 +236,7 @@ pub fn parse_oembed(v: &Value) -> Option<VideoInfo> {
         original_language: None,
         channel_id: None,
         author_url,
+        playability_error: None,
     })
 }
 
@@ -263,11 +269,17 @@ pub async fn video_info(video_id: &str) -> Result<VideoInfo> {
         if fallback.is_none() && !info.title.is_empty() { fallback = Some(info); }
         if player["videoDetails"]["isLive"].as_bool() == Some(true) { break; }
     }
-    if let Some(info) = fallback {
+    if let Some(mut info) = fallback {
+        if info.tracks.is_empty() {
+            info.playability_error = playability_err.as_ref().map(ToString::to_string);
+        }
         return Ok(info);
     }
     if let Ok(html) = net::get_text(&format!("https://www.youtube.com/watch?v={video_id}&hl=en")).await {
-        if let Some(info) = parse_watch_html(&html) {
+        if let Some(mut info) = parse_watch_html(&html) {
+            if info.tracks.is_empty() {
+                info.playability_error = playability_err.as_ref().map(ToString::to_string);
+            }
             return Ok(info);
         }
     }
@@ -278,7 +290,8 @@ pub async fn video_info(video_id: &str) -> Result<VideoInfo> {
     {
         if r.status().is_success() {
             if let Ok(v) = r.json::<Value>().await {
-                if let Some(info) = parse_oembed(&v) {
+                if let Some(mut info) = parse_oembed(&v) {
+                    info.playability_error = playability_err.as_ref().map(ToString::to_string);
                     return Ok(info);
                 }
             }

@@ -20,11 +20,13 @@ export interface HighlightClip {
   end: number;
   score: number;
   tags: string[];
+  /** Preserve the exact timeline timestamps instead of snapping to whole sentences. */
+  exact?: boolean;
   /** A montage: several stretches cut together in this order (start/end above span them all). */
   parts?: ClipPart[];
 }
 
-export interface ClipPart { startIdx: number; endIdx: number; start: number; end: number }
+export interface ClipPart { startIdx: number; endIdx: number; start: number; end: number; exact?: boolean }
 
 /** Several highlights as one montage, in time order, led by the best one's title and cover lines. */
 export function montageClip(clips: HighlightClip[]): HighlightClip {
@@ -143,6 +145,68 @@ export function rangeFromClock(
   while (endIdx + 1 < segments.length && segments[endIdx + 1].start < targetEnd) endIdx++;
   const snapped = snapClipBounds(segments, startIdx, endIdx);
   return { startIdx: snapped.startIdx, endIdx: snapped.endIdx };
+}
+
+/** Maps exact `[startSec, endSec]` clock bounds to the overlapping segment index span without moving the bounds. */
+export function segmentSpanForClock(segments: Segment[], startSec: number, endSec: number): { startIdx: number; endIdx: number } {
+  if (!segments.length) return { startIdx: 0, endIdx: -1 };
+  let startIdx = -1;
+  let endIdx = -1;
+  for (let i = 0; i < segments.length; i++) {
+    if (segments[i].end > startSec + 0.05 && segments[i].start < endSec - 0.05) {
+      if (startIdx < 0) startIdx = i;
+      endIdx = i;
+    }
+  }
+  if (startIdx < 0) return { startIdx: 0, endIdx: -1 };
+  return { startIdx, endIdx };
+}
+
+/** Builds a HighlightClip (single stretch or montage) with exact timeline clock bounds. */
+export function createTimelineClip(
+  segments: Segment[],
+  zh: (string | null | undefined)[] | undefined,
+  ranges: { start: number; end: number }[],
+  ep: Pick<Episode, "title" | "showTitle" | "link" | "videoId">,
+): HighlightClip {
+  const cleanRanges = ranges.length ? ranges : [{ start: 0, end: 30 }];
+  const parts: ClipPart[] = cleanRanges.map((r) => {
+    const start = Math.max(0, r.start);
+    const end = Math.max(start + 0.5, r.end);
+    const span = segmentSpanForClock(segments, start, end);
+    return { startIdx: span.startIdx, endIdx: span.endIdx, start, end, exact: true };
+  });
+  const first = parts[0];
+  const last = parts[parts.length - 1];
+  const hasLines = parts.some((p) => p.endIdx >= p.startIdx);
+  const firstLineIdx = parts.find((p) => p.endIdx >= p.startIdx)?.startIdx ?? 0;
+  const snippet = hasLines
+    ? (zh?.[firstLineIdx]?.trim() || segments[firstLineIdx]?.text || ep.title).replace(/\s+/g, " ").trim()
+    : ep.title.replace(/\s+/g, " ").trim();
+  const title = snippet.slice(0, 26);
+  const body = parts
+    .flatMap((p) => (p.endIdx >= p.startIdx ? segments.slice(p.startIdx, p.endIdx + 1).map((s, k) => zh?.[p.startIdx + k]?.trim() || s.text.trim()) : []))
+    .filter(Boolean)
+    .slice(0, 3)
+    .join(" ");
+  const link = ep.videoId ? `https://www.youtube.com/watch?v=${ep.videoId}&t=${Math.floor(first.start)}s` : ep.link;
+  const shareCopy = [`「${title}」`, body.slice(0, 140), ep.showTitle ? `— ${ep.showTitle}` : "", link || ""]
+    .filter(Boolean)
+    .join("\n");
+  return {
+    id: parts.length > 1 ? `tl-montage-${Math.round(first.start)}-${parts.length}` : `tl-${Math.round(first.start)}-${Math.round(last.end)}`,
+    title,
+    reason: t("手动选取片段"),
+    shareCopy,
+    startIdx: first.startIdx,
+    endIdx: last.endIdx,
+    start: first.start,
+    end: last.end,
+    score: 90,
+    tags: [],
+    exact: true,
+    parts: parts.length > 1 ? parts : undefined,
+  };
 }
 
 /** Builds a HighlightClip from a manual segment selection or AI timestamp citation. */

@@ -2,11 +2,12 @@ import { useShallow } from "zustand/react/shallow";
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Check, ExternalLink, ListMusic, Loader2, Maximize2, Minimize2, Pause, Play, RotateCcw, RotateCw, Volume1, Volume2, VolumeX } from "lucide-react";
+import { Check, ExternalLink, ListMusic, Loader2, Maximize2, Minimize2, Pause, Play, RotateCcw, RotateCw, Scissors, Volume1, Volume2, VolumeX } from "lucide-react";
 import { followVolume, gainOf, setLevel, toggleMute, useVolume } from "../lib/volume";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, browserLocked, isBotCheck, needsBrowserAccess, signInExpired, type Episode } from "../lib/api";
 import { chapterAt, type Chapter } from "../lib/chapters";
+import { useClipMark } from "../lib/clipMark";
 import { useYouTubeSignIn } from "./YouTubeAccount";
 import { BrowserAccess } from "./BrowserAccess";
 import { SleepTimerPopover } from "./SleepTimerPopover";
@@ -53,11 +54,12 @@ useStore.subscribe((s, prev) => {
 
 // Videos whose owners forbid embedding, remembered so they go straight to the direct stream next time
 // instead of waiting for the embedded player to load and refuse.
-const BLOCKED_KEY = "subcast-yt-blocked";
+const BLOCKED_KEY = "subcast-yt-blocked-v2";
+const sessionBlocked = new Set<string>();
 function blockedIds(): string[] { try { return JSON.parse(localStorage.getItem(BLOCKED_KEY) ?? "[]"); } catch { return []; } }
-export const wasBlocked = (videoId?: string) => !!videoId && blockedIds().includes(videoId);
+export const wasBlocked = (videoId?: string) => !!videoId && (sessionBlocked.has(videoId) || blockedIds().includes(videoId));
 function markBlocked(videoId?: string) {
-  if (!videoId || wasBlocked(videoId)) return;
+  if (!videoId || blockedIds().includes(videoId)) return;
   try { localStorage.setItem(BLOCKED_KEY, JSON.stringify([...blockedIds(), videoId].slice(-500))); } catch { /* storage unavailable */ }
 }
 
@@ -588,7 +590,7 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
   const signIn = useYouTubeSignIn(() => { const why = botCheck ?? ""; setBotCheck(null); void fallback(why); });
   /** macOS refused access to the browser's data; holds the reason to retry with. */
   const [denied, setDenied] = useState<string | null>(null);
-  const [browser, setBrowser] = useState(useStore.getState().settings.ytCookiesBrowser || "chrome");
+  const [browser, setBrowser] = useState(useStore.getState().settings.ytCookiesBrowser || (IS_MAC ? "chrome" : "firefox"));
   const retryWithBrowser = async () => {
     const why = botCheck ?? "";
     setBotCheck(null);
@@ -673,7 +675,7 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
             <div className="row-actions small">
               <span>{t("或者借用浏览器的登录：")}</span>
               <select value={browser} onChange={(e) => setBrowser(e.target.value)} aria-label={t("浏览器")}>
-                {(IS_MAC ? ["chrome", "safari", "edge", "firefox", "brave"] : ["chrome", "edge", "firefox", "brave"]).map((b) => <option key={b} value={b}>{b[0].toUpperCase() + b.slice(1)}</option>)}
+                {(IS_MAC ? ["chrome", "safari", "edge", "firefox", "brave"] : ["firefox", "chrome", "edge", "brave"]).map((b) => <option key={b} value={b}>{b[0].toUpperCase() + b.slice(1)}</option>)}
               </select>
               <button className="btn ghost sm" onClick={() => void retryWithBrowser()}>{t("借用登录再试")}</button>
             </div>
@@ -820,12 +822,14 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError }: { ep: Episode; onF
             if (e.data === 0) { markEnded(ep, player.getDuration?.() ?? player.getCurrentTime()); if (!consumeEndOfEpisodeSleepTimer()) void playNext(); }
           },
           onError: (e: any) => {
-            // 101/150: the owner disallows embedding. 152/153 are player/referrer problems on this side, not the owner's choice.
+            // 101: owner disallows embedding. 150 also happens on bot-checks / region limits, so only cache 150 for this session.
             console.warn("YouTube player error", e.data, ep.videoId);
-            if (e.data === 101 || e.data === 150) markBlocked(ep.videoId);
+            if (e.data === 101) markBlocked(ep.videoId);
+            else if (e.data === 150 && ep.videoId) sessionBlocked.add(ep.videoId);
             if (![100, 101, 150, 152, 153].includes(e.data) && mine()) waiting(false);
             if ([100, 101, 150, 152, 153].includes(e.data)) onBlocked(e.data === 100 ? t("视频不存在或已设为私享")
-              : e.data === 101 || e.data === 150 ? t("作者限制了嵌入播放")
+              : e.data === 101 ? t("作者限制了嵌入播放")
+              : e.data === 150 ? t("YouTube 嵌入播放受限（错误 150）")
               : t("YouTube 播放器加载失败（错误 {code}）", { code: e.data }));
             else onError(t("视频无法播放（错误 {code}）", { code: e.data }));
           },
@@ -957,22 +961,56 @@ export function Controls({ compact = false, video = false, chapters }: { compact
     skipForward: s.settings.skipForward ?? 30,
     loadingSince: s.loadingSince,
   })));
+  const { markOpen, markEpId, markClips } = useClipMark(useShallow((s) => ({
+    markOpen: s.open,
+    markEpId: s.episodeId,
+    markClips: s.clips,
+  })));
   const sub = () => useStore.getState().time;
   const seekBar = (at: number) => (player?.seekRaw ? player.seekRaw(at) : player?.seek(at));
   const [drag, setDrag] = useState<number | null>(null);
   const [hover, setHover] = useState<{ time: number; pct: number } | null>(null);
   const seekWrap = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    if (markEpId && currentId && markEpId !== currentId) {
+      useClipMark.getState().clear();
+    }
+  }, [currentId, markEpId]);
+
+  const marking = !compact && video && clipTools && !!currentId && markOpen && markEpId === currentId;
+
   const shown = drag ?? time;
-  const tip = drag != null ? { time: drag, pct: length ? (drag / length) * 100 : 0 } : hover;
+  const tip = drag != null
+    ? { time: drag, pct: length ? (drag / length) * 100 : 0 }
+    : hover;
   const tipChapter = tip && chapters?.length ? chapterAt(chapters, tip.time)?.current : undefined;
-  const updateHover = (clientX: number) => {
+  const timeFromClientX = (clientX: number) => {
     const el = seekWrap.current;
-    if (!el || !length) return;
+    if (!el || !length) return 0;
     const rect = el.getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)));
-    setHover({ time: ratio * length, pct: ratio * 100 });
+    return ratio * length;
   };
+  const updateHover = (clientX: number) => {
+    if (!seekWrap.current || !length) return;
+    const at = timeFromClientX(clientX);
+    setHover({ time: at, pct: (at / length) * 100 });
+  };
+
+  const commitSeekDrag = () => {
+    if (drag == null) return;
+    seekBar(drag);
+    setDrag(null);
+  };
+
+  const toggleMark = () => {
+    if (!currentId) return;
+    const store = useClipMark.getState();
+    if (marking) store.close();
+    else store.openFor(currentId);
+  };
+
   return (
     <div className={`controls ${compact ? "compact" : ""}`}>
       <Tooltip label={t("后退 {n} 秒", { n: skipBack })} shortcut="←">
@@ -1000,6 +1038,20 @@ export function Controls({ compact = false, video = false, chapters }: { compact
         onMouseLeave={() => setHover(null)}
       >
         {!compact && clipTools && <SeekHighlights episodeId={currentId} length={length} onSeek={(sec) => player?.seek(sec)} />}
+        {marking && length > 0 && markClips.length > 0 && (
+          <div className="clip-range-overlay" aria-hidden>
+            {markClips.map((c) => (
+              <div
+                key={c.id}
+                className="clip-range-band"
+                style={{
+                  left: `${(c.start / length) * 100}%`,
+                  width: `${Math.max(0.4, ((c.end - c.start) / length) * 100)}%`,
+                }}
+              />
+            ))}
+          </div>
+        )}
         {!compact && chapters && chapters.length > 0 && length > 0 && (
           <div className="seek-ticks" aria-hidden>
             {chapters.filter((c) => c.start > 0 && c.start < length).map((c, idx) => (
@@ -1020,10 +1072,10 @@ export function Controls({ compact = false, video = false, chapters }: { compact
           step={1}
           value={Math.min(shown, length || shown)}
           onChange={(e) => setDrag(Number(e.target.value))}
-          onPointerUp={() => { if (drag != null) { seekBar(drag); setDrag(null); } }}
+          onPointerUp={commitSeekDrag}
           onPointerCancel={() => setDrag(null)}
           onBlur={() => setDrag(null)}
-          onKeyUp={() => { if (drag != null) { seekBar(drag); setDrag(null); } }}
+          onKeyUp={commitSeekDrag}
           style={{ "--fill": `${length ? (shown / length) * 100 : 0}%` } as React.CSSProperties}
           aria-label={t("播放进度")}
         />
@@ -1038,6 +1090,20 @@ export function Controls({ compact = false, video = false, chapters }: { compact
           {queueLen > 0 && <span className="queue-badge">{queueLen}</span>}
         </button>
       </Tooltip>
+      {!compact && video && clipTools && (
+        <Tooltip label={marking ? t("收起剪辑时间轴") : t("展开剪辑时间轴")} shortcut="I">
+          <button
+            type="button"
+            className={`icon-btn clip-mark-btn ${marking ? "on" : ""}`}
+            aria-label={marking ? t("收起剪辑时间轴") : t("展开剪辑时间轴")}
+            aria-pressed={marking}
+            onClick={toggleMark}
+            disabled={!currentId}
+          >
+            <Scissors size={16} />
+          </button>
+        </Tooltip>
+      )}
       {!compact && video && (
         <Tooltip label={t("全屏")} shortcut="F">
           <button className="icon-btn fs-btn" aria-label={t("全屏")} onClick={() => toggleTheater(true)}><Maximize2 size={17} /></button>

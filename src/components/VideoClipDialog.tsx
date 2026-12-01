@@ -2,10 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { Check, ChevronDown, ChevronLeft, ChevronRight, Copy, FolderOpen, Image as ImageIcon, Loader2, Pause, Play, RotateCcw, Scissors, Volume2, VolumeX, X } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Copy, FolderOpen, Image as ImageIcon, Loader2, Pause, Play, RotateCcw, Scissors, Sparkles, Trash2, Undo2, Volume2, VolumeX, Wand2, X } from "lucide-react";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
-import { api, errorText, rawErrorText, type Episode, type RenderVideoClipResult, type Segment, type VideoClipProgress } from "../lib/api";
+import { api, errorText, rawErrorText, type CloudAsr, type Episode, type ModelInfo, type RenderVideoClipResult, type Segment, type VideoClipProgress } from "../lib/api";
 import { ask } from "../lib/confirm";
 import { clock } from "../lib/format";
 import { buildPlatformPost, polishClipCopy, saveClipCopy, type HighlightClip, type PostPlatform } from "../lib/highlights";
@@ -14,6 +14,8 @@ import { kbd, t, tk, tr, tx, useLang } from "../lib/i18n";
 import { llmReady, useJobs } from "../lib/jobs";
 import { showName } from "../lib/picks";
 import { aiLineBreaks, aiPairBreaks, pairsToBreak, textsToBreak, type PairLines } from "../lib/clipLines";
+import { polishSubtitlesWithAi, replaceInText, stripFillerWords } from "../lib/clipSubtitleEdit";
+import { ASR_SERVICES } from "../lib/settings";
 import { buildClipCues, canvasToPngBase64, clipGeometry, fromOldLayout, renderCueBand, renderStaticOverlay, type CardBg, type CardCrop, type ClipAspect, type ClipFit, type ClipLayout, type ClipVisualConfig, type SubStyleId } from "../lib/videoClipCanvas";
 import { type CoverFontId } from "../lib/webfonts";
 import { renderCoverCanvas, subjectCenterX, type CoverAspect, type CoverTemplateId } from "../lib/videoCoverCanvas";
@@ -24,6 +26,7 @@ import { Modal } from "./Chrome";
 import { ClipRangeBar } from "./ClipRangeBar";
 import { TextField } from "./TextField";
 import { ToggleChip } from "./ToggleChip";
+import { Tooltip } from "./Tooltip";
 import { noteExport } from "../lib/clipHistory";
 import { betterStart, openingIssue } from "../lib/clipOpening";
 import { cutAt, pauseCuts, toKeptTime } from "../lib/clipPauses";
@@ -37,6 +40,8 @@ export interface ClipModalTarget {
   clip: HighlightClip;
   /** Batch export: these highlights, one after another, with the settings chosen on the first. */
   batch?: HighlightClip[];
+  /** Distill cover headline, title and post copy automatically from the selected text. */
+  autoPolish?: boolean;
 }
 
 export const useClipModal = create<{ target: ClipModalTarget | null }>(() => ({ target: null }));
@@ -51,6 +56,7 @@ export function closeVideoClipDialog() {
 
 const PREF_KEY = "subcast.vclip";
 type SideTab = "clip" | "cover" | "copy";
+type MontageTransition = "fade" | "fadeblack" | "slideleft" | "none";
 
 interface ClipPrefs {
   /** Before aspect/fit (read once). */
@@ -60,6 +66,7 @@ interface ClipPrefs {
   cardCrop?: CardCrop;
   speed?: number;
   subScale?: number;
+  subLift?: number;
   coverAccent?: string;
   coverFont?: CoverFontId;
   coverScale?: number;
@@ -79,6 +86,7 @@ interface ClipPrefs {
   removePauses?: boolean;
   loudness?: boolean;
   smartFrame?: boolean;
+  transition?: MontageTransition;
 }
 
 function readPrefs(): ClipPrefs {
@@ -107,6 +115,24 @@ const COVER_TEMPLATES: { id: CoverTemplateId; name: string }[] = [
 ];
 
 const DOWNLOADS_DIR = /^.*\/(Downloads|下载)\//; // i18n-ignore
+
+function highlightSubMatch(text: string, query: string) {
+  const q = query.trim();
+  if (!q) return text;
+  const lower = text.toLowerCase();
+  const needle = q.toLowerCase();
+  const parts: React.ReactNode[] = [];
+  let pos = 0;
+  let k = 0;
+  while (true) {
+    const hit = lower.indexOf(needle, pos);
+    if (hit < 0) { parts.push(text.slice(pos)); break; }
+    if (hit > pos) parts.push(text.slice(pos, hit));
+    parts.push(<mark key={k++}>{text.slice(hit, hit + q.length)}</mark>);
+    pos = hit + q.length;
+  }
+  return parts;
+}
 /** Cover typefaces: the style's own, system faces, and open-licence faces loaded when picked. */
 const COVER_FONTS: [CoverFontId, string][] = [
   ["", tk("字体：跟随样式")],
@@ -153,10 +179,11 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
   const uiLang = useLang((s) => s.lang);
   const zhTarget = uiLang === "zh-TW" ? "zh-TW" : "zh-CN";
   const { ep, segments, zh, clip } = target;
-  const { notify, openSettings } = useStore(useShallow((s) => ({ notify: s.notify, openSettings: s.openSettings })));
+  const { notify, openSettings, settings } = useStore(useShallow((s) => ({ notify: s.notify, openSettings: s.openSettings, settings: s.settings })));
   const subOrder = useStore((s) => s.settings.subtitleOrder ?? "zh-first");
   const liveZh = useJobs((s) => s.translations[ep.id]?.items);
   const initialForeign = useMemo(() => {
+    if (!segments.length) return false;
     const s = Math.max(0, Math.min(segments.length - 1, clip.startIdx));
     const e = Math.max(s, Math.min(segments.length - 1, clip.endIdx));
     for (let i = s; i <= e; i++) {
@@ -172,8 +199,9 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
   const [sideTab, setSideTab] = useState<SideTab>("clip");
   const [pvView, setPvView] = useState<"video" | "cover">("video");
 
-  const [startIdx, setStartIdx] = useState(() => Math.max(0, Math.min(segments.length - 1, clip.startIdx)));
-  const [endIdx, setEndIdx] = useState(() => Math.max(startIdx, Math.min(segments.length - 1, clip.endIdx)));
+  const [useExactBounds, setUseExactBounds] = useState(() => !!clip.exact || !!clip.parts?.some((p) => p.exact));
+  const [startIdx, setStartIdx] = useState(() => (segments.length ? Math.max(0, Math.min(segments.length - 1, clip.startIdx)) : 0));
+  const [endIdx, setEndIdx] = useState(() => (segments.length ? Math.max(startIdx, Math.min(segments.length - 1, clip.endIdx)) : -1));
   const [padBefore, setPadBefore] = useState(0.25);
   const [padAfter, setPadAfter] = useState(0.4);
 
@@ -186,6 +214,7 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
   const [speed, setSpeed] = useState(() => prefs.speed ?? 1);
   useEffect(() => { if (videoRef.current) videoRef.current.playbackRate = speed; }, [speed]);
   const [subScale, setSubScale] = useState(() => prefs.subScale ?? 1);
+  const [subLift, setSubLift] = useState(() => prefs.subLift ?? 0);
   // Quick cover overrides (the toolbar under the cover preview); empty = the style's own.
   const [coverAccent, setCoverAccent] = useState(() => prefs.coverAccent ?? "");
   const [coverFont, setCoverFont] = useState<CoverFontId>(() => prefs.coverFont ?? "");
@@ -220,6 +249,7 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
   const [removePauses, setRemovePauses] = useState(() => prefs.removePauses ?? false);
   const [loudness, setLoudness] = useState(() => prefs.loudness ?? true);
   const [smartFrame, setSmartFrame] = useState(() => prefs.smartFrame ?? true);
+  const [transition, setTransition] = useState<MontageTransition>(() => prefs.transition ?? "fade");
 
   const [coverHook, setCoverHook] = useState(() => clip.coverHook || clip.title);
   const [coverSub, setCoverSub] = useState(() => clip.coverSub || (clip.reason && clip.reason !== t("手动选取片段") ? clip.reason : ""));
@@ -232,13 +262,54 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
   const [postPlatform, setPostPlatform] = useState<PostPlatform>("short");
   const [postEdits, setPostEdits] = useState<Partial<Record<PostPlatform, string>>>({});
   const [polishing, setPolishing] = useState(false);
+  const titleTouched = useRef(false);
+  const coverTouched = useRef(false);
+  const [rangeStale, setRangeStale] = useState(false);
 
   const [zhEdits, setZhEdits] = useState<Record<number, string>>({});
   const [autoZh, setAutoZh] = useState<Record<number, string>>({});
   const [translatingClip, setTranslatingClip] = useState(false);
   const [origEdits, setOrigEdits] = useState<Record<number, string>>({});
+  const [hiddenLines, setHiddenLines] = useState<Record<number, boolean>>({});
+  const [subUndo, setSubUndo] = useState<{ origEdits: Record<number, string>; zhEdits: Record<number, string>; hiddenLines: Record<number, boolean> }[]>([]);
+  const [subFind, setSubFind] = useState("");
+  const [subReplace, setSubReplace] = useState("");
+  const [aiCleaningSubs, setAiCleaningSubs] = useState(false);
   const [editingIdx, setEditingIdx] = useState<number | null>(null);
   const [activePreviewIdx, setActivePreviewIdx] = useState(startIdx);
+  const [localModels, setLocalModels] = useState<ModelInfo[]>([]);
+  const [cloudServices, setCloudServices] = useState<CloudAsr[]>([]);
+  const [retransChoice, setRetransChoice] = useState("");
+  const [retransResult, setRetransResult] = useState<{ modelName: string; segments: Segment[] } | null>(null);
+  const [retransBusy, setRetransBusy] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void Promise.all([
+      api.asrModels().catch(() => [] as ModelInfo[]),
+      Promise.all(
+        ASR_SERVICES.map(async (s) => {
+          if (!s.needsKey) return true;
+          const a = await api.hasApiKey(`asr.${s.id}`).catch(() => false);
+          if (a) return true;
+          return s.protocol === "deepseek" ? api.hasApiKey("deepseek").catch(() => false) : false;
+        }),
+      ),
+    ]).then(([allLocal, cloudFlags]) => {
+      if (!live) return;
+      const installed = allLocal.filter((m) => m.installed);
+      const readyCloud = ASR_SERVICES.filter((_, idx) => cloudFlags[idx]).map((s) => settings.cloudAsr[s.id] ?? s);
+      setLocalModels(installed);
+      setCloudServices(readyCloud);
+      if (settings.asrEngine !== "local" && readyCloud.some((c) => c.id === settings.asrEngine)) {
+        setRetransChoice(`cloud:${settings.asrEngine}`);
+      } else {
+        const prefLocal = installed.find((m) => m.id === settings.asrModel) ?? installed[0];
+        if (prefLocal) setRetransChoice(`local:${prefLocal.id}`);
+        else if (readyCloud[0]) setRetransChoice(`cloud:${readyCloud[0].id}`);
+      }
+    });
+    return () => { live = false; };
+  }, [settings.asrModel, settings.asrEngine, settings.cloudAsr]);
 
   const [prepared, setPrepared] = useState<PreparedState | null>(null);
   const [busyJob, setBusyJob] = useState<{ id: string; stage: string; progress: number; message: string } | null>(null);
@@ -256,6 +327,9 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const linesRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const subDragRef = useRef<{ startY: number; startLift: number; stageH: number; pointerId: number } | null>(null);
+  const [draggingSub, setDraggingSub] = useState(false);
   const [pvPlaying, setPvPlaying] = useState(false);
   // Plays on its own, with sound (it's what the clip sounds like).
   const [pvMuted, setPvMuted] = useState(false);
@@ -271,6 +345,7 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
       cardCrop,
       speed,
       subScale,
+      subLift,
       coverAccent,
       coverFont,
       coverScale,
@@ -290,8 +365,9 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
       removePauses,
       loudness,
       smartFrame,
+      transition,
     });
-  }, [aspect, fit, cardCrop, speed, subScale, coverAccent, coverFont, coverScale, coverTracking, brandText, watermark, cardBg, subStyle, subLang, showTitle, showSource, coverTpl, coverMode, embedThumbnail, saveCoverSidecar, extraLandscapeCover, removePauses, loudness, smartFrame]);
+  }, [aspect, fit, cardCrop, speed, subScale, subLift, coverAccent, coverFont, coverScale, coverTracking, brandText, watermark, cardBg, subStyle, subLang, showTitle, showSource, coverTpl, coverMode, embedThumbnail, saveCoverSidecar, extraLandscapeCover, removePauses, loudness, smartFrame, transition]);
 
   useEffect(() => {
     if (!busyJob) return;
@@ -308,43 +384,79 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
 
   // The stretches this clip is cut from: one, or a montage's several (in order, their gaps left out).
   const montage = (clip.parts?.length ?? 0) > 1;
+  const minPartDur = montage
+    ? Math.min(...clip.parts!.map((p) => Math.max(0.5, p.end - p.start)))
+    : 0;
+  const rawTd = montage && transition !== "none" ? Math.min(0.5, minPartDur * 0.3) : 0;
+  const td = rawTd < 0.08 ? 0 : rawTd;
   const parts = useMemo(() => {
-    const list = montage ? clip.parts! : [{ startIdx, endIdx }];
+    const list = montage ? clip.parts! : [{ startIdx, endIdx, start: clip.start, end: clip.end, exact: clip.exact }];
     let offset = 0;
-    return list.map((p) => {
-      const a = Math.max(0, (segments[p.startIdx]?.start ?? 0) - padBefore);
-      const b = Math.max(a + 1, (segments[p.endIdx]?.end ?? a + 5) + padAfter);
+    return list.map((p, k) => {
+      const exactHere = useExactBounds || !segments.length;
+      const a = exactHere
+        ? Math.max(0, p.start)
+        : Math.max(0, (segments[p.startIdx]?.start ?? p.start) - padBefore);
+      const b = exactHere
+        ? Math.max(a + 0.5, p.end)
+        : Math.max(a + 0.5, (segments[p.endIdx]?.end ?? p.end ?? a + 5) + padAfter);
       const part = { startIdx: p.startIdx, endIdx: p.endIdx, a, b, offset };
-      offset += b - a;
+      offset += Math.max(0.5, b - a) - (k < list.length - 1 ? td : 0);
       return part;
     });
-  }, [montage, clip.parts, startIdx, endIdx, segments, padBefore, padAfter]);
+  }, [montage, clip.parts, clip.start, clip.end, clip.exact, startIdx, endIdx, segments, padBefore, padAfter, useExactBounds, td]);
   const clipStart = parts[0].a;
   const clipEnd = parts[parts.length - 1].b;
-  const clipDur = parts.reduce((n, p) => n + (p.b - p.a), 0);
-  const rangesKey = parts.map((p) => `${p.a.toFixed(2)}-${p.b.toFixed(2)}`).join("_");
+  const clipDur = Math.max(0.5, parts.reduce((n, p) => n + (p.b - p.a), 0) - Math.max(0, parts.length - 1) * td);
+  const rangesKey = parts.map((p) => `${p.a.toFixed(2)}-${p.b.toFixed(2)}`).join("_") + (montage ? `_${transition}` : "");
+  const activeSegments = retransResult ? retransResult.segments : segments;
+  const activeStartIdx = retransResult ? 0 : startIdx;
+  const activeEndIdx = retransResult ? retransResult.segments.length - 1 : endIdx;
+  const cueParts = useMemo(
+    () => (retransResult
+      ? [{
+          startIdx: 0,
+          endIdx: retransResult.segments.length - 1,
+          a: montage ? 0 : clipStart,
+          b: montage ? (prepared?.duration ?? clipDur) : clipEnd,
+          offset: 0,
+        }]
+      : parts),
+    [retransResult, montage, clipStart, clipEnd, prepared?.duration, clipDur, parts],
+  );
   /** A moment of the source as time in the clip (a montage's later parts start after the earlier ones). */
   const toClipTime = (segIdx: number, at: number) => {
-    const p = parts.find((x) => segIdx >= x.startIdx && segIdx <= x.endIdx) ?? parts[0];
+    const p = cueParts.find((x) => segIdx >= x.startIdx && segIdx <= x.endIdx) ?? cueParts[0];
     return Math.max(0, p.offset + at - p.a);
   };
-  const clipLineIdx = useMemo(() => parts.flatMap((p) => Array.from({ length: p.endIdx - p.startIdx + 1 }, (_, k) => p.startIdx + k)), [parts]);
+  const clipLineIdx = useMemo(
+    () => cueParts.flatMap((p) => (p.endIdx >= p.startIdx ? Array.from({ length: p.endIdx - p.startIdx + 1 }, (_, k) => p.startIdx + k) : [])),
+    [cueParts],
+  );
 
   const effectiveSegments = useMemo(
-    () => segments.map((s, i) => (origEdits[i] !== undefined ? { ...s, text: origEdits[i] } : s)),
-    [segments, origEdits],
+    () => activeSegments.map((s, i) => (origEdits[i] !== undefined ? { ...s, text: origEdits[i] } : s)),
+    [activeSegments, origEdits],
   );
   const effectiveZh = useMemo(
-    () => segments.map((_, i) => (zhEdits[i] !== undefined ? zhEdits[i] : liveZh?.[i] ?? zh?.[i] ?? autoZh[i] ?? null)),
-    [segments, liveZh, zh, zhEdits, autoZh],
+    () => activeSegments.map((_, i) => (zhEdits[i] !== undefined ? zhEdits[i] : (!retransResult ? (liveZh?.[i] ?? zh?.[i]) : undefined) ?? autoZh[i] ?? null)),
+    [activeSegments, retransResult, liveZh, zh, zhEdits, autoZh],
+  );
+  const cueSegments = useMemo(
+    () => effectiveSegments.map((s, i) => (hiddenLines[i] ? { ...s, text: "" } : s)),
+    [effectiveSegments, hiddenLines],
+  );
+  const cueZh = useMemo(
+    () => effectiveZh.map((v, i) => (hiddenLines[i] ? null : v)),
+    [effectiveZh, hiddenLines],
   );
   const isForeignClip = useMemo(
-    () => clipLineIdx.some((i) => { const text = effectiveSegments[i]?.text?.trim(); return !!text && !isZh(text); }),
-    [clipLineIdx, effectiveSegments],
+    () => clipLineIdx.some((i) => { const text = cueSegments[i]?.text?.trim(); return !!text && !isZh(text); }),
+    [clipLineIdx, cueSegments],
   );
   const hasZh = useMemo(
-    () => isForeignClip || clipLineIdx.some((i) => !!effectiveZh[i]?.trim()),
-    [isForeignClip, clipLineIdx, effectiveZh],
+    () => isForeignClip || clipLineIdx.some((i) => !!cueZh[i]?.trim()),
+    [isForeignClip, clipLineIdx, cueZh],
   );
 
   // Automatically fetch Chinese translations for any untranslated English/foreign lines in this clip.
@@ -402,21 +514,21 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
     if (!addSubs) return;
     const ctl = new AbortController();
     // Bilingual cues split both languages together; one language alone splits only its CJK text.
-    const pairs = subLang === "bilingual" ? parts.flatMap((p) => pairsToBreak(effectiveSegments, effectiveZh, p.startIdx, p.endIdx)).filter((x) => !pairBreaks[x.i]) : [];
-    const texts = subLang === "bilingual" ? [] : parts.flatMap((p) => textsToBreak(effectiveSegments, effectiveZh, p.startIdx, p.endIdx, subLang)).filter((x) => !lineBreaks[x.i]);
+    const pairs = subLang === "bilingual" ? cueParts.flatMap((p) => (p.endIdx >= p.startIdx ? pairsToBreak(cueSegments, cueZh, p.startIdx, p.endIdx) : [])).filter((x) => !pairBreaks[x.i]) : [];
+    const texts = subLang === "bilingual" ? [] : cueParts.flatMap((p) => (p.endIdx >= p.startIdx ? textsToBreak(cueSegments, cueZh, p.startIdx, p.endIdx, subLang) : [])).filter((x) => !lineBreaks[x.i]);
     if (!pairs.length && !texts.length) return;
     const timer = window.setTimeout(() => {
       if (pairs.length) void aiPairBreaks(pairs, maxCjk, ctl.signal).then((r) => { if (!ctl.signal.aborted && Object.keys(r).length) setPairBreaks((p) => ({ ...p, ...r })); }).catch(() => {});
       if (texts.length) void aiLineBreaks(texts, maxCjk, ctl.signal).then((r) => { if (!ctl.signal.aborted && Object.keys(r).length) setLineBreaks((p) => ({ ...p, ...r })); }).catch(() => {});
     }, 400);
     return () => { window.clearTimeout(timer); ctl.abort(); };
-  }, [addSubs, rangesKey, subLang, maxCjk, effectiveSegments, effectiveZh]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [addSubs, rangesKey, subLang, maxCjk, cueSegments, cueZh, cueParts]); // eslint-disable-line react-hooks/exhaustive-deps
   // Every part's cues, moved to where that part plays in the clip.
-  const buildAllCues = () => parts.flatMap((p) => buildClipCues(effectiveSegments, effectiveZh, p.startIdx, p.endIdx, p.a, p.b, subLang, lineBreaks, maxCjk, pairBreaks)
+  const buildAllCues = () => cueParts.flatMap((p) => (p.endIdx >= p.startIdx ? buildClipCues(cueSegments, cueZh, p.startIdx, p.endIdx, p.a, p.b, subLang, lineBreaks, maxCjk, pairBreaks) : [])
     .map((c) => ({ ...c, start: c.start + p.offset, end: c.end + p.offset })));
   const cues = useMemo(
     () => (addSubs ? buildAllCues() : []),
-    [addSubs, effectiveSegments, effectiveZh, rangesKey, subLang, lineBreaks, pairBreaks, maxCjk], // eslint-disable-line react-hooks/exhaustive-deps
+    [addSubs, cueSegments, cueZh, rangesKey, subLang, lineBreaks, pairBreaks, maxCjk, cueParts], // eslint-disable-line react-hooks/exhaustive-deps
   );
 
   const visualConfig: ClipVisualConfig = useMemo(() => ({
@@ -433,8 +545,9 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
     watermark,
     liftForBurnedSub: liftBurned,
     subScale,
+    subLift,
     subOrder,
-  }), [geo, cardBg, subStyle, subLang, showTitle, title, showSource, showDisplay, ep.title, brandText, watermark, liftBurned, subScale, subOrder]);
+  }), [geo, cardBg, subStyle, subLang, showTitle, title, showSource, showDisplay, ep.title, brandText, watermark, liftBurned, subScale, subLift, subOrder]);
 
   const staticOverlayUrl = useMemo(() => {
     const c = renderStaticOverlay(visualConfig);
@@ -535,13 +648,13 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
       shareCopy,
       articleCopy,
       tags: clip.tags,
-      segments: effectiveSegments,
-      zh: effectiveZh,
-      startIdx,
-      endIdx,
+      segments: cueSegments,
+      zh: cueZh,
+      startIdx: activeStartIdx,
+      endIdx: activeEndIdx,
       clipStart,
     }),
-    [postPlatform, ep, title, coverHook, coverSub, shareCopy, articleCopy, clip.tags, effectiveSegments, effectiveZh, startIdx, endIdx, clipStart],
+    [postPlatform, ep, title, coverHook, coverSub, shareCopy, articleCopy, clip.tags, cueSegments, cueZh, activeStartIdx, activeEndIdx, clipStart],
   );
   const currentPostText = postEdits[postPlatform] ?? generatedPost;
 
@@ -559,7 +672,7 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
     setNeedsSetup(false);
     setBusyJob({ id: jobId, stage: "download", progress: 0.06, message: t("正在获取这一段原视频…") });
     try {
-      const res = await api.videoClipPrepare(jobId, ep.videoId, clipStart, clipEnd, montage ? parts.map((p) => [p.a, p.b] as [number, number]) : undefined);
+      const res = await api.videoClipPrepare(jobId, ep.videoId, clipStart, clipEnd, montage ? parts.map((p) => [p.a, p.b] as [number, number]) : undefined, montage ? transition : undefined);
       const next: PreparedState = {
         key: rangesKey,
         path: res.path,
@@ -599,23 +712,31 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
    *  `again`: a new take on the post (title and text) that differs from the one shown; the cover stays. */
   const runAiPolish = async (fill = false, again = false) => {
     if (polishing) return;
+    if (!clipLineIdx.length) {
+      notify(t("这段暂无字幕文字，可先用本机模型识别字幕后再提炼"));
+      return;
+    }
     setPolishing(true);
     setError(null);
     setNeedsSetup(false);
     try {
-      const res = await polishClipCopy({ ep, segments: effectiveSegments, zh: effectiveZh, startIdx, endIdx, ranges: montage ? parts : undefined, previous: again ? currentPostText : undefined });
+      const res = await polishClipCopy({ ep, segments: cueSegments, zh: cueZh, startIdx: activeStartIdx, endIdx: activeEndIdx, ranges: montage && !retransResult ? cueParts : undefined, previous: again ? currentPostText : undefined });
       // A clip that came without title or cover lines (a montage, a hand-picked stretch) takes the model's.
-      if (again) setTitle(res.title);
-      else if (!fill || !clip.coverHook) {
+      if (again) {
         setTitle(res.title);
-        setCoverHook(res.coverHook);
-        setCoverSub(res.coverSub);
+      } else if (!fill || !clip.coverHook || target.autoPolish) {
+        if (!titleTouched.current) setTitle(res.title);
+        if (!coverTouched.current) {
+          setCoverHook(res.coverHook);
+          setCoverSub(res.coverSub);
+        }
       }
       setShareCopy(res.shareCopy);
       setArticleCopy(res.articleCopy);
       setPostEdits({});
-      if (fill) void saveClipCopy(ep.id, clip.id, { shareCopy: res.shareCopy, articleCopy: res.articleCopy });
-      if (!fill) notify(t("AI 已生成封面金句与多平台文案"));
+      setRangeStale(false);
+      if (fill && !target.autoPolish) void saveClipCopy(ep.id, clip.id, { shareCopy: res.shareCopy, articleCopy: res.articleCopy });
+      if (!fill || target.autoPolish) notify(t("AI 已提炼封面大字与标题"));
     } catch (e) {
       setNeedsSetup(Boolean((e as { setup?: boolean })?.setup) || /设置|API Key|模型/.test(rawErrorText(e)));
       setError(errorText(e));
@@ -625,10 +746,188 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
   };  // A highlight picked by the model arrives with its title and cover lines only; the posts are written on open.
   const autoFilled = useRef(false);
   useEffect(() => {
-    if (autoFilled.current || clip.articleCopy) return;
+    if (autoFilled.current || (!target.autoPolish && clip.articleCopy) || !clipLineIdx.length) return;
     autoFilled.current = true;
     void llmReady("chat").then((ok) => { if (ok) void runAiPolish(true); });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** Re-transcribe only this clip with a local or cloud ASR model and replace its subtitles. */
+  const runRetranscribeClip = async () => {
+    if (retransBusy || !retransChoice) return;
+    const prep = await ensurePrepared();
+    if (!prep) return;
+    const [kind, id] = retransChoice.split(":");
+    const cloudCfg = kind === "cloud" ? (settings.cloudAsr[id] ?? ASR_SERVICES.find((s) => s.id === id)) : undefined;
+    const modelLabel = kind === "cloud"
+      ? t(cloudCfg?.name ?? id)
+      : tr(localModels.find((m) => m.id === id)?.name ?? t("本机模型"));
+    const jobId = `vclip-asr-${Date.now()}`;
+    setRetransBusy(true);
+    setError(null);
+    setNeedsSetup(false);
+    setBusyJob({ id: jobId, stage: "retranscribe", progress: 0.05, message: t("正在准备{name}识别字幕…", { name: modelLabel }) });
+    try {
+      const baseTime = montage ? 0 : clipStart;
+      const segs = await api.retranscribeClip({
+        jobId,
+        mediaPath: prep.path,
+        startOffset: prep.lead,
+        duration: prep.duration,
+        baseTime,
+        model: kind === "local" ? id : "auto",
+        language: settings.asrLanguage || "auto",
+        episodeId: ep.id,
+        cloud: cloudCfg,
+      });
+      setOrigEdits({});
+      setZhEdits({});
+      setHiddenLines({});
+      setSubUndo([]);
+      setAutoZh({});
+      setLineBreaks({});
+      setPairBreaks({});
+      setEditingIdx(null);
+      setRetransResult({ modelName: modelLabel, segments: segs });
+      setAddSubsPick(true);
+      setRangeStale(true);
+      notify(t("已用{name}重新识别这段字幕（{n} 句）", { name: modelLabel, n: segs.length }));
+    } catch (e) {
+      if (!rawErrorText(e).includes("已取消")) setError(errorText(e)); // i18n-ignore
+    } finally {
+      setRetransBusy(false);
+      setBusyJob(null);
+    }
+  };
+
+  const pushSubUndo = () => {
+    setSubUndo((prev) => [...prev.slice(-14), { origEdits: { ...origEdits }, zhEdits: { ...zhEdits }, hiddenLines: { ...hiddenLines } }]);
+  };
+
+  const undoSubEdit = () => {
+    setSubUndo((prev) => {
+      const last = prev[prev.length - 1];
+      if (!last) return prev;
+      setOrigEdits(last.origEdits);
+      setZhEdits(last.zhEdits);
+      setHiddenLines(last.hiddenLines);
+      setLineBreaks({});
+      setPairBreaks({});
+      return prev.slice(0, -1);
+    });
+  };
+
+  const runStripFillers = () => {
+    let removed = 0;
+    const nextOrig = { ...origEdits };
+    const nextZh = { ...zhEdits };
+    for (const idx of clipLineIdx) {
+      if (hiddenLines[idx]) continue;
+      const orig = effectiveSegments[idx]?.text ?? "";
+      if (orig) {
+        const resO = stripFillerWords(orig);
+        if (resO.removed > 0) { removed += resO.removed; nextOrig[idx] = resO.text; }
+      }
+      const zhVal = effectiveZh[idx]?.trim() ?? "";
+      if (zhVal) {
+        const resZ = stripFillerWords(zhVal);
+        if (resZ.removed > 0) { removed += resZ.removed; nextZh[idx] = resZ.text; }
+      }
+    }
+    if (!removed) {
+      notify(t("这段字幕没有发现明显口水词"));
+      return;
+    }
+    pushSubUndo();
+    setOrigEdits(nextOrig);
+    setZhEdits(nextZh);
+    setLineBreaks({});
+    setPairBreaks({});
+    notify(t("已清理 {n} 处口水词", { n: removed }));
+  };
+
+  const runAiSubtitlePolish = async () => {
+    if (aiCleaningSubs) return;
+    const lines = clipLineIdx
+      .filter((idx) => !hiddenLines[idx] && effectiveSegments[idx]?.text?.trim())
+      .map((idx) => ({ idx, text: effectiveSegments[idx].text.trim(), zh: effectiveZh[idx]?.trim() || undefined }));
+    if (!lines.length) return;
+    setAiCleaningSubs(true);
+    try {
+      const edits = await polishSubtitlesWithAi({ ep, lines });
+      const touched = Object.keys(edits).length;
+      if (!touched) {
+        notify(t("AI 检查后认为这几句无需修改"));
+        return;
+      }
+      pushSubUndo();
+      setOrigEdits((prev) => {
+        const next = { ...prev };
+        for (const [k, v] of Object.entries(edits)) if (v.orig) next[Number(k)] = v.orig;
+        return next;
+      });
+      setZhEdits((prev) => {
+        const next = { ...prev };
+        for (const [k, v] of Object.entries(edits)) if (v.zh) next[Number(k)] = v.zh;
+        return next;
+      });
+      setLineBreaks({});
+      setPairBreaks({});
+      notify(t("AI 已精修 {n} 句字幕", { n: touched }));
+    } catch (e) {
+      setNeedsSetup(Boolean((e as { setup?: boolean })?.setup) || /设置|API Key|模型/.test(rawErrorText(e)));
+      notify(errorText(e));
+    } finally {
+      setAiCleaningSubs(false);
+    }
+  };
+
+  const runBatchReplace = (deleteMode: boolean) => {
+    const q = subFind.trim();
+    if (!q) return;
+    const rep = deleteMode ? "" : subReplace;
+    let totalCount = 0;
+    const nextOrig = { ...origEdits };
+    const nextZh = { ...zhEdits };
+    for (const idx of clipLineIdx) {
+      if (hiddenLines[idx]) continue;
+      const orig = effectiveSegments[idx]?.text ?? "";
+      if (orig) {
+        const r = replaceInText(orig, q, rep);
+        if (r.count > 0) { totalCount += r.count; nextOrig[idx] = r.text; }
+      }
+      const zhVal = effectiveZh[idx] ?? "";
+      if (zhVal) {
+        const r = replaceInText(zhVal, q, rep);
+        if (r.count > 0) { totalCount += r.count; nextZh[idx] = r.text; }
+      }
+    }
+    if (!totalCount) {
+      notify(t("未找到「{word}」", { word: q }));
+      return;
+    }
+    pushSubUndo();
+    setOrigEdits(nextOrig);
+    setZhEdits(nextZh);
+    setLineBreaks({});
+    setPairBreaks({});
+    notify(deleteMode ? t("已删除 {n} 处「{word}」", { n: totalCount, word: q }) : t("已替换 {n} 处「{word}」", { n: totalCount, word: q }));
+  };
+
+  const subMatchCount = useMemo(() => {
+    const q = subFind.trim().toLowerCase();
+    if (!q) return 0;
+    let n = 0;
+    for (const idx of clipLineIdx) {
+      if (hiddenLines[idx]) continue;
+      const a = (effectiveSegments[idx]?.text ?? "").toLowerCase();
+      const b = (effectiveZh[idx] ?? "").toLowerCase();
+      for (const s of [a, b]) {
+        let pos = 0;
+        while ((pos = s.indexOf(q, pos)) >= 0) { n++; pos += q.length; }
+      }
+    }
+    return n;
+  }, [subFind, clipLineIdx, hiddenLines, effectiveSegments, effectiveZh]);
 
 
   const copyCoverImage = async (aspectOverride?: CoverAspect) => {
@@ -728,8 +1027,9 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
       const staticCanvas = renderStaticOverlay({ ...visualConfig, geo: clipGeometry(aspect, fit, prep.width || 1920, prep.height || 1080, cardCrop, subsOn) });
       const staticOverlayPng = staticCanvas ? canvasToPngBase64(staticCanvas) : null;
       // Decided again from what preparing found: an export started before any preview still skips doubled subtitles.
+      const exportZhClean = exportZh.map((v, i) => (hiddenLines[i] ? null : v));
       const exportCues = subsOn
-        ? parts.flatMap((p) => buildClipCues(effectiveSegments, exportZh, p.startIdx, p.endIdx, p.a, p.b, subLang, lineBreaks, maxCjk, pairBreaks)
+        ? cueParts.flatMap((p) => (p.endIdx >= p.startIdx ? buildClipCues(cueSegments, exportZhClean, p.startIdx, p.endIdx, p.a, p.b, subLang, lineBreaks, maxCjk, pairBreaks) : [])
             .map((c) => ({ ...c, start: c.start + p.offset, end: c.end + p.offset })))
         : [];
       // The fetched picture's real size decides the layout (an export can start before any preview).
@@ -823,7 +1123,7 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
       recordFeatureUsed("exportClip");
       noteExport({
         path: result.videoPath, episodeId: ep.id, episodeTitle: ep.title,
-        title: title.trim() || (segments[startIdx]?.text ?? "").slice(0, 40),
+        title: title.trim() || (activeSegments[activeStartIdx]?.text ?? ep.title).slice(0, 40),
         duration: exportDur / speed + (coverMode === "hold" ? 1 : 0), aspect, at: Date.now(),
       });
       notify(t("视频切片已导出到 {path}", { path: result.videoPath.replace(DOWNLOADS_DIR, tx("folder", "下载") + "/") }), {
@@ -884,12 +1184,7 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
       if (pvTime >= s - 0.05) match = idx;
       if (pvTime <= e) break;
     }
-    setActivePreviewIdx((cur) => {
-      if (cur === match) return cur;
-      const el = linesRef.current?.querySelector<HTMLElement>(`[data-vclip-i="${match}"]`);
-      el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-      return match;
-    });
+    setActivePreviewIdx((cur) => (cur === match ? cur : match));
   }, [preparedValid, pvPlaying, pvTime, clipLineIdx, startIdx, effectiveSegments]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const requestClose = useCallback(() => {
@@ -922,8 +1217,10 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
     if (!run || !batch) return;
     if (run.step === "set") {
       const c = batch[run.i];
-      setStartIdx(Math.max(0, Math.min(segments.length - 1, c.startIdx)));
-      setEndIdx(Math.max(c.startIdx, Math.min(segments.length - 1, c.endIdx)));
+      setRetransResult(null);
+      setUseExactBounds(!!c.exact);
+      setStartIdx(segments.length ? Math.max(0, Math.min(segments.length - 1, c.startIdx)) : 0);
+      setEndIdx(segments.length ? Math.max(c.startIdx, Math.min(segments.length - 1, c.endIdx)) : -1);
       setTitle(c.title);
       setCoverHook(c.coverHook || c.title);
       setCoverSub(c.coverSub || "");
@@ -1075,7 +1372,7 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
                 : <div className="poster-wait"><Loader2 size={16} className="spin" /> {t("正在生成封面…")}</div>}
             </div>
           ) : (
-            <div className={`vclip-stage ${geo.W > geo.H ? "is-land" : "is-port"} ${stageBgClass}`} style={stageStyle}>
+            <div ref={stageRef} className={`vclip-stage ${geo.W > geo.H ? "is-land" : "is-port"} ${stageBgClass}`} style={stageStyle}>
               {card && cardBg === "blur" && posterBackdrop && (
                 <img src={posterBackdrop} alt="" className="vclip-blur-bg" />
               )}
@@ -1142,7 +1439,44 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
                 </div>
               )}
               {cueBandPreview && (
-                <img src={cueBandPreview.url} alt="" className="vclip-cue-img" style={{ top: `${cueBandPreview.topPct}%` }} />
+                <div className="vclip-cue-wrap" style={{ top: `${cueBandPreview.topPct}%` }}>
+                  <Tooltip label={t("上下拖拽调位置，双击恢复默认")} disabled={draggingSub}>
+                    <img
+                      src={cueBandPreview.url}
+                      alt=""
+                      draggable={false}
+                      className={`vclip-cue-img${draggingSub ? " dragging" : ""}`}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        const stageH = stageRef.current?.getBoundingClientRect().height || 1;
+                        subDragRef.current = { startY: e.clientY, startLift: subLift, stageH, pointerId: e.pointerId };
+                        setDraggingSub(true);
+                        try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+                      }}
+                      onPointerMove={(e) => {
+                        const d = subDragRef.current;
+                        if (!d || e.pointerId !== d.pointerId) return;
+                        const next = Math.max(-0.25, Math.min(0.6, d.startLift - (e.clientY - d.startY) / d.stageH));
+                        setSubLift(Math.round(next * 100) / 100);
+                      }}
+                      onPointerUp={(e) => {
+                        if (subDragRef.current?.pointerId === e.pointerId) {
+                          subDragRef.current = null;
+                          setDraggingSub(false);
+                        }
+                      }}
+                      onPointerCancel={(e) => {
+                        if (subDragRef.current?.pointerId === e.pointerId) {
+                          subDragRef.current = null;
+                          setDraggingSub(false);
+                        }
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                      onDoubleClick={(e) => { e.stopPropagation(); setSubLift(0); }}
+                    />
+                  </Tooltip>
+                </div>
               )}
             </div>
           )}
@@ -1166,10 +1500,38 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
             </div>
           )}
 
-          {pvView === "video" && !montage && segments.length > 1 && (
-            <ClipRangeBar segments={effectiveSegments} zh={effectiveZh} startIdx={startIdx} endIdx={endIdx} onChange={(a, b) => { setStartIdx(a); setEndIdx(b); }} />
+          {pvView === "video" && !montage && !retransResult && segments.length > 1 && (
+            <ClipRangeBar
+              segments={effectiveSegments}
+              zh={effectiveZh}
+              startIdx={startIdx}
+              endIdx={endIdx}
+              onChange={(a, b) => {
+                setUseExactBounds(false);
+                setStartIdx(a);
+                setEndIdx(b);
+                if (a !== clip.startIdx || b !== clip.endIdx) setRangeStale(true);
+              }}
+            />
           )}
-          {pvView === "video" && !montage && <OpeningHint segments={segments} startIdx={startIdx} endIdx={endIdx} onStart={setStartIdx} />}
+          {pvView === "video" && !montage && rangeStale && !polishing && (
+            <div className="vclip-repolish">
+              <button
+                type="button"
+                className="chip sm"
+                onClick={() => {
+                  titleTouched.current = false;
+                  coverTouched.current = false;
+                  void runAiPolish(false);
+                }}
+              >
+                <Sparkles size={12} /> {t("按新区间重新提炼封面和标题")}
+              </button>
+            </div>
+          )}
+          {pvView === "video" && !montage && !retransResult && !useExactBounds && segments.length > 1 && (
+            <OpeningHint segments={segments} startIdx={startIdx} endIdx={endIdx} onStart={setStartIdx} />
+          )}
 
           <div className="vclip-pv-bar">
             {pvView === "cover" ? (
@@ -1189,7 +1551,11 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
               <span className="small muted">{montage ? t("{n} 段拼接", { n: parts.length }) : `${clock(clipStart)} – ${clock(clipEnd)}`} · {Math.round(clipDur)}s</span>
             )}
             <span className="spacer" />
-
+            {polishing && (
+              <span className="vclip-ai-pill">
+                <Loader2 size={12} className="spin" /> {t("AI 正在提炼封面与标题…")}
+              </span>
+            )}
           </div>
 
         </div>
@@ -1244,6 +1610,16 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
                     onChange={(v) => setSpeed(Number(v))}
                   />
                 </div>
+                {montage && (
+                  <div className="reading-row">
+                    <span>{t("段间转场")}</span>
+                    <Seg
+                      value={transition}
+                      options={[["fade", t("柔和叠化")], ["fadeblack", t("闪黑")], ["slideleft", t("轻滑")], ["none", t("硬切")]]}
+                      onChange={setTransition}
+                    />
+                  </div>
+                )}
                 <label className="vclip-sub-toggle">
                   <input type="checkbox" checked={removePauses} onChange={(e) => setRemovePauses(e.target.checked)} />
                   {t("去掉停顿")}
@@ -1279,10 +1655,96 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
                 {addSubs && <div className="reading-row">
                   <span>{t("字幕大小")}</span>
                   <div className="vclip-crop-row vclip-size-row">
-                    <input type="range" min={0.7} max={1.5} step={0.05} value={subScale} onChange={(e) => setSubScale(Number(e.target.value))} aria-label={t("字幕大小")} />
+                    <input type="range" min={0.6} max={1.8} step={0.05} value={subScale} onChange={(e) => setSubScale(Number(e.target.value))} aria-label={t("字幕大小")} />
                     <span className="num small muted">{Math.round(subScale * 100)}%</span>
+                    {Math.abs(subScale - 1) > 0.005 && (
+                      <Tooltip label={t("恢复默认大小")}>
+                        <button type="button" className="icon-btn sm vclip-reset-btn" aria-label={t("恢复默认大小")} onClick={() => setSubScale(1)}>
+                          <RotateCcw size={12} />
+                        </button>
+                      </Tooltip>
+                    )}
                   </div>
                 </div>}
+                {addSubs && <div className="reading-row">
+                  <span>{t("字幕位置")}</span>
+                  <div className="vclip-crop-row vclip-size-row">
+                    <input type="range" min={-0.25} max={0.6} step={0.01} value={subLift} onChange={(e) => setSubLift(Number(e.target.value))} aria-label={t("字幕位置")} />
+                    <span className="num small muted">
+                      {Math.abs(subLift) < 0.005 ? t("默认") : `${subLift > 0 ? "+" : ""}${Math.round(subLift * 100)}%`}
+                    </span>
+                    {Math.abs(subLift) >= 0.005 && (
+                      <Tooltip label={t("恢复默认位置")}>
+                        <button type="button" className="icon-btn sm vclip-reset-btn" aria-label={t("恢复默认位置")} onClick={() => setSubLift(0)}>
+                          <RotateCcw size={12} />
+                        </button>
+                      </Tooltip>
+                    )}
+                  </div>
+                </div>}
+                <div className="vclip-retrans-row">
+                  {localModels.length > 0 || cloudServices.length > 0 ? (
+                    <>
+                      <select
+                        value={retransChoice}
+                        onChange={(e) => setRetransChoice(e.target.value)}
+                        aria-label={t("识别模型")}
+                        disabled={retransBusy}
+                      >
+                        {localModels.length > 0 && (
+                          <optgroup label={t("本机模型")}>
+                            {localModels.map((m) => (
+                              <option key={`local:${m.id}`} value={`local:${m.id}`}>{tr(m.name)}</option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {cloudServices.length > 0 && (
+                          <optgroup label={t("云端模型")}>
+                            {cloudServices.map((c) => (
+                              <option key={`cloud:${c.id}`} value={`cloud:${c.id}`}>{t(c.name)}</option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        disabled={retransBusy || !ep.videoId || !retransChoice}
+                        onClick={() => void runRetranscribeClip()}
+                      >
+                        {retransBusy && <Loader2 size={12} className="spin" />}
+                        {t("重识别字幕")}
+                      </button>
+                    </>
+                  ) : (
+                    <button type="button" className="btn ghost sm" onClick={() => openSettings("asr")}>
+                      {t("配置或下载识别模型，可重识别片段字幕")}
+                    </button>
+                  )}
+                </div>
+                {retransResult && (
+                  <div className="vclip-retrans-status">
+                    <span>{t("已用 {name} 重识别（{n} 句）", { name: retransResult.modelName, n: retransResult.segments.length })}</span>
+                    {segments.length > 0 && (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => {
+                          setRetransResult(null);
+                          setOrigEdits({});
+                          setZhEdits({});
+                          setHiddenLines({});
+                          setSubUndo([]);
+                          setAutoZh({});
+                          setLineBreaks({});
+                          setPairBreaks({});
+                        }}
+                      >
+                        {t("还原原字幕")}
+                      </button>
+                    )}
+                  </div>
+                )}
               </section>
               {(card || (!card && aspect !== "source") || geo.cropBox) && (
                 <details className="vclip-sec vclip-adv">
@@ -1352,7 +1814,7 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
                   {showTitle && (
                     <div className="vclip-field">
                       <span>{t("金句标题")}</span>
-                      <TextField value={title} onValue={setTitle} clearable placeholder={t("输入切片顶部金句标题")} aria-label={t("金句标题")}
+                      <TextField value={title} onValue={(v) => { titleTouched.current = true; setTitle(v); }} clearable placeholder={t("输入切片顶部金句标题")} aria-label={t("金句标题")}
                         suffix={title ? <span className="num">{[...title].length}</span> : undefined} />
                     </div>
                   )}
@@ -1368,47 +1830,100 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
                   <span className="vclip-adv-end"><span className="num small muted">{montage ? t("{n} 段拼接", { n: parts.length }) : `${clock(clipStart)} – ${clock(clipEnd)}`} · {Math.round(clipDur)}s</span><ChevronDown size={14} className="vclip-chev" /></span>
                 </summary>
                 {/* Start and end side by side: where each sits, a sentence earlier or later, and its lead-in or tail. */}
-                <div className="vclip-bounds">
-                  {([
-                    ["start", t("开头"), clipStart, padBefore, setPadBefore, -0.3, 1.0,
-                      startIdx <= 0, () => setStartIdx((i) => Math.max(0, i - 1)),
-                      startIdx >= endIdx, () => setStartIdx((i) => Math.min(endIdx, i + 1))],
-                    ["end", t("结尾"), clipEnd, padAfter, setPadAfter, -0.3, 1.2,
-                      endIdx <= startIdx, () => setEndIdx((i) => Math.max(startIdx, i - 1)),
-                      endIdx >= segments.length - 1, () => setEndIdx((i) => Math.min(segments.length - 1, i + 1))],
-                  ] as const).map(([key, label, at, pad, setPad, lo, hi, noEarlier, earlier, noLater, later]) => (
-                    <div className="vclip-bound" key={key}>
-                      <div className="vclip-bound-head">
-                        <span className="vclip-bound-name">{label}</span>
-                        {!montage && <span className="num small muted">{clock(at)}</span>}
-                        {!montage && (
-                          <span className="vclip-nudge" role="group" aria-label={label}>
-                            <button type="button" disabled={noEarlier} onClick={earlier} title={t("提前一句")} aria-label={t("提前一句")}><ChevronLeft size={14} /></button>
-                            <button type="button" disabled={noLater} onClick={later} title={t("推后一句")} aria-label={t("推后一句")}><ChevronRight size={14} /></button>
-                          </span>
-                        )}
+                {!retransResult && segments.length > 0 && (
+                  <div className="vclip-bounds">
+                    {([
+                      ["start", t("开头"), clipStart, padBefore, setPadBefore, -0.3, 1.0,
+                        startIdx <= 0, () => { setUseExactBounds(false); setStartIdx((i) => Math.max(0, i - 1)); },
+                        startIdx >= endIdx, () => { setUseExactBounds(false); setStartIdx((i) => Math.min(endIdx, i + 1)); }],
+                      ["end", t("结尾"), clipEnd, padAfter, setPadAfter, -0.3, 1.2,
+                        endIdx <= startIdx, () => { setUseExactBounds(false); setEndIdx((i) => Math.max(startIdx, i - 1)); },
+                        endIdx >= segments.length - 1, () => { setUseExactBounds(false); setEndIdx((i) => Math.min(segments.length - 1, i + 1)); }],
+                    ] as const).map(([key, label, at, pad, setPad, lo, hi, noEarlier, earlier, noLater, later]) => (
+                      <div className="vclip-bound" key={key}>
+                        <div className="vclip-bound-head">
+                          <span className="vclip-bound-name">{label}</span>
+                          {!montage && <span className="num small muted">{clock(at)}</span>}
+                          {!montage && (
+                            <span className="vclip-nudge" role="group" aria-label={label}>
+                              <button type="button" disabled={noEarlier} onClick={earlier} title={t("提前一句")} aria-label={t("提前一句")}><ChevronLeft size={14} /></button>
+                              <button type="button" disabled={noLater} onClick={later} title={t("推后一句")} aria-label={t("推后一句")}><ChevronRight size={14} /></button>
+                            </span>
+                          )}
+                        </div>
+                        <label className="vclip-pad">
+                          <span className="small muted" title={key === "start" ? t("开头留白") : t("结尾留白")}>{t("留白")}</span>
+                          <input type="range" min={lo} max={hi} step={0.05} value={pad} onChange={(e) => { setUseExactBounds(false); setPad(Number(e.target.value)); }} />
+                          <span className="num small muted">{pad.toFixed(2)}s</span>
+                        </label>
                       </div>
-                      <label className="vclip-pad">
-                        <span className="small muted" title={key === "start" ? t("开头留白") : t("结尾留白")}>{t("留白")}</span>
-                        <input type="range" min={lo} max={hi} step={0.05} value={pad} onChange={(e) => setPad(Number(e.target.value))} />
-                        <span className="num small muted">{pad.toFixed(2)}s</span>
-                      </label>
+                    ))}
+                  </div>
+                )}
+                {clipLineIdx.length > 0 && (
+                  <div className="vclip-sub-tools">
+                    <div className="vclip-sub-clean-row">
+                      <button type="button" className="btn ghost sm" onClick={runStripFillers}>
+                        {t("去口水词")}
+                      </button>
+                      <button type="button" className="btn ghost sm" disabled={aiCleaningSubs} onClick={() => void runAiSubtitlePolish()}>
+                        {aiCleaningSubs ? <Loader2 size={11} className="spin" /> : <Wand2 size={11} />}
+                        {t("AI 精修")}
+                      </button>
+                      {subUndo.length > 0 && (
+                        <button type="button" className="btn ghost sm" onClick={undoSubEdit}>
+                          <Undo2 size={11} /> {t("撤销")}
+                        </button>
+                      )}
                     </div>
-                  ))}
-                </div>
+                    <div className="vclip-sub-find-row">
+                      <input
+                        type="text"
+                        value={subFind}
+                        onChange={(e) => setSubFind(e.target.value)}
+                        placeholder={t("查找词…")}
+                        aria-label={t("查找字幕词")}
+                      />
+                      {subFind.trim() && (
+                        <span className="num small muted vclip-find-cnt">{t("{n} 处", { n: subMatchCount })}</span>
+                      )}
+                      <input
+                        type="text"
+                        value={subReplace}
+                        onChange={(e) => setSubReplace(e.target.value)}
+                        placeholder={t("替换为…")}
+                        aria-label={t("替换为")}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && subFind.trim()) {
+                            e.preventDefault();
+                            runBatchReplace(false);
+                          }
+                        }}
+                      />
+                      <button type="button" className="btn ghost sm" disabled={!subFind.trim()} onClick={() => runBatchReplace(false)}>
+                        {t("替换")}
+                      </button>
+                      <button type="button" className="btn ghost sm" disabled={!subFind.trim()} onClick={() => runBatchReplace(true)}>
+                        {t("删词")}
+                      </button>
+                    </div>
+                  </div>
+                )}
                 <div className="vclip-lines" ref={linesRef}>
                   {clipLineIdx.map((idx, k) => {
-                    const seg = segments[idx];
-                    const partBreak = montage && k > 0 && clipLineIdx[k - 1] !== idx - 1;
+                    const seg = activeSegments[idx];
+                    if (!seg) return null;
+                    const partBreak = !retransResult && montage && k > 0 && clipLineIdx[k - 1] !== idx - 1;
                     const zhText = effectiveZh[idx] ?? "";
                     const origText = effectiveSegments[idx]?.text ?? seg.text;
                     const isEditing = editingIdx === idx;
                     const isActive = activePreviewIdx === idx;
+                    const isHidden = !!hiddenLines[idx];
                     return (
                       <div
                         key={idx}
                         data-vclip-i={idx}
-                        className={`vclip-line ${isActive ? "on" : ""}${partBreak ? " part-start" : ""}`}
+                        className={`vclip-line ${isActive ? "on" : ""}${partBreak ? " part-start" : ""}${isHidden ? " hidden" : ""}`}
                         onClick={() => {
                           setActivePreviewIdx(idx);
                           if (preparedValid && videoRef.current) {
@@ -1436,13 +1951,36 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
                             </div>
                           ) : (
                             <>
-                              {zhText && <p className="vclip-lzh">{zhText}</p>}
-                              <p className="vclip-lorig">{origText}</p>
+                              {zhText && <p className="vclip-lzh">{highlightSubMatch(zhText, subFind)}</p>}
+                              <p className="vclip-lorig">{highlightSubMatch(origText, subFind)}</p>
                             </>
                           )}
                         </div>
                         {!isEditing && (
-                          <button type="button" className="link-btn vclip-edit-btn" onClick={(e) => { e.stopPropagation(); setEditingIdx(idx); }}>{t("改字")}</button>
+                          <div className="vclip-line-acts">
+                            <button type="button" className="link-btn vclip-edit-btn" onClick={(e) => { e.stopPropagation(); setEditingIdx(idx); }}>{t("改字")}</button>
+                            <Tooltip label={isHidden ? t("恢复这句字幕") : t("删除这句字幕")}>
+                              <button
+                                type="button"
+                                className="icon-btn sm vclip-del-btn"
+                                aria-label={isHidden ? t("恢复这句字幕") : t("删除这句字幕")}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  pushSubUndo();
+                                  setHiddenLines((m) => {
+                                    const next = { ...m };
+                                    if (next[idx]) delete next[idx];
+                                    else next[idx] = true;
+                                    return next;
+                                  });
+                                  setLineBreaks({});
+                                  setPairBreaks({});
+                                }}
+                              >
+                                {isHidden ? <RotateCcw size={11} /> : <Trash2 size={11} />}
+                              </button>
+                            </Tooltip>
+                          </div>
                         )}
                       </div>
                     );
@@ -1472,11 +2010,11 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
                 <div className="vclip-fields">
                   <div className="vclip-field">
                     <span>{t("大字标题")}</span>
-                    <TextField value={coverHook} onValue={setCoverHook} clearable placeholder={t("封面大字标题，如：未来三年，【会提问的人】胜出")} aria-label={t("大字标题")} />
+                    <TextField value={coverHook} onValue={(v) => { coverTouched.current = true; setCoverHook(v); }} clearable placeholder={t("封面大字标题，如：未来三年，【会提问的人】胜出")} aria-label={t("大字标题")} />
                   </div>
                   <div className="vclip-field">
                     <span>{t("副标题")}</span>
-                    <TextField value={coverSub} onValue={setCoverSub} clearable placeholder={t("副标题钩子（可选）")} aria-label={t("副标题")} />
+                    <TextField value={coverSub} onValue={(v) => { coverTouched.current = true; setCoverSub(v); }} clearable placeholder={t("副标题钩子（可选）")} aria-label={t("副标题")} />
                   </div>
                   <div className="vclip-field">
                     <span>{t("眉标")}</span>
