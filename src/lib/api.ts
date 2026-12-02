@@ -79,7 +79,22 @@ export interface Episode {
   deep?: boolean;
   /** User/ended override: "done" | "unseen" | null (auto from progress). */
   watchedOverride?: "done" | "unseen" | null;
+  /** A video kept in a cloud drive, as `quark:<fid>`: streamed on demand, not downloaded at import. */
+  cloud?: string;
 }
+
+export interface QuarkEntry {
+  fid: string;
+  name: string;
+  isDir: boolean;
+  size: number;
+  category: number;
+  duration?: number;
+  thumbnail?: string;
+  updatedAt?: number;
+}
+
+export interface QuarkStatus { connected: boolean; detail: string; entries: number }
 
 let blobMutatedHook: ((episodeId: string, kind: string) => void) | null = null;
 export function setBlobMutatedHook(fn: (episodeId: string, kind: string) => void) {
@@ -257,6 +272,11 @@ export const api = {
   listAudioCache: () => invoke<Saved[]>("list_audio_cache"),
   /** A loopback address that fetches an episode's audio through SubCast (app 0.3.8+; older apps reject it). */
   audioStream: (url: string) => invoke<string>("audio_stream", { url }),
+  quarkStatus: () => invoke<QuarkStatus>("quark_status"),
+  quarkList: (fid?: string) => invoke<QuarkEntry[]>("quark_list", { fid: fid ?? null }),
+  quarkStream: (fid: string) => invoke<string>("quark_stream", { fid }),
+  quarkImport: (fid: string, name: string, opts: { size?: number; cover?: string; duration?: number } = {}) =>
+    invoke<Episode>("quark_import", { fid, name, size: opts.size ?? null, cover: opts.cover ?? null, duration: opts.duration ?? null }),
   clearAudioCache: () => invoke<void>("clear_audio_cache"),
   openDataFolder: (kind: "downloads" | "models" | "data" | "tts-cache" | "tts-models") => invoke<void>("open_data_folder", { kind }),
   revealDownload: (episodeId: string) => invoke<void>("reveal_download", { episodeId }),

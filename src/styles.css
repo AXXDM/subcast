@@ -4268,3 +4268,15 @@ details.vclip-sec[open] > summary.vclip-sec-head .vclip-adv-end > .small { visib
   color: var(--accent-text);
   font-weight: 600;
 }
+
+/* Quark drive browser (添加节目 → 网盘). Rows are flat until hovered: no stripes, no boxed list. */
+.quark-panel{display:flex;flex-direction:column;gap:8px;min-height:260px}
+.quark-path{display:flex;align-items:center;gap:8px;font-size:13px;opacity:.72;min-height:28px}
+.quark-path .clamp1{flex:1}
+.quark-list{display:flex;flex-direction:column;gap:2px;max-height:46vh;overflow:auto;margin:0 -6px}
+.quark-row{display:flex;align-items:center;gap:6px;border-radius:10px;padding-right:6px}
+.quark-row:hover{background:rgba(127,127,127,.10)}
+.quark-main{flex:1;display:flex;align-items:center;gap:10px;padding:9px 10px;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer;border-radius:10px;min-width:0}
+.quark-main:disabled{opacity:.6;cursor:default}
+.quark-main .clamp1{flex:1;min-width:0}
+.quark-row.dir .quark-main{font-weight:500}

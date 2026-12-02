@@ -2499,6 +2499,21 @@ const dict: Record<string, string> = {
   "重试失败的 {n} 个": "Retry {n} failed",
   "已发现云端同步数据，开启开关或点击「立即同步」即可恢复全部订阅与记录。": "Cloud sync data found. Turn on sync or click “Sync now” to restore your subscriptions and history.",
   "请求超时，请检查网络或稍后重试": "Request timed out. Check your network and try again later",
+  "网盘": "Cloud drive",
+  "正在获取播放地址…": "Getting the playback address…",
+  "夸克网盘": "Quark Drive",
+  "已加入学习库：{name}": "Added to your library: {name}",
+  "还没有连接夸克网盘": "Quark Drive is not connected yet",
+  "先在本机登录夸克网盘（或把授权写入应用数据目录的 quark.json），再回到这里。": "Sign in to Quark Drive on this Mac first (or put the authorisation in quark.json in the app data folder), then come back.",
+  "返回上一级": "Back",
+  "这个文件夹里没有视频。": "No videos in this folder.",
+  "加入学习库": "Add to library",
+  "没有找到夸克授权。先在本机登录夸克网盘 CLI，或把 quark.json 放到 {}": "No Quark authorisation found. Sign in to the Quark CLI on this Mac, or put quark.json in {}",
+  "夸克返回了无法解析的结果（HTTP {status}）": "Quark returned an unreadable response (HTTP {status})",
+  "夸克接口出错（{code}）：{msg}": "Quark API error ({code}): {msg}",
+  "没有拿到播放地址，文件可能已删除或没有权限": "No playback address: the file may be deleted, or you may not have access",
+  "下载失败（HTTP {}）": "Download failed (HTTP {})",
+  "夸克播放地址失效": "The Quark playback address expired",
 };
 
 export default dict;

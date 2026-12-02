@@ -47,6 +47,10 @@ pub struct Episode {
     /// User/ended override for watched state: "done" | "unseen" | None (auto from progress).
     #[serde(default)]
     pub watched_override: Option<String>,
+    /// A video that lives in a cloud drive, as `quark:<fid>`. Set for imports that are not downloaded;
+    /// playback resolves a fresh direct link and streams it through the loopback proxy.
+    #[serde(default)]
+    pub cloud: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

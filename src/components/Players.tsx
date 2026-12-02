@@ -5,7 +5,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { Check, ExternalLink, ListMusic, Loader2, Maximize2, Minimize2, Pause, Play, RotateCcw, RotateCw, Volume1, Volume2, VolumeX } from "lucide-react";
 import { followVolume, gainOf, setLevel, toggleMute, useVolume } from "../lib/volume";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api, browserLocked, isBotCheck, needsBrowserAccess, signInExpired, type Episode } from "../lib/api";
+import { api, browserLocked, errorText, isBotCheck, needsBrowserAccess, signInExpired, type Episode } from "../lib/api";
 import { chapterAt, type Chapter } from "../lib/chapters";
 import { useYouTubeSignIn } from "./YouTubeAccount";
 import { BrowserAccess } from "./BrowserAccess";
@@ -701,6 +701,8 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
     window.addEventListener("keydown", onKey);
     return () => { window.clearTimeout(timer); window.removeEventListener("mousemove", wake); window.removeEventListener("keydown", onKey); };
   }, [theater]);
+  // A drive video: the address is a loopback proxy, so the signed Cookie and Range live in Rust.
+  if (ep.cloud?.startsWith("quark:")) return <CloudVideo ep={ep} onFullscreen={fullscreen} />;
   return (
     <div className={`video ${theater ? "theater" : ""} ${theater && idle ? "idle" : ""}`} ref={box}>
       {localVideo ? <NativeVideo ep={ep} src={convertFileSrc(localVideo)} kind="mp4" onFullscreen={fullscreen} onFail={() => setLocalBroken(true)} />
@@ -906,6 +908,35 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError }: { ep: Episode; onF
 }
 
 /** `onFail`: the stream can't be played (stale address, or HLS unsupported here); the caller gets another. */
+/** A video that stays in the cloud: fetch a loopback address, then play it like any MP4. */
+function CloudVideo({ ep, onFullscreen }: { ep: Episode; onFullscreen: () => void }) {
+  const fid = ep.cloud!.slice("quark:".length);
+  const [src, setSrc] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [nonce, setNonce] = useState(0);
+  const retry = () => { setSrc(null); setError(null); setNonce((n) => n + 1); };
+  useEffect(() => {
+    let dead = false;
+    setError(null);
+    api.quarkStream(fid)
+      .then((u) => { if (!dead) setSrc(nonce ? `${u}?r=${nonce}` : u); })
+      .catch((e) => { if (!dead) setError(errorText(e)); });
+    return () => { dead = true; };
+  }, [fid, nonce]);
+  if (error) {
+    return (
+      <div className="video-error">
+        <p>{error}</p>
+        <div className="row-actions">
+          <button className="btn primary sm" onClick={retry}>{t("重试")}</button>
+        </div>
+      </div>
+    );
+  }
+  if (!src) return <div className="video-note"><span className="spin-dot" /> {t("正在获取播放地址…")}</div>;
+  return <NativeVideo ep={ep} src={src} kind="mp4" onFullscreen={onFullscreen} onFail={retry} />;
+}
+
 function NativeVideo({ ep, src, kind, onFullscreen, onFail, onLoaded }: { ep: Episode; src: string; kind: "hls" | "mp4"; onFullscreen: () => void; onFail?: (stalled?: boolean) => void; onLoaded?: () => void }) {
   const ref = useRef<HTMLVideoElement>(null);
   const rate = useStore((s) => s.settings.playbackRate);

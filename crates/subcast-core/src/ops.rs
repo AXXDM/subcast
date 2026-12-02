@@ -1802,6 +1802,24 @@ pub async fn transcribe(
                 asr::transcode_to_wav_16k(&ff, &dl_audio, &wav, &cancel).await?;
                 wav
             }
+        } else if let Some(fid) = ep.cloud.as_deref().and_then(|c| c.strip_prefix("quark:")) {
+            // A drive video: fetch the file once, then let the ASR pipeline treat it like any other local media.
+            let creds = crate::quark::creds()?;
+            let src = work.join("quark-source.mp4");
+            crate::quark::download_to(&creds, fid, &src, |p| {
+                emit_asr(sink.as_ref(), episode_id, "download", p, None, None);
+            })
+            .await?;
+            let check = src.clone();
+            if tokio::task::spawn_blocking(move || asr::can_decode(&check)).await.unwrap_or(false) {
+                src
+            } else {
+                emit_asr(sink.as_ref(), episode_id, "transcribe", 0.01, Some("正在转换音频格式"), None);
+                let ff = crate::videoclip::ensure_ffmpeg(&ctx.data, &cancel, |_, _| {}).await?;
+                let wav = work.join("quark-audio16k.wav");
+                asr::transcode_to_wav_16k(&ff, &src, &wav, &cancel).await?;
+                wav
+            }
         } else {
             let url = ep.audio_url.clone().ok_or_else(|| anyhow!("这集没有音频地址"))?;
             if Path::new(&url).is_file() {

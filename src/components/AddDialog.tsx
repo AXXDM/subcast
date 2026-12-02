@@ -1,8 +1,9 @@
 import { useShallow } from "zustand/react/shallow";
 import { useEffect, useRef, useState } from "react";
-import { Import, Link2, Loader2, Search } from "lucide-react";
+import { HardDrive, Import, Link2, Loader2, Search } from "lucide-react";
 import { api, errorText, type SearchResult } from "../lib/api";
 import { ImportPanel } from "./ImportPanel";
+import { QuarkPanel } from "./QuarkPanel";
 import { recordFeatureUsed } from "../lib/launchTips";
 import { useStore } from "../store";
 import { t } from "../lib/i18n";
@@ -14,7 +15,7 @@ import { curatedInputForLink, findSubscribedShow, mergeCuratedSearchResults, typ
 /** Dialog for adding a podcast, YouTube channel, Xiaoyuzhou show, or importing subscriptions. */
 export function AddDialog() {
   const { set, reloadShows, go, openEpisode, notify, shows } = useStore(useShallow((s) => ({ set: s.set, reloadShows: s.reloadShows, go: s.go, openEpisode: s.openEpisode, notify: s.notify, shows: s.shows })));
-  const [tab, setTab] = useState<"search" | "link" | "import">(useStore.getState().addTab ?? "search");
+  const [tab, setTab] = useState<"search" | "link" | "cloud" | "import">(useStore.getState().addTab ?? "search");
   const [q, setQ] = useState("");
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
@@ -65,12 +66,13 @@ export function AddDialog() {
     <div className="add-tabs" role="tablist">
       <button role="tab" aria-selected={tab === "search"} className={tab === "search" ? "on" : ""} onClick={() => { setTab("search"); setError(null); }}><Search size={15} /> {t("搜索节目")}</button>
       <button role="tab" aria-selected={tab === "link"} className={tab === "link" ? "on" : ""} onClick={() => { setTab("link"); setError(null); }}><Link2 size={15} /> {t("链接或 RSS")}</button>
+      <button role="tab" aria-selected={tab === "cloud"} className={tab === "cloud" ? "on" : ""} onClick={() => { setTab("cloud"); setError(null); }}><HardDrive size={15} /> {t("网盘")}</button>
       <button role="tab" aria-selected={tab === "import"} className={tab === "import" ? "on" : ""} onClick={() => { setTab("import"); setError(null); }}><Import size={15} /> {t("导入订阅")}</button>
     </div>
   );
   return (
     <Modal title={t("添加节目")} onClose={close} head={head}>
-      {tab === "import" ? <ImportPanel onDone={close} /> : tab === "search" ? (
+      {tab === "cloud" ? <QuarkPanel onDone={close} /> : tab === "import" ? <ImportPanel onDone={close} /> : tab === "search" ? (
         <form className="add-form" onSubmit={(e) => { e.preventDefault(); if (pastedLink) void add(curatedInputForLink(q.trim())); else if (results?.[0] && !findSubscribedShow(results[0], shows)) void add(results[0].feedUrl); }}>
           <div className="add-search">
             {pastedLink ? <Link2 size={16} /> : <Search size={16} />}

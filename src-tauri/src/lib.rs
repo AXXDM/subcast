@@ -784,6 +784,48 @@ async fn audio_stream(url: String) -> Res<String> {
     }).await
 }
 
+/// Whether Quark is authorised, and why not when it isn't. Never fails: the panel shows the reason.
+#[tauri::command(async)]
+async fn quark_status() -> subcast_core::quark::Status {
+    use subcast_core::quark;
+    match quark::creds() {
+        Err(err) => quark::Status { connected: false, detail: err.to_string(), entries: 0 },
+        Ok(creds) => match quark::list(&creds, "0").await {
+            Ok(list) => quark::Status { connected: true, detail: String::new(), entries: list.len() },
+            Err(err) => quark::Status { connected: false, detail: err.to_string(), entries: 0 },
+        },
+    }
+}
+
+#[tauri::command(async)]
+async fn quark_list(fid: Option<String>) -> Res<Vec<subcast_core::quark::Entry>> {
+    guard::guarded(async move {
+        let creds = subcast_core::quark::creds().map_err(e)?;
+        subcast_core::quark::list(&creds, fid.as_deref().unwrap_or("0")).await.map_err(e)
+    }).await
+}
+
+/// The loopback address that plays a drive video, with the signed Cookie and Range handling it needs.
+#[tauri::command(async)]
+async fn quark_stream(fid: String) -> Res<String> {
+    guard::guarded(async move { subcast_core::quark::stream_url(&fid).await.map_err(e) }).await
+}
+
+#[tauri::command(async)]
+async fn quark_import(
+    state: State<'_, AppState>,
+    fid: String,
+    name: String,
+    size: Option<i64>,
+    cover: Option<String>,
+    duration: Option<f64>,
+) -> Res<subcast_core::Episode> {
+    let ctx = state.ctx.clone();
+    guard::guarded(async move {
+        subcast_core::quark::import(&ctx, &fid, &name, size.unwrap_or(0), cover.as_deref(), duration).await.map_err(e)
+    }).await
+}
+
 #[tauri::command(async)]
 fn list_audio_cache(state: State<'_, AppState>) -> Vec<offline::Saved> {
     offline::list_cached(&state.ctx.data)
@@ -1402,7 +1444,7 @@ pub fn run() {
             download_model, delete_model, get_blob, set_blob, get_settings, set_settings, set_api_key, has_api_key, llm_chat, translate_texts, shared_transcript, shared_exists, shared_guide, share_guide, asr_elsewhere, log_listen, listening_stats, rescan_models, youtube_subscriptions, open_privacy_settings, export_opml, local_agents, probe_agent, agent_models, warm_agent, share_translation, ui_ready, ui_check, refresh_config, youtube_stream, prepare_youtube, youtube_sign_in, youtube_signed_in, youtube_sign_out, network_check, youtube_tracks, use_youtube_track, youtube_channel_feed, qiaomu_detail, official_transcript_doc, preview_show, list_models, tts_speak, cached_show, save_image, learn_clip, save_text, save_to_library, export_anki, set_menu_labels,
             app_update_check, app_update_download, app_update_install,
             shadow_start, shadow_stop, shadow_clear, shadow_ready, shadow_hear, open_mic_settings,
-            download_episode, list_downloads, delete_download, clear_downloads, align_audio, save_time_map, list_audio_cache, audio_stream, clear_audio_cache, storage_info, open_data_folder, reveal_download, clear_temp, full_notes, tts_synthesize, tts_system_voices, clear_tts_cache, local_tts_status, local_tts_install, local_tts_delete,
+            download_episode, list_downloads, delete_download, clear_downloads, align_audio, save_time_map, list_audio_cache, audio_stream, clear_audio_cache, quark_status, quark_list, quark_stream, quark_import, storage_info, open_data_folder, reveal_download, clear_temp, full_notes, tts_synthesize, tts_system_voices, clear_tts_cache, local_tts_status, local_tts_install, local_tts_delete,
             video_clip_env, video_clip_warm, video_clip_prepare, video_clip_render, reveal_file,
             db_data_version, cli_status, cli_install, mcp_targets, mcp_connect, mcp_disconnect,
             sync_status, sync_webdav_test, sync_run

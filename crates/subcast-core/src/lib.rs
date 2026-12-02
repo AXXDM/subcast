@@ -43,6 +43,8 @@ pub mod ops;
 pub mod picks;
 pub mod qiaomu;
 #[cfg(feature = "desktop")]
+pub mod quark;
+#[cfg(feature = "desktop")]
 pub mod render;
 pub mod resolver;
 pub mod settings;

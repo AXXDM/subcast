@@ -116,7 +116,7 @@ const EpisodeRow = memo(function EpisodeRow({ ep, showShow, hit, query, onRemove
   };
   return (
     <div className={`ep-item ${isPlaying ? "playing" : ""} state-${status} ${status === "watched" ? "played" : ""}`} role="button" tabIndex={0} onClick={open} onKeyDown={(e) => e.key === "Enter" && open()}>
-      <div className={`ep-thumb ${ep.videoId ? "video" : "square"}`}>
+          <div className={`ep-thumb ${ep.videoId || ep.cloud ? "video" : "square"}`}>
         {!ep.videoId && ep.cover && <img className="thumb-bg" src={ep.cover} alt="" aria-hidden="true" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.display = "none"; }} />}
         {ep.cover ? <img className="thumb-img" src={ep.cover} alt="" loading="lazy" decoding="async" onError={(e) => {
           const i = e.currentTarget;
@@ -171,7 +171,7 @@ const EpisodeRow = memo(function EpisodeRow({ ep, showShow, hit, query, onRemove
             {loading !== undefined && <span className="tag saved">{loading == null ? t("下载中") : t("下载中 {pct}%", { pct: Math.round(loading * 100) })}</span>}
             {deep && <span className="tag deep">{t("精读")}</span>}
             {ep.hasTranscript && <span className="tag">{t("字幕")}</span>}
-            {ep.videoId && <span className="tag">{t("视频")}</span>}
+              {(ep.videoId || ep.cloud) && <span className="tag">{t("视频")}</span>}
           </p>
         )}
       </div>

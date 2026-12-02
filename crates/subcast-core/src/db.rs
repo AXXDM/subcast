@@ -59,6 +59,11 @@ pub fn open(path: &Path) -> Result<Connection> {
     if !has_watched {
         conn.execute_batch("ALTER TABLE episodes ADD COLUMN watched_override TEXT;")?;
     }
+    // A cloud-drive video (`quark:<fid>`): listed and streamed on demand instead of downloaded at import.
+    let has_cloud: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name='cloud'", [], |r| r.get::<_, i64>(0))? > 0;
+    if !has_cloud {
+        conn.execute_batch("ALTER TABLE episodes ADD COLUMN cloud TEXT;")?;
+    }
     // When each show was last opened: `new_count` counts episodes published after that so old back catalogues
     // do not flood the sidebar badge.
     let has_seen: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('shows') WHERE name='seen_at'", [], |r| r.get::<_, i64>(0))? > 0;
@@ -91,17 +96,18 @@ pub fn upsert_episodes(conn: &mut Connection, eps: &[Episode]) -> Result<()> {
     let tx = conn.transaction()?;
     {
         let mut st = tx.prepare(
-            "INSERT INTO episodes(id,show_id,guid,title,published,duration,audio_url,video_id,link,cover,notes,transcript_url,transcript_type,deep)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+            "INSERT INTO episodes(id,show_id,guid,title,published,duration,audio_url,video_id,link,cover,notes,transcript_url,transcript_type,deep,cloud)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
              ON CONFLICT(id) DO UPDATE SET title=excluded.title, published=excluded.published, duration=COALESCE(excluded.duration, episodes.duration),
              audio_url=COALESCE(excluded.audio_url, episodes.audio_url), video_id=COALESCE(excluded.video_id, episodes.video_id),
              link=excluded.link, cover=COALESCE(excluded.cover, episodes.cover),
-             notes=COALESCE(excluded.notes, episodes.notes), transcript_url=excluded.transcript_url, transcript_type=excluded.transcript_type, deep=excluded.deep",
+             notes=COALESCE(excluded.notes, episodes.notes), transcript_url=excluded.transcript_url, transcript_type=excluded.transcript_type, deep=excluded.deep,
+             cloud=COALESCE(excluded.cloud, episodes.cloud)",
         )?;
         for e in eps {
             st.execute(params![
                 e.id, e.show_id, e.guid, e.title, e.published, e.duration, e.audio_url, e.video_id, e.link, e.cover, e.notes,
-                e.transcript_url, e.transcript_type, e.deep
+                e.transcript_url, e.transcript_type, e.deep, e.cloud
             ])?;
         }
     }
@@ -338,7 +344,7 @@ const EPISODE_COLS: &str = "e.id,e.show_id,e.guid,e.title,e.published,e.duration
         THEN (SELECT b.data FROM blobs b WHERE b.episode_id=e.id AND b.kind='single-author')
         ELSE COALESCE(s.title, (SELECT json_extract(b.data, '$.title') FROM blobs b WHERE b.episode_id=e.show_id AND b.kind='show-json'))
     END,
-    e.deep, e.watched_override";
+    e.deep, e.watched_override, e.cloud";
 
 /// The same columns without show notes, which are large and lists don't show.
 fn list_cols() -> String { EPISODE_COLS.replacen("e.notes", "NULL", 1) }
@@ -355,7 +361,7 @@ fn episode_from(r: &rusqlite::Row) -> rusqlite::Result<Episode> {
         id: r.get(0)?, show_id: r.get(1)?, guid: r.get(2)?, title: r.get(3)?, published: r.get(4)?, duration: r.get(5)?,
         audio_url: r.get(6)?, video_id: r.get(7)?, link: r.get(8)?, cover: r.get(9)?, notes: r.get(10)?,
         transcript_url: r.get(11)?, transcript_type: r.get(12)?, progress: r.get(13)?, has_transcript: r.get(14)?, show_title: r.get(15)?,
-        deep: r.get(16)?, watched_override: r.get(17)?,
+        deep: r.get(16)?, watched_override: r.get(17)?, cloud: r.get(18)?,
     })
 }
 
@@ -896,6 +902,38 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A cloud import keeps only the file id; the column must survive a round trip and an old database must gain it.
+    #[test]
+    fn cloud_marker_round_trips_and_migrates() {
+        let path = std::env::temp_dir().join(format!("subcast-cloud-test-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE episodes(id TEXT PRIMARY KEY, show_id TEXT NOT NULL, guid TEXT NOT NULL, title TEXT NOT NULL,
+                 published INTEGER, duration REAL, audio_url TEXT, video_id TEXT, link TEXT, cover TEXT, notes TEXT,
+                 transcript_url TEXT, transcript_type TEXT, progress REAL NOT NULL DEFAULT 0);",
+            ).unwrap();
+        }
+        let mut conn = open(&path).unwrap();
+        let ep = Episode {
+            id: "q1".into(),
+            show_id: "single".into(),
+            guid: "quark:fid-1".into(),
+            title: "Drive video".into(),
+            cloud: Some("quark:fid-1".into()),
+            ..Default::default()
+        };
+        upsert_episodes(&mut conn, std::slice::from_ref(&ep)).unwrap();
+        assert_eq!(get_episode(&conn, "q1").unwrap().unwrap().cloud.as_deref(), Some("quark:fid-1"));
+        // A refresh that carries no cloud value must not erase it.
+        let plain = Episode { cloud: None, ..ep.clone() };
+        upsert_episodes(&mut conn, std::slice::from_ref(&plain)).unwrap();
+        assert_eq!(get_episode(&conn, "q1").unwrap().unwrap().cloud.as_deref(), Some("quark:fid-1"));
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn watched_override_and_unplayed_counts() {
         let path = std::env::temp_dir().join(format!("subcast-watched-test-{}.sqlite", std::process::id()));
@@ -1062,7 +1100,7 @@ mod tests {
                 id TEXT PRIMARY KEY, show_id TEXT NOT NULL, guid TEXT NOT NULL, title TEXT NOT NULL,
                 published INTEGER, duration REAL, audio_url TEXT, video_id TEXT, link TEXT, cover TEXT, notes TEXT,
                 transcript_url TEXT, transcript_type TEXT, progress REAL NOT NULL DEFAULT 0,
-                deep INTEGER NOT NULL DEFAULT 0, watched_override TEXT);
+                deep INTEGER NOT NULL DEFAULT 0, watched_override TEXT, cloud TEXT);
              CREATE TABLE transcripts(
                 episode_id TEXT PRIMARY KEY, source TEXT NOT NULL, language TEXT NOT NULL, segments TEXT NOT NULL, created_at INTEGER NOT NULL);
              CREATE TABLE blobs(

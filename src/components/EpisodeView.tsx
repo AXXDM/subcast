@@ -873,8 +873,8 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
   // Video first; the audio file is the fallback (and a choice, for listening without the picture).
   const [audioMode, setAudioMode] = useState(startAudio);
   const saved = useOffline((s) => !!s.saved[ep.id]);
-  const both = !!ep.videoId && (!!ep.audioUrl || saved);
-  const showVideo = !!ep.videoId && !audioMode;
+  const both = (!!ep.videoId || !!ep.cloud) && (!!ep.audioUrl || saved);
+  const showVideo = (!!ep.videoId || !!ep.cloud) && !audioMode;
   const ytPromo = useStore((s) => s.settings.youtubePromo);
   const epShow = useStore((s) => s.shows.find((x) => x.id === ep.showId));
   const showAlias = useStore((s) => (ep.showId && ep.showId !== "single" ? s.settings.showAliases?.[ep.showId]?.trim() : undefined));
@@ -999,7 +999,7 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
           {showVideo ? (
             otherPlaying ? (
               <div className="video-slot video-standby" role="button" tabIndex={0} onClick={() => { load(ep); playSoon(ep.id); }} onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), load(ep), playSoon(ep.id))} title={t("播放这一集")}>
-                {ep.cover ? <img src={ep.cover} alt="" /> : <img src={`https://i.ytimg.com/vi/${ep.videoId}/hqdefault.jpg`} alt="" />}
+                {ep.cover ? <img src={ep.cover} alt="" /> : ep.videoId ? <img src={`https://i.ytimg.com/vi/${ep.videoId}/hqdefault.jpg`} alt="" /> : null}
                 <span className="big-play"><Play size={28} fill="currentColor" /></span>
               </div>
             ) : (
