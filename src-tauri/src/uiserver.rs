@@ -47,6 +47,14 @@ pub fn url() -> tauri::Url {
     format!("http://localhost:{}", PORT.load(Ordering::SeqCst)).parse().unwrap()
 }
 
+pub fn login_splash_url() -> Option<tauri::Url> {
+    let port = PORT.load(Ordering::SeqCst);
+    if port == 0 {
+        return None;
+    }
+    format!("http://localhost:{port}/__yt-login").parse().ok()
+}
+
 pub fn mark_ready() {
     READY.store(true, Ordering::SeqCst);
 }
@@ -107,6 +115,16 @@ fn ensure() -> bool {
         std::thread::spawn(move || {
             for req in server.incoming_requests() {
                 let path = req.url().split(['?', '#']).next().unwrap_or("/").to_string();
+                if path == "/__yt-login" {
+                    let mut resp = tiny_http::Response::from_data(crate::ytlogin::SPLASH_HTML.as_bytes().to_vec());
+                    for (k, v) in [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-store")] {
+                        if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+                            resp.add_header(h);
+                        }
+                    }
+                    let _ = req.respond(resp);
+                    continue;
+                }
                 let found = match ota::read(&active, &path) {
                     Some(file) => file.map(|(bytes, mime)| (bytes, mime.to_string(), None)),
                     None => resolver.get(path).map(|a| (a.bytes, a.mime_type, a.csp_header)),

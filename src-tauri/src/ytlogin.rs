@@ -4,7 +4,8 @@
 //! the listener signs in once in a SubCast window, the sign-in stays in SubCast's own web view storage, and each
 //! yt-dlp job that needs it gets a fresh copy as a cookie file that is deleted when the job ends.
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, Result};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -13,11 +14,63 @@ static APP: OnceLock<AppHandle> = OnceLock::new();
 const LABEL: &str = "youtube-sign-in";
 const SIGN_IN: &str = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F";
 /// Google turns away sign-ins from pages that look like an embedded web view, so the window says which browser
-/// engine it really is.
+/// engine it really is. On Windows WebView2, keeping the native Edge UA avoids `User-Agent` / `Sec-CH-UA`
+/// Client Hints mismatches that trigger extra BotGuard checks on `accounts.google.com`.
 #[cfg(target_os = "macos")]
 const AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15";
-#[cfg(not(target_os = "macos"))]
-const AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36 Edg/138.0.0.0";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
+
+pub const SPLASH_HTML: &str = r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>YouTube</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 14px; padding: 24px; box-sizing: border-box;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: #f8f8f6; color: #1f2328; text-align: center;
+  }
+  @media (prefers-color-scheme: dark) {
+    body { background: #18181b; color: #f4f4f5; }
+    .hint { color: #a1a1aa; }
+    .btn { background: #27272a; color: #f4f4f5; border-color: #3f3f46; }
+  }
+  .spin {
+    width: 26px; height: 26px; border-radius: 50%;
+    border: 2.5px solid rgba(128,128,128,.25); border-top-color: #dc2626;
+    animation: s .75s linear infinite;
+  }
+  @keyframes s { to { transform: rotate(360deg); } }
+  .msg { font-size: 14px; font-weight: 500; }
+  .hint { display: none; max-width: 340px; font-size: 12.5px; line-height: 1.55; color: #57606a; }
+  .btn {
+    display: none; margin-top: 4px; padding: 7px 16px; border-radius: 8px; cursor: pointer;
+    font-size: 13px; border: 1px solid #d0d7de; background: #fff; color: #1f2328;
+  }
+</style>
+</head>
+<body>
+  <div class="spin"></div>
+  <div class="msg">正在连接 YouTube / Google 登录页…</div>
+  <div id="hint" class="hint">连接较慢，请确认系统代理或 SubCast 代理已开启（如刚修改过代理设置，请重启 SubCast 后再试）</div>
+  <button id="retry" class="btn" type="button">重试连接</button>
+  <script>
+    const target = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F";
+    setTimeout(() => { window.location.replace(target); }, 60);
+    setTimeout(() => {
+      document.getElementById("hint").style.display = "block";
+      const btn = document.getElementById("retry");
+      btn.style.display = "inline-block";
+      btn.onclick = () => { window.location.replace(target); };
+    }, 10000);
+  </script>
+</body>
+</html>"#;
 
 pub fn init(app: &AppHandle) { let _ = APP.set(app.clone()); }
 
@@ -134,21 +187,37 @@ pub fn open(app: &AppHandle) -> Result<()> {
         )
     });
     let handle = app.clone();
-    let mut builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(SIGN_IN.parse()?))
+    let initial_url = crate::uiserver::login_splash_url().unwrap_or_else(|| SIGN_IN.parse().unwrap());
+    let mut builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(initial_url))
         .title("YouTube")
         .inner_size(480.0, 680.0)
-        .user_agent(AGENT);
+        .background_color(tauri::webview::Color(248, 248, 246, 255))
+        .on_new_window(|url, _| {
+            if matches!(url.scheme(), "http" | "https") {
+                tauri::webview::NewWindowResponse::Allow
+            } else {
+                tauri::webview::NewWindowResponse::Deny
+            }
+        });
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder = builder.user_agent(AGENT);
+    }
     // Same proxy as the main window: WebView2 won't open a second window with other browser arguments.
     if let Some(p) = crate::webview_proxy() { builder = builder.proxy_url(p); }
     let handle_close = app.clone();
+    let done = Arc::new(AtomicBool::new(false));
     builder
         .on_page_load(move |w, p| {
-            if !matches!(p.event(), tauri::webview::PageLoadEvent::Finished) { return; }
+            if !matches!(p.event(), tauri::webview::PageLoadEvent::Started | tauri::webview::PageLoadEvent::Finished) { return; }
             if !p.url().host_str().is_some_and(|h| h.ends_with("youtube.com")) { return; }
+            if done.load(Ordering::Relaxed) { return; }
             let handle = handle.clone();
             let prev = prev_login.clone();
+            let done = done.clone();
             // Reading cookies waits on the web view: not from this (main-thread) callback.
             std::thread::spawn(move || {
+                if done.load(Ordering::Relaxed) { return; }
                 let cs = cookies();
                 if !signed_in_with(&cs) { return; }
                 // If cookies were already present (e.g. server-side expired re-sign-in), wait until
@@ -160,8 +229,10 @@ pub fn open(app: &AppHandle) -> Result<()> {
                         return;
                     }
                 }
-                let _ = handle.emit("youtube-signed-in", true);
-                let _ = w.close();
+                if !done.swap(true, Ordering::SeqCst) {
+                    let _ = handle.emit("youtube-signed-in", true);
+                    let _ = w.close();
+                }
             });
         })
         .build()

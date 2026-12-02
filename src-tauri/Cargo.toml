@@ -1,6 +1,6 @@
 [package]
 name = "subcast"
-version = "0.3.21"
+version = "0.3.22"
 license = "AGPL-3.0-only"
 description = "SubCast · 声渡 — overseas podcasts and YouTube with bilingual subtitles and AI Q&A"
 authors = ["Qiaomu"]

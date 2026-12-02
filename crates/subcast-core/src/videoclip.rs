@@ -326,6 +326,7 @@ pub struct VideoMeta {
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
     pub pix_fmt: Option<String>,
+    pub fps: Option<f64>,
 }
 
 impl VideoMeta {
@@ -376,6 +377,20 @@ pub fn parse_video_detail(stderr: &str) -> VideoMeta {
             .map(|c| c[1].to_ascii_lowercase())
     });
 
+    let fps = video_line.and_then(|line| {
+        let parse_rate = |pat: &str| -> Option<f64> {
+            regex::Regex::new(pat)
+                .ok()?
+                .captures(line)?
+                .get(1)?
+                .as_str()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && (1.0..=240.0).contains(v))
+        };
+        parse_rate(r"\b(\d+(?:\.\d+)?)\s*fps\b").or_else(|| parse_rate(r"\b(\d+(?:\.\d+)?)\s*tbr\b"))
+    });
+
     let audio_line = stderr.lines().find(|l| l.contains("Audio:"));
     let has_audio = audio_line.is_some();
     let audio_codec = audio_line
@@ -384,7 +399,7 @@ pub fn parse_video_detail(stderr: &str) -> VideoMeta {
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase());
 
-    VideoMeta { duration, width, height, has_audio, video_codec, audio_codec, pix_fmt }
+    VideoMeta { duration, width, height, has_audio, video_codec, audio_codec, pix_fmt, fps }
 }
 
 /// Parses `Duration: HH:MM:SS.xx`, video `WxH`, and audio presence from `ffmpeg -hide_banner -i <file>` stderr.
@@ -413,6 +428,7 @@ pub async fn probe_video_detail(ffmpeg: &Path, path: &Path, fallback_dur: f64) -
         video_codec: None,
         audio_codec: None,
         pix_fmt: None,
+        fps: None,
     }
 }
 
@@ -1023,6 +1039,7 @@ pub async fn mux_copy(ffmpeg: &Path, video: &Path, v0: f64, audio: &Path, a0: f6
     args.extend([
         "-t".into(), format!("{:.3}", end - v0), "-map".into(), "0:v:0".into(), "-map".into(), "1:a:0".into(),
         "-c:v".into(), "copy".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(),
+        "-avoid_negative_ts".into(), "make_zero".into(),
         "-movflags".into(), "+faststart".into(), tmp.to_string_lossy().into_owned(),
     ]);
     run_ffmpeg_with_progress(ffmpeg, None, &args, end - v0, cancel, |_| {}).await?;
@@ -1106,7 +1123,12 @@ async fn normalize_mp4(
         if attempt {
             args.extend(["-c:v".into(), "h264_videotoolbox".into(), "-b:v".into(), "5000k".into()]);
         } else {
-            args.extend(["-c:v".into(), "libx264".into(), "-preset".into(), "superfast".into(), "-crf".into(), "20".into()]);
+            args.extend([
+                "-c:v".into(), "libx264".into(), "-preset".into(), "superfast".into(), "-crf".into(), "20".into(),
+                "-profile:v".into(), "high".into(), "-level:v".into(), "4.2".into(),
+                "-maxrate".into(), "12M".into(), "-bufsize".into(), "24M".into(),
+                "-g".into(), "60".into(), "-pix_fmt".into(), "yuv420p".into(),
+            ]);
         }
         args.extend([
             "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(),
@@ -1385,7 +1407,14 @@ pub async fn prepare_montage(
         for (p, lead, d) in &paths { args.extend(["-ss".into(), format!("{lead:.3}"), "-t".into(), format!("{d:.3}"), "-i".into(), p.to_string_lossy().into_owned()]); }
         args.extend(["-filter_complex".into(), fc.to_string(), "-map".into(), "[v]".into(), "-map".into(), "[a]".into()]);
         if has_videotoolbox(&ffmpeg) { args.extend(["-c:v".into(), "h264_videotoolbox".into(), "-b:v".into(), "12M".into()]); }
-        else { args.extend(["-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "18".into()]); }
+        else {
+            args.extend([
+                "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "18".into(),
+                "-profile:v".into(), "high".into(), "-level:v".into(), "4.2".into(),
+                "-maxrate".into(), "14M".into(), "-bufsize".into(), "28M".into(),
+                "-g".into(), "60".into(), "-pix_fmt".into(), "yuv420p".into(),
+            ]);
+        }
         args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-movflags".into(), "+faststart".into(), out.to_string_lossy().into_owned()]);
         args
     };
@@ -1631,10 +1660,11 @@ pub fn build_filter_graph_xy(
             };
             parts.push(format!("[0:v]{fit_box},setsar=1,pad={w}:{h}:{vx}:{vy}:color={hex}[base]", vx = f.vx, vy = f.vy));
         } else if f.fit == "card" {
-            // Background blurred at 1/8 size + 5 fps to slash CPU blur cost (~8x faster).
+            // Background blurred at 1/8 size to save CPU blur cost without lowering output frame rate
+            // (since `[bg2]` is `overlay`'s main input and controls output fps/timebase).
             let bg = match card_bg {
                 "blur" => format!(
-                    "[bg]fps=5,scale={qw}:{qh}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={qw}:{qh},boxblur=4:2,eq=brightness=-0.22:saturation=0.85,scale={w}:{h}:flags=bilinear,setsar=1[bg2]",
+                    "[bg]scale={qw}:{qh}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={qw}:{qh},boxblur=4:2,eq=brightness=-0.22:saturation=0.85,scale={w}:{h}:flags=bilinear,setsar=1[bg2]",
                     qw = even((w / 8).max(64)), qh = even((h / 8).max(64))
                 ),
                 other => {
@@ -1663,7 +1693,7 @@ pub fn build_filter_graph_xy(
             if card_bg == "blur" {
                 parts.push(
                     "[0:v]split[fg][bg];\
-                     [bg]fps=5,scale=136:240:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=136:240,boxblur=4:2,eq=brightness=-0.22:saturation=0.85,scale=1080:1920:flags=bilinear,setsar=1[bg2];\
+                     [bg]scale=136:240:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=136:240,boxblur=4:2,eq=brightness=-0.22:saturation=0.85,scale=1080:1920:flags=bilinear,setsar=1[bg2];\
                      [fg]scale=1080:640:force_original_aspect_ratio=decrease,setsar=1[fg2];\
                      [bg2][fg2]overlay=(W-w)/2:560+(640-h)/2[base]".into()
                 );
@@ -1752,16 +1782,36 @@ pub fn build_filter_script(
     build_filter_graph(layout, card_bg, crop_x, frame, has_static, cues, None, cover_mode, cover_input_idx, has_audio, None)
 }
 
-/// Plays the source at `speed`: picture timestamps divided, audio through atempo; the rest of the graph
-/// reads the sped-up streams.
-pub fn with_speed(filter: &str, speed: f64, has_audio: bool) -> String {
+/// Chooses a smooth, player-compatible output frame rate from source FPS and speed multiplier.
+pub fn target_output_fps(src_fps: Option<f64>, speed: f64) -> f64 {
+    let base = src_fps.filter(|f| f.is_finite() && *f >= 10.0 && *f <= 240.0).unwrap_or(30.0);
+    if (speed - 1.0).abs() < 0.001 {
+        base.min(60.0)
+    } else {
+        (base * speed).clamp(24.0, 60.0)
+    }
+}
+
+/// Plays the source at `speed`: picture timestamps divided (with optional clean fps resampling),
+/// audio through atempo; the rest of the graph reads the sped-up streams.
+pub fn with_speed_fps(filter: &str, speed: f64, has_audio: bool, target_fps: Option<f64>) -> String {
     if (speed - 1.0).abs() < 0.001 { return filter.to_string(); }
-    let mut f = format!("[0:v]setpts=PTS/{speed:.4}[sv];") + &filter.replace("[0:v]", "[sv]");
+    let v_prefix = match target_fps.filter(|f| f.is_finite() && *f >= 10.0 && *f <= 120.0) {
+        Some(fps) => format!("[0:v]setpts=(PTS-STARTPTS)/{speed:.4},fps={fps:.3}[sv];"),
+        None => format!("[0:v]setpts=(PTS-STARTPTS)/{speed:.4}[sv];"),
+    };
+    let mut f = v_prefix + &filter.replace("[0:v]", "[sv]");
     if has_audio {
         if f.contains("[0:a]") { f = format!("[0:a]atempo={speed:.4}[sa];") + &f.replace("[0:a]", "[sa]"); }
         else { f.push_str(&format!(";[0:a]atempo={speed:.4}[aout]")); }
     }
     f
+}
+
+/// Plays the source at `speed`: picture timestamps divided, audio through atempo; the rest of the graph
+/// reads the sped-up streams.
+pub fn with_speed(filter: &str, speed: f64, has_audio: bool) -> String {
+    with_speed_fps(filter, speed, has_audio, None)
 }
 
 /// Integrated loudness the platforms play at (YouTube, TikTok/Douyin, Bilibili all sit around −14 LUFS).
@@ -2043,14 +2093,17 @@ async fn render_into(
     );
     let tmp_out = work_dir.join("out.mp4");
     let use_vt = has_videotoolbox(ffmpeg);
-    let filter = with_speed(&filter, speed, has_audio);
+    let out_fps = target_output_fps(meta.fps, speed);
+    let gop = ((out_fps.round() as u32) * 2).clamp(24, 120);
+    let level = if out_fps > 30.5 { "4.2" } else { "4.1" };
+    let filter = with_speed_fps(&filter, speed, has_audio, Some(out_fps));
     let filter = with_keep(&filter, &keep, has_audio);
     let gain = if req.loudness && has_audio {
         measure_lufs(ffmpeg, raw_path, req.lead, req.duration).await.map(|l| (TARGET_LUFS - l).clamp(-20.0, 20.0))
     } else { None };
     let filter = match gain { Some(g) => with_loudness(&filter, has_audio, g), None => filter };
     let audio_map = if has_audio && filter.contains("[aout]") { "[aout]" } else { "0:a?" };
-    let can_copy_audio = audio_map == "0:a?" && meta.audio_codec.as_deref() == Some("aac");
+    let can_copy_audio = audio_map == "0:a?" && req.lead <= 0.001 && meta.audio_codec.as_deref() == Some("aac");
     let dur = kept_dur.max(1.0) / speed + if cover_input_idx.is_some() && cover_mode == "hold" { 1.0 } else { 0.0 };
 
     on_progress("render", 0.12, "正在合成视频…");
@@ -2079,9 +2132,18 @@ async fn render_into(
             "-map".into(), audio_map.into(),
         ]);
         if attempt {
-            args.extend(["-c:v:0".into(), "h264_videotoolbox".into(), "-b:v:0".into(), "10M".into(), "-maxrate:v:0".into(), "14M".into(), "-bufsize:v:0".into(), "20M".into()]);
+            args.extend([
+                "-c:v:0".into(), "h264_videotoolbox".into(),
+                "-b:v:0".into(), "10M".into(), "-maxrate:v:0".into(), "14M".into(), "-bufsize:v:0".into(), "20M".into(),
+                "-profile:v:0".into(), "high".into(), "-g:v:0".into(), gop.to_string(), "-pix_fmt:v:0".into(), "yuv420p".into(),
+            ]);
         } else {
-            args.extend(["-c:v:0".into(), "libx264".into(), "-preset".into(), "superfast".into(), "-crf".into(), "19".into()]);
+            args.extend([
+                "-c:v:0".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "20".into(),
+                "-profile:v:0".into(), "high".into(), "-level:v:0".into(), level.into(),
+                "-maxrate:v:0".into(), "12M".into(), "-bufsize:v:0".into(), "24M".into(),
+                "-g:v:0".into(), gop.to_string(), "-pix_fmt:v:0".into(), "yuv420p".into(),
+            ]);
         }
         if let Some(cidx) = cover_input_idx.filter(|_| req.embed_thumbnail) {
             args.extend([
@@ -2097,6 +2159,7 @@ async fn render_into(
             args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
         }
         args.extend([
+            "-avoid_negative_ts".into(), "make_zero".into(),
             "-movflags".into(), "+faststart".into(),
             tmp_out.to_string_lossy().into_owned(),
         ]);
@@ -2138,6 +2201,7 @@ mod tests {
 
         let c_blur = build_filter_script("portrait_card", "blur", 0.5, None, false, &[(0.0, 1.5, 1300)], "hold", Some(2), true);
         assert!(c_blur.contains("boxblur=4:2"));
+        assert!(!c_blur.contains("fps=5"));
         assert!(c_blur.contains("[base][1:v]overlay=0:1300"));
         assert!(c_blur.contains("tpad=start_duration=1.000:start_mode=clone"));
         assert!(c_blur.contains("[0:a]adelay=1000:all=1[aout]"));
@@ -2160,6 +2224,7 @@ mod tests {
         let card = Frame { w: 1080, h: 1440, fit: "card".into(), vx: 0, vy: 380, vw: 1080, vh: 608, crop_box: false };
         let g = build_filter_script("x", "blur", 0.5, Some(&card), false, &[], "none", None, true);
         assert!(g.contains("scale=134:180") && g.contains("scale=1080:1440:flags=bilinear") && g.contains("overlay=0+(1080-w)/2:380+(608-h)/2[base]"), "{g}");
+        assert!(!g.contains("fps=5"), "{g}");
         let sq = Frame { w: 1080, h: 1080, fit: "fill".into(), vx: 0, vy: 0, vw: 0, vh: 0, crop_box: false };
         let zoomed = Frame { w: 1080, h: 1920, fit: "card".into(), vx: 0, vy: 560, vw: 1080, vh: 810, crop_box: true };
         assert!(build_filter_script("x", "night", 0.7, Some(&zoomed), false, &[], "none", None, true).contains("crop=1080:810:(iw-1080)*0.7000"));
@@ -2179,6 +2244,10 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
         assert!((d - 83.45).abs() < 0.01);
         assert_eq!((w, h), (1280, 720));
         assert!(has_audio);
+        assert_eq!(parse_video_detail(stderr).fps, Some(30.0));
+        assert_eq!(target_output_fps(Some(30.0), 1.0), 30.0);
+        assert_eq!(target_output_fps(Some(30.0), 1.5), 45.0);
+        assert_eq!(target_output_fps(Some(60.0), 1.5), 60.0);
         assert!((parse_ffmpeg_time("frame=  120 fps= 60 q=-0.0 size= 256kB time=00:00:04.25 bitrate= 493.2kbits/s").unwrap() - 4.25).abs() < 0.001);
     }
 
@@ -2389,6 +2458,10 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
         };
         let res_concat = render_clip(&data, req_concat, cancel, |_, _, _| {}).await.unwrap();
         assert!(std::fs::metadata(&res_concat.video_path).unwrap().len() > 10_000);
+        let concat_meta = probe_video_detail(&ffmpeg, Path::new(&res_concat.video_path), 0.0).await;
+        assert_eq!(concat_meta.video_codec.as_deref(), Some("h264"), "{concat_meta:?}");
+        assert!(concat_meta.pix_fmt.as_deref().is_some_and(|p| p.starts_with("yuv420p")), "{concat_meta:?}");
+        assert!(concat_meta.fps.unwrap_or(0.0) >= 25.0, "blur background export dropped fps: {concat_meta:?}");
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -2512,9 +2585,12 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
                 pan: vec![],
             };
             let res = render_clip(&data, req, Arc::new(AtomicBool::new(false)), |_, _, _| {}).await.unwrap();
-            let (d, _, _, audio) = probe_video_meta(&ffmpeg, Path::new(&res.video_path), 0.0).await;
+            let out_meta = probe_video_detail(&ffmpeg, Path::new(&res.video_path), 0.0).await;
+            let (d, audio) = (out_meta.duration, out_meta.has_audio);
             let want = 3.0 / speed + if mode == "hold" { 1.0 } else { 0.0 };
             assert!(audio && (d - want).abs() < 0.2, "{mode}: {d} vs {want}");
+            let min_fps = if speed > 1.1 { 30.0 } else { 25.0 };
+            assert!(out_meta.fps.unwrap_or(0.0) >= min_fps, "{mode} speed={speed} fps too low: {out_meta:?}");
             let meter = std::process::Command::new(&ffmpeg).args(["-hide_banner", "-nostats", "-i", &res.video_path, "-af", "ebur128", "-f", "null", "-"]).output().unwrap();
             let log = String::from_utf8_lossy(&meter.stderr);
             let lufs = parse_lufs(&log).unwrap_or(f64::NAN);

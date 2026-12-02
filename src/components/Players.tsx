@@ -923,7 +923,15 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
   const [botCheck, setBotCheck] = useState<string | null>(null);
   /** Why the check is being shown: never signed in, the browser's sign-in is unreadable, or SubCast's expired. */
   const [botWhy, setBotWhy] = useState<"ask" | "locked" | "expired">("ask");
-  const signIn = useYouTubeSignIn(() => { const why = botCheck ?? ""; setBotCheck(null); void fallback(why); });
+  const signIn = useYouTubeSignIn(() => {
+    const why = botCheck ?? "";
+    setBotCheck(null);
+    if (mine()) {
+      waiting(true);
+      useStore.getState().set({ playWhenReady: ep.id });
+    }
+    void fallback(why);
+  });
   /** macOS refused access to the browser's data; holds the reason to retry with. */
   const [denied, setDenied] = useState<string | null>(null);
   const [browser, setBrowser] = useState(useStore.getState().settings.ytCookiesBrowser || (IS_MAC ? "chrome" : "firefox"));
@@ -1458,6 +1466,8 @@ function NativeVideo({ ep, src, kind, isLocal, onFullscreen, onFail, onLoaded, o
   const ref = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<any>(null);
   const pendingSeek = useRef<number | null>(null);
+  const wantPlayRef = useRef(false);
+  const tryPlayRef = useRef<() => void>(() => {});
   const rate = useStore((s) => s.settings.playbackRate);
   const [started, setStarted] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -1468,6 +1478,23 @@ function NativeVideo({ ep, src, kind, isLocal, onFullscreen, onFail, onLoaded, o
     let hls: any, dead = false;
     pendingSeek.current = null;
     setStarted(false);
+    const sInit = useStore.getState();
+    wantPlayRef.current = sInit.current?.id === ep.id && (sInit.playing || sInit.playWhenReady === ep.id || !!sInit.loadingSince);
+    const preferHlsJs = kind === "hls" && (src.includes("/p?u=") || !el.canPlayType("application/vnd.apple.mpegurl"));
+    let hlsAttached = !preferHlsJs;
+    const tryPlay = () => {
+      wantPlayRef.current = true;
+      if (useStore.getState().current?.id === ep.id) waiting(true);
+      if (!hlsAttached) return;
+      void el.play().catch((err: any) => {
+        if (dead) return;
+        if (err?.name === "NotAllowedError") {
+          wantPlayRef.current = false;
+          if (useStore.getState().current?.id === ep.id) waiting(false);
+        }
+      });
+    };
+    tryPlayRef.current = tryPlay;
     const reportElementQuality = () => {
       if (dead || !onQuality || hls) return;
       const h = el.videoHeight;
@@ -1509,14 +1536,13 @@ function NativeVideo({ ep, src, kind, isLocal, onFullscreen, onFail, onLoaded, o
     };
     el.addEventListener("loadedmetadata", reportElementQuality);
     el.addEventListener("resize", reportElementQuality);
-    const preferHlsJs = kind === "hls" && (src.includes("/p?u=") || !el.canPlayType("application/vnd.apple.mpegurl"));
     if (kind === "mp4" || !preferHlsJs) {
       el.src = src;
     } else {
       void import("hls.js").then(({ default: Hls }) => {
         if (dead) return;
         if (!Hls.isSupported()) {
-          if (el.canPlayType("application/vnd.apple.mpegurl")) { el.src = src; return; }
+          if (el.canPlayType("application/vnd.apple.mpegurl")) { hlsAttached = true; el.src = src; return; }
           onFail?.();
           return;
         }
@@ -1544,6 +1570,10 @@ function NativeVideo({ ep, src, kind, isLocal, onFullscreen, onFail, onLoaded, o
             if (bestIdx >= 0) hls.startLevel = bestIdx;
           }
           updateHlsQuality();
+          const sNow = useStore.getState();
+          if (el.paused && (wantPlayRef.current || (sNow.current?.id === ep.id && (sNow.playing || sNow.playWhenReady === ep.id || !!sNow.loadingSince)))) {
+            tryPlay();
+          }
         });
         hls.on(Hls.Events.LEVEL_SWITCHED, updateHlsQuality);
         hls.on(Hls.Events.FRAG_LOADED, () => { netRetries = 0; mediaRetries = 0; });
@@ -1574,6 +1604,7 @@ function NativeVideo({ ep, src, kind, isLocal, onFullscreen, onFail, onLoaded, o
         });
         hls.loadSource(src);
         hls.attachMedia(el);
+        hlsAttached = true;
       });
     }
     const handle = {
@@ -1581,24 +1612,43 @@ function NativeVideo({ ep, src, kind, isLocal, onFullscreen, onFail, onLoaded, o
         const clamped = Math.max(0, toPlay(mapOf(ep.id), t));
         if (el.readyState === 0) pendingSeek.current = clamped;
         else el.currentTime = clamped;
-        void el.play().catch(() => {});
+        tryPlay();
       },
       seekRaw: (t: number) => {
         const clamped = Math.max(0, t);
         if (el.readyState === 0) pendingSeek.current = clamped;
         else el.currentTime = clamped;
-        void el.play().catch(() => {});
+        tryPlay();
       },
-      toggle: () => (el.paused ? void el.play().catch(() => {}) : el.pause()),
-      play: () => void el.play().catch(() => {}),
-      pause: () => el.pause(),
+      toggle: () => {
+        const sNow = useStore.getState();
+        const loadingHere = sNow.current?.id === ep.id && !!sNow.loadingSince;
+        if (el.paused && !wantPlayRef.current && !loadingHere) {
+          tryPlay();
+        } else {
+          wantPlayRef.current = false;
+          if (loadingHere) waiting(false);
+          el.pause();
+        }
+      },
+      play: () => tryPlay(),
+      pause: () => {
+        wantPlayRef.current = false;
+        if (useStore.getState().current?.id === ep.id) waiting(false);
+        el.pause();
+      },
       setRate: (r: number) => { el.playbackRate = r; },
       episodeId: ep.id,
     };
     offerPlayer(handle);
     const offVolume = followVolume(el);
     // A stream the WebView can't reach doesn't always fail: it can just never load (length stays "--:--").
-    const stall = window.setTimeout(() => { if (!dead && el.readyState === 0) onFail?.(); }, STALL_WAIT);
+    const stall = window.setTimeout(() => {
+      if (dead) return;
+      const sNow = useStore.getState();
+      const wantedHere = wantPlayRef.current || (sNow.current?.id === ep.id && (!!sNow.loadingSince || sNow.playing || sNow.playWhenReady === ep.id));
+      if (el.readyState === 0 || (wantedHere && el.readyState < 3)) onFail?.();
+    }, STALL_WAIT);
     // Silent-picture check: WebKit counts the bytes it decodes per track. After a few seconds of real playback,
     // pictures decoded with no audio bytes means no sound reaches the speakers even though the file has a track.
     // The counts go to the playback log; a local copy that plays silent hands over to the stream (and is marked
@@ -1626,8 +1676,12 @@ function NativeVideo({ ep, src, kind, isLocal, onFullscreen, onFail, onLoaded, o
     let lastT = el.currentTime;
     let nudged = false;
     const watch = window.setInterval(() => {
-      if (dead || el.paused || el.readyState === 0) { stuckAt = 0; nudged = false; lastT = el.currentTime; return; }
-      if (Math.abs(el.currentTime - lastT) > 0.2) {
+      if (dead || el.readyState === 0) { stuckAt = 0; nudged = false; lastT = el.currentTime; return; }
+      const sNow = useStore.getState();
+      const wantedHere = wantPlayRef.current || (sNow.current?.id === ep.id && (!!sNow.loadingSince || sNow.playing || sNow.playWhenReady === ep.id));
+      if (el.paused && !wantedHere) { stuckAt = 0; nudged = false; lastT = el.currentTime; return; }
+      if (el.paused && wantedHere) tryPlay();
+      if (Math.abs(el.currentTime - lastT) > 0.2 && !el.paused) {
         lastT = el.currentTime;
         stuckAt = 0;
         nudged = false;
@@ -1672,9 +1726,15 @@ function NativeVideo({ ep, src, kind, isLocal, onFullscreen, onFail, onLoaded, o
           const at = pendingSeek.current ?? toPlay(mapOf(ep.id), s.current?.id === ep.id ? s.time : ep.progress);
           pendingSeek.current = null;
           if (at > 2 && (!dur || at < dur - 2)) el.currentTime = at;
-          if (s.current?.id === ep.id && (s.playing || s.playWhenReady === ep.id)) void el.play().catch(() => {});
+          if (wantPlayRef.current || (s.current?.id === ep.id && (s.playing || s.playWhenReady === ep.id || !!s.loadingSince))) tryPlayRef.current();
           track(ep, el.currentTime, dur);
           onLoaded?.();
+        }}
+        onCanPlay={(e) => {
+          const el = e.currentTarget, s = useStore.getState();
+          if (el.paused && (wantPlayRef.current || (s.current?.id === ep.id && (s.playing || s.playWhenReady === ep.id || !!s.loadingSince)))) {
+            tryPlayRef.current();
+          }
         }}
         onTimeUpdate={(e) => {
           if (e.currentTarget.readyState === 0) return;
@@ -1682,7 +1742,7 @@ function NativeVideo({ ep, src, kind, isLocal, onFullscreen, onFail, onLoaded, o
         }}
         onPlay={(e) => { setStarted(true); setPaused(false); useStore.getState().set({ playing: true }); if (e.currentTarget.readyState < 3) waiting(true); }}
         onWaiting={() => waiting(true)}
-        onPlaying={() => { setPaused(false); waiting(false); plog.sound("video", ep.id); }}
+        onPlaying={() => { wantPlayRef.current = false; setPaused(false); waiting(false); plog.sound("video", ep.id); }}
         onPause={(e) => { setPaused(true); waiting(false); useStore.getState().set({ playing: false }); const at = toContent(mapOf(ep.id), e.currentTarget.currentTime).at; void api.setProgress(ep.id, at); notePlaybackProgress(ep, at, (Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : 0) || ep.duration); }}
         onEnded={(e) => { setPaused(false); markEnded(ep, toContent(mapOf(ep.id), Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : e.currentTarget.currentTime).at); if (!consumeEndOfEpisodeSleepTimer()) void playNext(); }} />
       <div className="video-shield" onClick={() => toggleVideo(ep)} onDoubleClick={onFullscreen} />
