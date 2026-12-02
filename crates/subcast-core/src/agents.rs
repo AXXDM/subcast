@@ -8,7 +8,7 @@
 //! request refused. It answers text only. Executables are started directly (never through a shell: a user alias
 //! such as `claude --dangerously-skip-permissions` must not apply), with a PATH that includes the usual install
 //! folders, since apps opened from the Dock don't get the terminal's PATH.
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -454,7 +454,7 @@ impl Rpc {
     async fn spawn(path: &Path, args: &[&str]) -> Result<Rpc> {
         let mut c = command(path);
         c.args(args).current_dir(work_dir()?).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = c.spawn().with_context(|| format!("无法启动 {}", path.display()))?;
+        let mut child = c.spawn().map_err(|e| anyhow!("无法启动 {}：{e}", path.display()))?;
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
@@ -565,14 +565,38 @@ async fn next_event(rpc: &Rpc, cancel: &AtomicBool, started: Instant) -> Result<
 
 // ---- Claude Code: stream-json in, stream-json out ------------------------------------------------------------
 
-struct ClaudeConn { rpc: Rpc }
+struct ClaudeConn { rpc: Rpc, _system_file: TempPromptFile }
+
+struct TempPromptFile(PathBuf);
+
+impl Drop for TempPromptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_system_prompt_file(system: &str) -> Result<TempPromptFile> {
+    let path = std::env::temp_dir().join(format!("subcast-claude-sys-{}.txt", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        f.write_all(system.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(&path, system.as_bytes())?;
+    Ok(TempPromptFile(path))
+}
 
 impl ClaudeConn {
     async fn start(path: &Path, system: &str, model: Option<&str>) -> Result<ClaudeConn> {
+        let sys_file = write_system_prompt_file(system)?;
+        let sys_path = sys_file.0.to_string_lossy().into_owned();
         let mut args = vec!["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-            "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--system-prompt", system];
+            "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--system-prompt-file", &sys_path];
         if let Some(m) = model.filter(|m| !m.is_empty()) { args.extend(["--model", m]); }
-        Ok(ClaudeConn { rpc: Rpc::spawn(path, &args).await? })
+        Ok(ClaudeConn { rpc: Rpc::spawn(path, &args).await?, _system_file: sys_file })
     }
 
     async fn ask(&self, req: &Request<'_>, cancel: Arc<AtomicBool>, on_delta: &(impl Fn(&str) + Send)) -> Result<String> {
@@ -1050,6 +1074,17 @@ mod acp_flag_tests {
         assert!(m.contains("/opt/homebrew/bin/gemini") && m.contains("npm i -g @google/gemini-cli"), "{m}");
         assert!(!m.contains("Unknown argument"));
         assert!(too_old(Kind::Qwen, Path::new("qwen")).to_string().contains("@qwen-code/qwen-code"));
+    }
+
+    #[test]
+    fn writes_and_cleans_up_claude_system_prompt_file() {
+        let path;
+        {
+            let f = write_system_prompt_file("long transcript\n中文测试").unwrap();
+            path = f.0.clone();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "long transcript\n中文测试");
+        }
+        assert!(!path.exists());
     }
 
     /// GEMINI_PATH=/path/to/gemini : starts it the way SubCast does and prints the outcome and the flag it took.

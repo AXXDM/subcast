@@ -40,12 +40,48 @@ export function startMediaSession() {
   safeAction("nexttrack", () => {
     void playNextInQueue();
   });
+  safeAction("previoustrack", () => {
+    const s = useStore.getState();
+    if (s.time > 5) {
+      s.player?.seek(0);
+    } else {
+      const step = s.settings.skipBack ?? 15;
+      s.player?.seek(Math.max(0, s.time - step));
+    }
+  });
+  safeAction("stop", () => {
+    const s = useStore.getState();
+    if (s.player?.pause) s.player.pause();
+    else if (s.playing) s.player?.toggle();
+  });
 
   let lastMetaId = "";
+  let lastId = "";
+  let lastPlaying = false;
+  let lastRate = 1;
+  let lastSec = -1;
+  let lastLen = -1;
+  let lastPosTime = -1;
   let lastPosUpdate = 0;
 
   const sync = () => {
     const { current, playing, time, length, settings } = useStore.getState();
+    const id = current?.id ?? "";
+    const rate = settings.playbackRate || 1;
+    const sec = Math.floor(time);
+    const len = Math.floor(length);
+    if (id === lastId && playing === lastPlaying && rate === lastRate && sec === lastSec && len === lastLen) {
+      return;
+    }
+
+    const stateChanged = id !== lastId || playing !== lastPlaying || rate !== lastRate;
+    const jumped = Math.abs(time - lastPosTime) > 3;
+    lastId = id;
+    lastPlaying = playing;
+    lastRate = rate;
+    lastSec = sec;
+    lastLen = len;
+
     ms.playbackState = !current ? "none" : playing ? "playing" : "paused";
 
     if (current && current.id !== lastMetaId && typeof MediaMetadata !== "undefined") {
@@ -61,12 +97,18 @@ export function startMediaSession() {
     }
 
     const now = Date.now();
-    if (current && length > 0 && now - lastPosUpdate > 1000 && typeof ms.setPositionState === "function") {
+    if (
+      current
+      && length > 0
+      && typeof ms.setPositionState === "function"
+      && (stateChanged || jumped || now - lastPosUpdate > 1000)
+    ) {
       lastPosUpdate = now;
+      lastPosTime = time;
       try {
         ms.setPositionState({
           duration: length,
-          playbackRate: settings.playbackRate || 1,
+          playbackRate: rate,
           position: Math.min(Math.max(0, time), length),
         });
       } catch {

@@ -8,10 +8,10 @@ import { loadSettings } from "./settings";
 import { useStore } from "../store";
 
 interface SyncState {
-  busy: "icloud" | "webdav" | "all" | null;
+  busy: "cloud" | "icloud" | "webdav" | "all" | null;
   status: SyncStatus | null;
   refreshStatus: (customDir?: string) => Promise<SyncStatus | null>;
-  run: (target?: "icloud" | "webdav", opts?: { quiet?: boolean }) => Promise<SyncReport | null>;
+  run: (target?: "cloud" | "icloud" | "webdav", opts?: { quiet?: boolean }) => Promise<SyncReport | null>;
 }
 
 const SYNCED_BLOBS = new Set([
@@ -35,11 +35,14 @@ let lastAutoRun = 0;
 
 function anyEnabled(): boolean {
   const s = useStore.getState().settings.sync;
-  return !!(s?.icloudEnabled || s?.webdavEnabled);
+  return !!(s?.cloudEnabled || s?.icloudEnabled || s?.webdavEnabled);
 }
 
 function summarizeReport(report: SyncReport): { text: string; hasError: boolean } {
-  const errs = report.results.filter((r) => r.error).map((r) => `${r.backend === "icloud" ? "iCloud" : "WebDAV"}：${tr(r.error!)}`);
+  const errs = report.results.filter((r) => r.error).map((r) => {
+    const label = r.backend === "cloud" ? t("云同步") : r.backend === "icloud" ? "iCloud" : "WebDAV";
+    return `${label}：${tr(r.error!)}`;
+  });
   if (errs.length && errs.length === report.results.length) {
     return { text: errs[0], hasError: true };
   }

@@ -1,7 +1,7 @@
 //! Local transcription with whisper.cpp. The recogniser runs in a child process (this same executable started
 //! with `--asr-worker`) so a crash in native code never takes the app down. Audio stays on this computer and is
 //! deleted when the job ends; only the text is kept.
-use crate::model::Segment;
+use crate::model::{Segment, WordTiming};
 use crate::net;
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
@@ -251,33 +251,107 @@ fn adopt_found(data: &Path) {
 }
 
 /// Streams `url` into `dest` (via a .part file), reporting (received, total). Stops when `cancel` is set.
+/// Supports HTTP Range resume on mid-stream drops and falls back to direct connection when proxy fails.
 pub async fn download(url: &str, dest: &Path, cancel: &AtomicBool, mut progress: impl FnMut(u64, Option<u64>)) -> Result<()> {
-    let res = net::client().get(url).send().await?;
-    if !res.status().is_success() { return Err(anyhow!("下载失败（{}）", res.status().as_u16())); }
-    let total = res.content_length();
+    use tokio::io::AsyncSeekExt;
     let part = dest.with_extension("part");
     if let Some(dir) = dest.parent() { tokio::fs::create_dir_all(dir).await?; }
-    let mut file = tokio::fs::File::create(&part).await?;
-    let mut stream = res.bytes_stream();
+    let _ = tokio::fs::remove_file(&part).await;
+
     let mut received = 0u64;
-    let mut last = std::time::Instant::now();
-    while let Some(chunk) = stream.next().await {
+    let mut total: Option<u64> = None;
+    let mut use_direct = false;
+    let mut last_err = anyhow!("下载失败");
+
+    for attempt in 0..4u64 {
         if cancel.load(Ordering::Relaxed) {
-            drop(file);
             let _ = tokio::fs::remove_file(&part).await;
             return Err(anyhow!("已取消"));
         }
-        let chunk = chunk?;
-        file.write_all(&chunk).await?;
-        received += chunk.len() as u64;
-        if last.elapsed().as_millis() > 200 { progress(received, total); last = std::time::Instant::now(); }
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(400 * attempt)).await;
+        }
+        let client = if use_direct { net::direct() } else { net::client() };
+        let mut req = client.get(url);
+        if received > 0 {
+            req = req.header("Range", format!("bytes={received}-"));
+        }
+        let res = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = e.into();
+                if !use_direct { use_direct = true; }
+                continue;
+            }
+        };
+        if !res.status().is_success() {
+            let code = res.status().as_u16();
+            if received > 0 && code == 416 {
+                received = 0;
+                let _ = tokio::fs::remove_file(&part).await;
+                continue;
+            }
+            if (code == 403 || code == 429 || code >= 500) && !use_direct {
+                use_direct = true;
+            }
+            last_err = anyhow!("下载失败（{}）", code);
+            if code < 500 && code != 429 && attempt >= 1 { break; }
+            continue;
+        }
+        let is_partial = res.status().as_u16() == 206;
+        if !is_partial {
+            received = 0;
+            total = res.content_length();
+        } else if total.is_none() {
+            total = res.content_length().map(|len| received + len);
+        }
+        let mut file = if is_partial && received > 0 {
+            let mut f = tokio::fs::OpenOptions::new().create(true).write(true).open(&part).await?;
+            f.seek(std::io::SeekFrom::Start(received)).await?;
+            f
+        } else {
+            tokio::fs::File::create(&part).await?
+        };
+        let mut stream = res.bytes_stream();
+        let mut last = std::time::Instant::now();
+        let mut failed_mid = false;
+        while let Some(chunk) = stream.next().await {
+            if cancel.load(Ordering::Relaxed) {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(anyhow!("已取消"));
+            }
+            match chunk {
+                Ok(bytes) => {
+                    file.write_all(&bytes).await?;
+                    received += bytes.len() as u64;
+                    if last.elapsed().as_millis() > 200 {
+                        progress(received, total);
+                        last = std::time::Instant::now();
+                    }
+                }
+                Err(e) => {
+                    last_err = e.into();
+                    failed_mid = true;
+                    break;
+                }
+            }
+        }
+        file.flush().await?;
+        drop(file);
+        if failed_mid { continue; }
+        if let Some(t) = total {
+            if received < t {
+                last_err = anyhow!("下载不完整");
+                continue;
+            }
+        }
+        tokio::fs::rename(&part, dest).await?;
+        progress(received, total);
+        return Ok(());
     }
-    file.flush().await?;
-    drop(file);
-    if let Some(t) = total { if received < t { return Err(anyhow!("下载不完整")); } }
-    tokio::fs::rename(&part, dest).await?;
-    progress(received, total);
-    Ok(())
+    let _ = tokio::fs::remove_file(&part).await;
+    Err(last_err)
 }
 
 pub async fn download_model(data: &Path, id: &str, cancel: &AtomicBool, mirror_first: bool, mut progress: impl FnMut(u64, Option<u64>)) -> Result<()> {
@@ -328,6 +402,14 @@ async fn install_ytdlp_from(data: &Path, sources: &[&str], cancel: &AtomicBool, 
     let dest = data.join("bin").join(exe("yt-dlp"));
     let mut failure = None;
     for &base in sources {
+        #[cfg(target_os = "macos")]
+        {
+            match fetch_checked_macos_zip(base, &dest, cancel, &mut progress).await {
+                Ok(()) => { failure = None; break; }
+                Err(e) if e.to_string().contains("已取消") => return Err(e),
+                Err(_) => {}
+            }
+        }
         match fetch_checked(base, name, &dest, cancel, &mut progress).await {
             Ok(()) => { failure = None; break; }
             Err(e) if e.to_string().contains("已取消") => return Err(e),
@@ -338,9 +420,83 @@ async fn install_ytdlp_from(data: &Path, sources: &[&str], cancel: &AtomicBool, 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
+        if let Ok(real) = std::fs::canonicalize(&dest) {
+            let _ = std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    // Warm Gatekeeper / security scan once in background on macOS so the first real video run is fast.
+    #[cfg(target_os = "macos")]
+    {
+        let warm = dest.clone();
+        tokio::spawn(async move { let _ = ytdlp_version(&warm).await; });
     }
     Ok(dest)
+}
+
+#[cfg(target_os = "macos")]
+async fn fetch_checked_macos_zip(base: &str, dest: &Path, cancel: &AtomicBool, progress: &mut impl FnMut(u64, Option<u64>)) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let name = "yt-dlp_macos.zip";
+    let sums = net::get_text(&format!("{base}/SHA2-256SUMS")).await?;
+    let want = sums.lines().find_map(|l| {
+        let mut it = l.split_whitespace();
+        let (hash, file) = (it.next()?, it.next()?);
+        (file.trim_start_matches('*') == name).then(|| hash.to_lowercase())
+    }).ok_or_else(|| anyhow!("校验清单里没有 {name}"))?;
+    let archive = dest.with_extension("zip.download");
+    download(&format!("{base}/{name}"), &archive, cancel, |a, b| progress(a, b)).await?;
+    let got = hex::encode(Sha256::digest(tokio::fs::read(&archive).await?));
+    if got != want {
+        let _ = tokio::fs::remove_file(&archive).await;
+        return Err(anyhow!("yt-dlp 校验失败（{base}）"));
+    }
+    let bin_dir = dest.parent().ok_or_else(|| anyhow!("无效安装路径"))?;
+    let folder = bin_dir.join("yt-dlp-dir");
+    let staging = bin_dir.join("yt-dlp-dir.tmp");
+    let archive_c = archive.clone();
+    let staging_c = staging.clone();
+    let exec_rel = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let _ = std::fs::remove_dir_all(&staging_c);
+        std::fs::create_dir_all(&staging_c)?;
+        let f = std::fs::File::open(&archive_c)?;
+        let mut zip = zip::ZipArchive::new(f)?;
+        let mut found_exec: Option<PathBuf> = None;
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else { continue };
+            let target = staging_c.join(&rel);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&target)?;
+            } else {
+                if let Some(p) = target.parent() { std::fs::create_dir_all(p)?; }
+                let mut out = std::fs::File::create(&target)?;
+                std::io::copy(&mut entry, &mut out)?;
+                #[cfg(unix)]
+                if let Some(mode) = entry.unix_mode() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode | 0o644));
+                }
+                if rel.file_name().is_some_and(|n| n == "yt-dlp_macos")
+                    && !rel.components().any(|c| c.as_os_str() == "_internal")
+                {
+                    found_exec = Some(rel);
+                }
+            }
+        }
+        found_exec.ok_or_else(|| anyhow!("yt-dlp_macos.zip 缺少可执行文件"))
+    }).await??;
+    let _ = tokio::fs::remove_file(&archive).await;
+    let _ = tokio::fs::remove_dir_all(&folder).await;
+    tokio::fs::rename(&staging, &folder).await?;
+    let target_exec = folder.join(&exec_rel);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target_exec, std::fs::Permissions::from_mode(0o755))?;
+        let _ = tokio::fs::remove_file(dest).await;
+        std::os::unix::fs::symlink(Path::new("yt-dlp-dir").join(&exec_rel), dest)?;
+    }
+    Ok(())
 }
 
 async fn fetch_checked(base: &str, name: &str, dest: &Path, cancel: &AtomicBool, progress: &mut impl FnMut(u64, Option<u64>)) -> Result<()> {
@@ -358,6 +514,7 @@ async fn fetch_checked(base: &str, name: &str, dest: &Path, cancel: &AtomicBool,
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(anyhow!("yt-dlp 校验失败（{base}）"));
     }
+    let _ = tokio::fs::remove_file(dest).await;
     tokio::fs::rename(&tmp, dest).await?;
     Ok(())
 }
@@ -392,7 +549,7 @@ pub async fn ytdlp_version(bin: &Path) -> Option<String> {
     cmd.arg("--version").kill_on_drop(true);
     #[cfg(windows)]
     { cmd.creation_flags(0x08000000); }
-    let out = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output()).await.ok()?.ok()?;
+    let out = tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output()).await.ok()?.ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -400,7 +557,11 @@ pub async fn ytdlp_version(bin: &Path) -> Option<String> {
 pub async fn update_ytdlp(data: &Path, force: bool) -> Result<bool> {
     let own = data.join("bin").join(exe("yt-dlp"));
     let stamp = data.join("bin").join("yt-dlp.checked");
-    let fresh = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() < 86_400);
+    #[cfg(target_os = "macos")]
+    let needs_folder = std::fs::symlink_metadata(&own).is_ok_and(|m| !m.file_type().is_symlink());
+    #[cfg(not(target_os = "macos"))]
+    let needs_folder = false;
+    let fresh = !needs_folder && std::fs::metadata(&stamp).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() < 86_400);
     if !force && fresh { return Ok(false); }
     if force && std::fs::metadata(&stamp).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() < 600) {
         return Ok(false); // a forced check already ran a few minutes ago
@@ -418,7 +579,7 @@ pub async fn update_ytdlp(data: &Path, force: bool) -> Result<bool> {
     };
     if latest.is_empty() { return Ok(false); }
     // Never back to an older one: a copy taken from GitHub stays when only the stale mirror answers later.
-    if own.is_file() && ytdlp_version(&own).await.is_some_and(|cur| cur == latest || newer_version(&cur, &latest)) { return Ok(false); }
+    if !needs_folder && own.is_file() && ytdlp_version(&own).await.is_some_and(|cur| cur == latest || newer_version(&cur, &latest)) { return Ok(false); }
     install_ytdlp_from(data, sources, &AtomicBool::new(false), |_, _| {}).await?;
     Ok(true)
 }
@@ -450,9 +611,16 @@ where F: Fn(PathBuf) -> Fut, Fut: std::future::Future<Output = Result<T>> {
     let bin = ytdlp(data).await?;
     match job(bin.clone()).await {
         Ok(v) => Ok(v),
-        // Cancelled, timed out, asked to sign in, or a live stream: a newer yt-dlp wouldn't help, and
-        // updating would only double the wait — the listener would see a timeout instead of the real reason.
-        Err(e) if e.to_string().contains("已取消") || e.to_string().contains("超时") || e.to_string().contains("正在直播或首映中") || needs_sign_in(&e.to_string()) => Err(e),
+        // Cancelled, timed out, bot-check, or live-stream-skipped: updating yt-dlp wouldn't help and wastes time.
+        Err(e) if {
+            let msg = e.to_string();
+            msg.contains("已取消") // i18n-ignore
+                || msg.contains("超时") // i18n-ignore
+                || msg.contains("正在直播或首映中") // i18n-ignore
+                || bot_check(&msg)
+                || msg.contains("不是机器人") // i18n-ignore
+                || msg.contains(YT_SIGN_IN_AGAIN)
+        } => Err(e), // i18n-ignore
         Err(e) => match update_ytdlp(data, true).await {
             Ok(true) => job(data.join("bin").join(exe("yt-dlp"))).await,
             _ => Err(e),
@@ -462,6 +630,13 @@ where F: Fn(PathBuf) -> Fut, Fut: std::future::Future<Output = Result<T>> {
 /// The browser whose YouTube sign-in yt-dlp may use when YouTube asks to "confirm you're not a bot" (Settings ›
 /// 通用; empty = never). Read from the browser each time, never stored by SubCast.
 pub static YT_BROWSER: parking_lot::RwLock<String> = parking_lot::RwLock::new(String::new());
+
+/// Remembers if YouTube flagged the current IP in this session so subsequent yt-dlp runs skip wasted no-cookie tries.
+static YT_NEEDS_COOKIES: AtomicBool = AtomicBool::new(false);
+
+pub fn reset_cookie_hint() {
+    YT_NEEDS_COOKIES.store(false, Ordering::Relaxed);
+}
 
 /// Explicit Netscape cookie file path supplied by CLI or settings (never deleted by SubCast).
 pub static YT_COOKIES_FILE: once_cell::sync::Lazy<parking_lot::RwLock<Option<PathBuf>>> =
@@ -496,70 +671,61 @@ pub fn ytdlp_command(ytdlp: &Path) -> tokio::process::Command {
     {
         cmd.creation_flags(0x08000000);
         cmd.args(["--encoding", "utf-8"]);
+        cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
     }
     cmd.kill_on_drop(true);
     cmd
 }
 
-/// Runs a yt-dlp job and, when YouTube answers with its "confirm you're not a bot" check, tries a configured
-/// cookies file, the desktop WebView sign-in, or the listener's browser sign-in — and only then another client,
-/// which costs another cold start (about 15–25 s) and rarely defeats a bot check on its own.
+/// Runs a yt-dlp job and, when YouTube answers with its "confirm you're not a bot" check, tries other YouTube
+/// clients, then a configured cookies file, desktop WebView sign-in, or the listener's browser sign-in.
 pub async fn with_bot_fallback<T, F, Fut>(job: F) -> Result<T>
 where F: Fn(Vec<String>) -> Fut, Fut: std::future::Future<Output = Result<T>> {
-    let browser = YT_BROWSER.read().clone();
-    // This network needed the browser's sign-in a moment ago: go straight there instead of spending 15 s on the
-    // request that would fail the same way (and count once more against the connection).
-    if !browser.is_empty() && browser_proven() {
-        if let Ok(v) = with_browser_cookies(&job, &browser).await { return Ok(v); }
-    }
-    match job(vec![]).await {
-        Ok(v) => Ok(v),
-        Err(e) if !bot_check(&e.to_string()) => Err(e),
-        Err(_) => {
-            // Bound first: an `if let` scrutinee keeps its temporaries (the read guard) alive for the whole block,
-            // which would make this future non-Send across the `.await` below.
-            let file_cookie = YT_COOKIES_FILE.read().clone().filter(|p| p.is_file());
-            if let Some(jar) = file_cookie {
-                return job(vec!["--cookies".into(), jar.to_string_lossy().into_owned()]).await
-                    .map_err(|e| if bot_check(&e.to_string()) { anyhow!(YT_SIGN_IN_AGAIN) } else { e });
-            }
-            // Signed in to YouTube in SubCast: that sign-in first, it needs no browser.
-            if let Some(provider) = COOKIE_PROVIDER.get() {
-                if let Some(jar) = provider().await {
-                    let r = job(vec!["--cookies".into(), jar.to_string_lossy().into_owned()]).await;
-                    let _ = std::fs::remove_file(&jar);
-                    return r.map_err(|e| if bot_check(&e.to_string()) { anyhow!(YT_SIGN_IN_AGAIN) } else { e });
-                }
-            }
-            if !browser.is_empty() {
-                return with_browser_cookies(&job, &browser).await;
-            }
-            // Nothing to sign in with: another client can still play some videos without an account.
-            let alt = vec!["--extractor-args".to_string(), "youtube:player_client=tv,web_safari,mweb".to_string()];
-            job(alt).await.map_err(|e| if bot_check(&e.to_string()) { anyhow!(YT_NEEDS_SIGN_IN) } else { e })
+    let try_cookies = || async {
+        let file_cookie = YT_COOKIES_FILE.read().clone().filter(|p| p.is_file());
+        if let Some(jar) = file_cookie {
+            return Some(job(vec!["--cookies".into(), jar.to_string_lossy().into_owned()]).await);
         }
-    }
-}
+        if let Some(provider) = COOKIE_PROVIDER.get() {
+            if let Some(jar) = provider().await {
+                let r = job(vec!["--cookies".into(), jar.to_string_lossy().into_owned()]).await;
+                let _ = std::fs::remove_file(&jar);
+                return Some(r.map_err(|e3| if bot_check(&e3.to_string()) { anyhow!(YT_SIGN_IN_AGAIN) } else { e3 }));
+            }
+        }
+        None
+    };
 
-/// One lookup with the listener's browser sign-in. macOS may refuse the browser's data folder; that error is
-/// passed through so the interface can offer the permission instead of blaming the video.
-async fn with_browser_cookies<T, F, Fut>(job: &F, browser: &str) -> Result<T>
-where F: Fn(Vec<String>) -> Fut, Fut: std::future::Future<Output = Result<T>> {
-    let b = browser.to_string();
-    tokio::task::spawn_blocking(move || crate::import::ensure_browser_access(&b)).await??;
-    match job(vec!["--cookies-from-browser".into(), browser.to_string()]).await {
-        // Remembered, so the next lookup skips the doomed request first (30 minutes).
-        Ok(v) => { note_browser_worked(); Ok(v) }
-        Err(e) => {
-            let m = e.to_string();
-            if bot_check(&m) {
-                return Err(anyhow!("YouTube 仍然要求验证。请在 {browser} 里打开 youtube.com 确认已登录后再试"));
-            }
-            if browser_locked(&m) {
-                return Err(anyhow!("YouTube 要求验证「不是机器人」。{browser} 把登录信息加密了，SubCast 读不到，请在 SubCast 里登录 YouTube"));
-            }
-            Err(e)
+    if YT_NEEDS_COOKIES.load(Ordering::Relaxed) {
+        if let Some(res) = try_cookies().await {
+            return res;
         }
+    }
+
+    match job(vec![]).await {
+        Err(e) if bot_check(&e.to_string()) => {
+            let alt = vec!["--extractor-args".to_string(), "youtube:player_client=tv,web_safari,mweb".to_string()];
+            match job(alt).await {
+                Err(e2) if bot_check(&e2.to_string()) => {
+                    YT_NEEDS_COOKIES.store(true, Ordering::Relaxed);
+                    if let Some(res) = try_cookies().await {
+                        return res;
+                    }
+                    let browser = YT_BROWSER.read().clone();
+                    if browser.is_empty() { return Err(anyhow!("YouTube 要求验证「不是机器人」。请在 SubCast 里登录 YouTube，或在设置中选一个已登录 YouTube 的浏览器再试")); }
+                    { let b = browser.clone(); tokio::task::spawn_blocking(move || crate::import::ensure_browser_access(&b)).await??; }
+                    job(vec!["--cookies-from-browser".into(), browser.clone()]).await
+                        .map_err(|e3| {
+                            let m = e3.to_string();
+                            if bot_check(&m) { anyhow!("YouTube 仍然要求验证。请在 {browser} 里打开 youtube.com 确认已登录后再试") }
+                            else if browser_locked(&m) { anyhow!("YouTube 要求验证「不是机器人」。{browser} 把登录信息加密了，SubCast 读不到，请在 SubCast 里登录 YouTube") }
+                            else { e3 }
+                        })
+                }
+                other => other,
+            }
+        }
+        other => other,
     }
 }
 
@@ -582,50 +748,98 @@ fn knows_js_runtimes(ytdlp: &Path) -> bool {
     ok
 }
 
-/// What to tell the listener when YouTube wants a sign-in and SubCast has no usable one.
-pub const YT_NEEDS_SIGN_IN: &str = "YouTube 要求验证「不是机器人」。选一个已登录 YouTube 的浏览器，SubCast 借用它的登录再试"; // i18n-ignore (the interface shows its own text)
-
 /// The sign-in made in SubCast no longer satisfies YouTube (signed out elsewhere, or expired).
 pub const YT_SIGN_IN_AGAIN: &str = "YouTube 要求验证「不是机器人」。在 SubCast 里登录的 YouTube 已失效，请重新登录"; // i18n-ignore (the interface shows its own text)
 
-/// Videos YouTube just asked to sign in for, and until when. The player can ask twice (a remount, the retry
-/// button, two actions racing); the second lookup would otherwise queue behind the first and run yt-dlp again,
-/// pushing the pair past the caller's timeout — which then reports "获取视频地址超时" instead of the sign-in.
-static SIGN_IN_UNTIL: once_cell::sync::Lazy<parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
-    once_cell::sync::Lazy::new(Default::default);
-/// Long enough to absorb a second lookup in flight; short enough that signing in and pressing play again works.
-const SIGN_IN_MEMORY: std::time::Duration = std::time::Duration::from_secs(120);
-
-fn sign_in_recent(video_id: &str) -> bool {
-    let mut m = SIGN_IN_UNTIL.lock();
-    m.retain(|_, at| at.elapsed() < SIGN_IN_MEMORY);
-    m.contains_key(video_id)
-}
-
-fn note_sign_in(video_id: &str) {
-    SIGN_IN_UNTIL.lock().insert(video_id.to_string(), std::time::Instant::now());
-}
-
-/// Either yt-dlp's English "confirm you're not a bot", or one of the sign-in texts this module produces.
-fn needs_sign_in(msg: &str) -> bool { bot_check(msg) || msg.contains("不是机器人") } // i18n-ignore (a match, not text shown)
-
-/// Until when the browser's sign-in is known to be what YouTube wants from this network. Set after a lookup
-/// with browser cookies succeeded, cleared by nothing but time: the plain request would fail the same way.
-static BROWSER_PROVEN: once_cell::sync::Lazy<parking_lot::Mutex<Option<std::time::Instant>>> =
-    once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
-const BROWSER_PROVEN_FOR: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-
-fn browser_proven() -> bool { BROWSER_PROVEN.lock().is_some_and(|at| at.elapsed() < BROWSER_PROVEN_FOR) }
-fn note_browser_worked() { *BROWSER_PROVEN.lock() = Some(std::time::Instant::now()); }
-
 /// yt-dlp could not read the browser's cookies because the browser encrypts them for itself (Chrome 127+ on
 /// Windows, yt-dlp issue 10927), or the browser holds its cookie file open.
-fn browser_locked(msg: &str) -> bool {
+pub(crate) fn browser_locked(msg: &str) -> bool {
     let m = msg.to_lowercase();
-    m.contains("dpapi") || m.contains("failed to decrypt") || m.contains("app-bound") || m.contains("could not copy") && m.contains("cookie")
+    m.contains("dpapi")
+        || m.contains("failed to decrypt")
+        || m.contains("app-bound")
+        || m.contains("v20")
+        || m.contains("cookie database")
+        || (m.contains("could not copy") && (m.contains("cookie") || m.contains("chrome") || m.contains("edge")))
 }
 
 fn bot_check(msg: &str) -> bool { let m = msg.to_lowercase(); m.contains("confirm you") && m.contains("bot") || m.contains("sign in to confirm") }
+
+#[derive(Default)]
+struct StderrPicker {
+    last_error: Option<String>,
+    last_line: String,
+}
+
+impl StderrPicker {
+    fn push(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.starts_with("ERROR:") {
+            self.last_error = Some(trimmed.to_string());
+        }
+        self.last_line = trimmed.to_string();
+    }
+
+    fn finish(self) -> String {
+        self.last_error.unwrap_or(self.last_line)
+    }
+}
+
+/// Picks the most useful error line from buffered yt-dlp stderr bytes, tolerating non-UTF-8 locales (e.g. GBK on Windows).
+pub fn pick_ytdlp_error(stderr: &[u8]) -> String {
+    let mut picker = StderrPicker::default();
+    for line in String::from_utf8_lossy(stderr).lines() {
+        picker.push(line);
+    }
+    picker.finish()
+}
+
+/// Reads yt-dlp stderr line-by-line as raw bytes so non-UTF-8 characters never abort reading and drop later `ERROR:` lines.
+async fn read_ytdlp_stderr_from<R: tokio::io::AsyncRead + Unpin>(stream: R) -> String {
+    let mut picker = StderrPicker::default();
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    while matches!(reader.read_until(b'\n', &mut buf).await, Ok(n) if n > 0) {
+        picker.push(&String::from_utf8_lossy(&buf));
+        buf.clear();
+    }
+    picker.finish()
+}
+
+/// Reads yt-dlp `--newline` stdout line-by-line as raw bytes so non-UTF-8 paths/titles never stop progress updates.
+async fn read_ytdlp_progress_from<R: tokio::io::AsyncRead + Unpin>(
+    stream: R,
+    tx: tokio::sync::mpsc::UnboundedSender<f64>,
+    live_flag: Option<Arc<AtomicBool>>,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    while matches!(reader.read_until(b'\n', &mut buf).await, Ok(n) if n > 0) {
+        let line = String::from_utf8_lossy(&buf);
+        if let Some(flag) = &live_flag {
+            if line.contains("does not pass filter (!is_live)") {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Some(v) = parse_ytdlp_progress(&line) {
+            let _ = tx.send(v);
+        }
+        buf.clear();
+    }
+}
+
+/// Spawns a background task to read yt-dlp stderr while keeping the most relevant error line.
+pub fn spawn_ytdlp_stderr_tail(stderr: Option<tokio::process::ChildStderr>) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        match stderr {
+            Some(s) => read_ytdlp_stderr_from(s).await,
+            None => String::new(),
+        }
+    })
+}
 
 fn parse_ytdlp_progress(line: &str) -> Option<f64> {
     if line.contains("[download]") {
@@ -703,20 +917,11 @@ async fn youtube_audio_with(
     let live_skipped = Arc::new(AtomicBool::new(false));
     let live_flag = live_skipped.clone();
     let reader = tokio::spawn(async move {
-        let Some(s) = stdout else { return };
-        let mut lines = BufReader::new(s).lines();
-        while let Ok(Some(l)) = lines.next_line().await {
-            if l.contains("does not pass filter (!is_live)") {
-                live_flag.store(true, Ordering::Relaxed);
-            }
-            if let Some(p) = parse_ytdlp_progress(&l) { let _ = tx.send(p); }
+        if let Some(s) = stdout {
+            read_ytdlp_progress_from(s, tx, Some(live_flag)).await;
         }
     });
-    let tail = tokio::spawn(async move {
-        let mut text = String::new();
-        if let Some(s) = stderr { let mut lines = BufReader::new(s).lines(); while let Ok(Some(l)) = lines.next_line().await { text = l; } }
-        text
-    });
+    let tail = spawn_ytdlp_stderr_tail(stderr);
     loop {
         while let Ok(p) = rx.try_recv() { progress(p); }
         if cancel.load(Ordering::Relaxed) { let _ = child.kill().await; return Err(anyhow!("已取消")); }
@@ -742,24 +947,35 @@ async fn youtube_audio_with(
     Err(anyhow!("没有找到下载的音频"))
 }
 
-/// Downloads a video to keep (720p H.264 with the original AAC sound, one mp4) so a saved video episode plays
+/// Downloads a video to keep (H.264 with the original AAC sound, one mp4) so a saved video episode plays
 /// from disk. Without FFmpeg to join the two streams, format 18 (360p, already one file) is the fallback.
 /// `progress` gets 0–1 from yt-dlp's own percentages (picture first, then sound).
 pub async fn youtube_video(ytdlp: &Path, ffmpeg: Option<&Path>, video_id: &str, dir: &Path, cancel: Arc<AtomicBool>, progress: impl Fn(f64) + Send + Sync + Clone + 'static) -> Result<PathBuf> {
+    youtube_video_max(ytdlp, ffmpeg, video_id, 720, dir, cancel, progress).await
+}
+
+/// Downloads a video capped at `max_h` vertical pixels (clamped 360–2160) so offline cache honors user quality.
+pub async fn youtube_video_max(ytdlp: &Path, ffmpeg: Option<&Path>, video_id: &str, max_h: u32, dir: &Path, cancel: Arc<AtomicBool>, progress: impl Fn(f64) + Send + Sync + Clone + 'static) -> Result<PathBuf> {
+    let max_h = max_h.clamp(360, 2160);
     with_bot_fallback(|extra| {
         let (c, p) = (cancel.clone(), progress.clone());
-        async move { youtube_video_with(ytdlp, ffmpeg, video_id, dir, c, &extra, p).await }
+        async move { youtube_video_with(ytdlp, ffmpeg, video_id, max_h, dir, c, &extra, p).await }
     }).await
 }
 
-async fn youtube_video_with(ytdlp: &Path, ffmpeg: Option<&Path>, video_id: &str, dir: &Path, cancel: Arc<AtomicBool>, extra: &[String], progress: impl Fn(f64)) -> Result<PathBuf> {
+async fn youtube_video_with(ytdlp: &Path, ffmpeg: Option<&Path>, video_id: &str, max_h: u32, dir: &Path, cancel: Arc<AtomicBool>, extra: &[String], progress: impl Fn(f64)) -> Result<PathBuf> {
     tokio::fs::create_dir_all(dir).await?;
     let template = dir.join(format!("{video_id}.%(ext)s"));
     warm_ytdlp(ytdlp).await;
     let mut cmd = ytdlp_command(ytdlp);
     match ffmpeg {
         // yt-dlp's format sort puts the original-language audio first, so an AI dub isn't what gets saved.
-        Some(ff) => { cmd.args(["-f", "bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=720][vcodec^=avc1]+bestaudio/best[height<=720][ext=mp4]/18/best", "--merge-output-format", "mp4", "--ffmpeg-location"]).arg(ff); }
+        Some(ff) => {
+            let fmt = format!(
+                "bestvideo[height<={max_h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<={max_h}][vcodec^=avc1]+bestaudio/best[height<={max_h}][ext=mp4]/18/best"
+            );
+            cmd.args(["-f", &fmt, "--merge-output-format", "mp4", "--postprocessor-args", "ffmpeg:-movflags +faststart", "--ffmpeg-location"]).arg(ff);
+        }
         None => { cmd.args(["-f", "18/best[ext=mp4]/best"]); }
     }
     cmd.args(["--no-playlist", "--no-part", "--newline"]).args(extra).arg("-o").arg(&template);
@@ -768,18 +984,11 @@ async fn youtube_video_with(ytdlp: &Path, ffmpeg: Option<&Path>, video_id: &str,
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<f64>();
     let reader = tokio::spawn(async move {
-        let Some(s) = stdout else { return };
-        let re = regex::Regex::new(r"\[download\]\s+([\d.]+)%").unwrap();
-        let mut lines = BufReader::new(s).lines();
-        while let Ok(Some(l)) = lines.next_line().await {
-            if let Some(v) = re.captures(&l).and_then(|c| c[1].parse::<f64>().ok()) { let _ = tx.send(v / 100.0); }
+        if let Some(s) = stdout {
+            read_ytdlp_progress_from(s, tx, None).await;
         }
     });
-    let tail = tokio::spawn(async move {
-        let mut text = String::new();
-        if let Some(s) = stderr { let mut lines = BufReader::new(s).lines(); while let Ok(Some(l)) = lines.next_line().await { text = l; } }
-        text
-    });
+    let tail = spawn_ytdlp_stderr_tail(stderr);
     // Picture then sound, each 0–100%: the picture is most of the bytes.
     let (mut part, mut last) = (0usize, 0.0f64);
     loop {
@@ -864,6 +1073,14 @@ pub mod streams {
         }
     }
 
+    pub fn clear() {
+        let mut map = MAP.lock();
+        if !map.is_empty() {
+            map.clear();
+            if let (Some(f), Ok(b)) = (FILE.get(), serde_json::to_vec(&*map)) { let _ = std::fs::write(f, b); }
+        }
+    }
+
     pub fn put(key: &str, url: &str) {
         let t = now();
         let until = expiry(url).map(|e| e.saturating_sub(MARGIN)).unwrap_or(t + DEFAULT_LIFE);
@@ -918,7 +1135,7 @@ async fn stream_once(ytdlp: &Path, video_id: &str, hls: bool, extra: &[String]) 
     cmd.arg(format!("https://www.youtube.com/watch?v={video_id}"));
     let out = tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output()).await.map_err(|_| anyhow!("获取视频地址超时"))?.context("无法启动 yt-dlp")?;
     let info: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| {
-        anyhow!("无法获取视频地址：{}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("").chars().take(200).collect::<String>())
+        anyhow!("无法获取视频地址：{}", pick_ytdlp_error(&out.stderr).chars().take(200).collect::<String>())
     })?;
     if let Some(d) = info["duration"].as_f64().filter(|d| *d > 0.0) { DURATIONS.lock().insert(video_id.to_string(), d); }
     let formats = info["formats"].as_array().cloned().unwrap_or_default();
@@ -932,8 +1149,12 @@ async fn stream_once(ytdlp: &Path, video_id: &str, hls: bool, extra: &[String]) 
 
 fn collect_ytdlp_tracks(obj: Option<&serde_json::Map<String, serde_json::Value>>, auto: bool, out: &mut Vec<crate::youtube::Track>) {
     let Some(map) = obj else { return };
+    let orig_only = auto && map.keys().any(|k| k.ends_with("-orig"));
     for (lang, list) in map {
         if lang == "live_chat" {
+            continue;
+        }
+        if orig_only && !lang.ends_with("-orig") {
             continue;
         }
         let Some(entries) = list.as_array() else { continue };
@@ -999,6 +1220,7 @@ pub fn parse_ytdlp_video_info(v: &serde_json::Value) -> Result<crate::youtube::V
         original_language,
         channel_id,
         author_url,
+        playability_error: None,
     })
 }
 
@@ -1012,19 +1234,97 @@ async fn youtube_video_info_with(ytdlp: &Path, video_id: &str, extra: &[String])
         .map_err(|_| anyhow!("获取视频信息超时"))?
         .context("无法启动 yt-dlp")?;
     if !out.status.success() {
-        let reason = String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("").chars().take(200).collect::<String>();
+        let reason = pick_ytdlp_error(&out.stderr).chars().take(200).collect::<String>();
         return Err(anyhow!("YouTube 无法访问该视频：{reason}"));
     }
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| {
-        let reason = String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("").chars().take(200).collect::<String>();
+        let reason = pick_ytdlp_error(&out.stderr).chars().take(200).collect::<String>();
         anyhow!("YouTube 无法访问该视频：{reason}")
     })?;
     parse_ytdlp_video_info(&v)
 }
 
-/// Fetches a video's metadata and official subtitle tracks via yt-dlp (with bot-check + cookie fallbacks).
+/// Fetches a video's metadata and official subtitle tracks via yt-dlp (with bot-check + cookie fallbacks),
+/// cached briefly in memory so multiple episode calls share one yt-dlp invocation.
 pub async fn youtube_video_info(ytdlp: &Path, video_id: &str) -> Result<crate::youtube::VideoInfo> {
-    with_bot_fallback(|extra| async move { youtube_video_info_with(ytdlp, video_id, &extra).await }).await
+    static CACHE: once_cell::sync::Lazy<parking_lot::Mutex<std::collections::HashMap<String, (std::time::Instant, crate::youtube::VideoInfo)>>> = once_cell::sync::Lazy::new(Default::default);
+    if let Some((at, info)) = CACHE.lock().get(video_id) {
+        if at.elapsed() < std::time::Duration::from_secs(300) {
+            return Ok(info.clone());
+        }
+    }
+    let info = with_bot_fallback(|extra| async move { youtube_video_info_with(ytdlp, video_id, &extra).await }).await?;
+    {
+        let mut cache = CACHE.lock();
+        if cache.len() >= 32 {
+            cache.retain(|_, (at, _)| at.elapsed() < std::time::Duration::from_secs(300));
+            if cache.len() >= 32 { cache.clear(); }
+        }
+        cache.insert(video_id.to_string(), (std::time::Instant::now(), info.clone()));
+    }
+    Ok(info)
+}
+
+#[derive(Clone, Debug)]
+pub struct FlatVideo {
+    pub video_id: String,
+    pub title: String,
+    pub published: Option<i64>,
+    pub duration: Option<f64>,
+    pub cover: Option<String>,
+}
+
+fn parse_flat_date(v: &serde_json::Value) -> Option<i64> {
+    if let Some(ts) = v["timestamp"].as_i64().or_else(|| v["release_timestamp"].as_i64()) {
+        return Some(ts);
+    }
+    let raw = v["upload_date"].as_str()?;
+    let date = chrono::NaiveDate::parse_from_str(raw.trim(), "%Y%m%d").ok()?;
+    date.and_hms_opt(0, 0, 0).map(|dt| dt.and_utc().timestamp())
+}
+
+/// Lists older videos from a YouTube channel or playlist via `yt-dlp --flat-playlist`.
+pub async fn youtube_channel_episodes(ytdlp: &Path, url: &str, start: usize, end: usize) -> Result<(Vec<FlatVideo>, bool)> {
+    warm_ytdlp(ytdlp).await;
+    let mut cmd = ytdlp_command(ytdlp);
+    cmd.args(["--flat-playlist", "-J", "--no-warnings", "--playlist-start"])
+        .arg(start.max(1).to_string())
+        .arg("--playlist-end")
+        .arg(end.max(start.max(1)).to_string())
+        .arg(url);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output())
+        .await
+        .map_err(|_| anyhow!("获取历史节目超时"))?
+        .context("无法启动 yt-dlp")?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| {
+        let reason = pick_ytdlp_error(&out.stderr).chars().take(200).collect::<String>();
+        anyhow!("无法获取历史节目：{reason}")
+    })?;
+    let entries = v["entries"].as_array().cloned().unwrap_or_default();
+    let want = end.saturating_sub(start.max(1)) + 1;
+    let has_more = entries.len() >= want;
+    let mut out_items = Vec::new();
+    for item in entries {
+        let Some(id) = item["id"].as_str().map(str::trim).filter(|s| crate::feeds::is_youtube_video_id(s)) else { continue };
+        let title = item["title"].as_str().unwrap_or("").trim().to_string();
+        if title.is_empty() || title == "[Deleted video]" || title == "[Private video]" { continue; }
+        let entry_url = item["url"].as_str().or_else(|| item["webpage_url"].as_str()).unwrap_or("");
+        if entry_url.contains("/shorts/") { continue; }
+        let cover = item["thumbnails"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|t| t["url"].as_str())
+            .or_else(|| item["thumbnail"].as_str())
+            .map(str::to_string);
+        out_items.push(FlatVideo {
+            video_id: id.to_string(),
+            title,
+            published: parse_flat_date(&item),
+            duration: item["duration"].as_f64().filter(|d| *d > 0.0),
+            cover,
+        });
+    }
+    Ok((out_items, has_more))
 }
 
 // ---- CrispASR (runs Qwen3-ASR) ----------------------------------------------------------------------
@@ -1122,9 +1422,40 @@ pub struct AsrContext {
     pub doubao: String,
     /// Names and terms from the episode's glossary, when one was made.
     pub hotwords: Vec<String>,
+    /// Silero VAD for CrispASR (`--vad -vm`): slices start where speech starts, and music or silence between
+    /// them is skipped. None: CrispASR's fixed 30 s slices (the energy VAD in vad.rs still picks the chunks).
+    pub vad_model: Option<PathBuf>,
 }
 
-pub async fn run_crispasr(bin: &Path, model: &Path, wav: &Path, language: &str, ctx: &AsrContext, cancel: Arc<AtomicBool>, mut on_progress: impl FnMut(f64)) -> Result<Vec<Segment>> {
+// ---- Silero VAD ------------------------------------------------------------------------------------
+
+/// ggml-org's Silero v6.2.0 for whisper.cpp/CrispASR: 885 KB, fetched once, checked against its SHA-256.
+const SILERO: (&str, &str, &str) = (
+    "ggml-org/whisper-vad",
+    "ggml-silero-v6.2.0.bin",
+    "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
+);
+
+/// The Silero VAD model, downloaded the first time (hf-mirror.com, then huggingface.co). None when it can't be
+/// had: transcription then runs without it, as before.
+pub async fn ensure_silero(data: &Path) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let (repo, file, sum) = SILERO;
+    let dest = models_dir(data).join(file);
+    let ok = |p: &Path| std::fs::read(p).ok().is_some_and(|b| hex::encode(Sha256::digest(&b)) == sum);
+    if dest.is_file() && ok(&dest) { return Some(dest); }
+    let _ = tokio::fs::create_dir_all(models_dir(data)).await;
+    let never = AtomicBool::new(false);
+    for host in ["hf-mirror.com", "huggingface.co"] {
+        let url = format!("https://{host}/{repo}/resolve/main/{file}");
+        let got = tokio::time::timeout(std::time::Duration::from_secs(30), download(&url, &dest, &never, |_, _| {})).await;
+        if matches!(got, Ok(Ok(()))) && ok(&dest) { return Some(dest); }
+        let _ = tokio::fs::remove_file(&dest).await;
+    }
+    None
+}
+
+async fn run_crispasr_one(bin: &Path, model: &Path, wav: &Path, offset: f64, samples: Option<&[f32]>, language: &str, ctx: &AsrContext, cancel: Arc<AtomicBool>, mut on_progress: impl FnMut(f64)) -> Result<Vec<Segment>> {
     let out = wav.with_extension("");
     if cfg!(windows) { place_runtime(bin); }
     let mut cmd = tokio::process::Command::new(bin);
@@ -1136,12 +1467,16 @@ pub async fn run_crispasr(bin: &Path, model: &Path, wav: &Path, language: &str, 
     if !ctx.background.is_empty() { cmd.arg("--context").arg(&ctx.background); }
     let words: Vec<&str> = ctx.hotwords.iter().map(|w| w.trim()).filter(|w| !w.is_empty() && !w.contains(',')).take(60).collect();
     if !words.is_empty() { cmd.arg("--hotwords").arg(words.join(",")); }
+    if let Some(vad) = ctx.vad_model.as_ref().filter(|p| p.is_file()) {
+        // A short pause shouldn't split a sentence; a long stretch of speech is still cut near 30 s.
+        cmd.arg("--vad").arg("-vm").arg(vad).args(["-vsd", "300", "-vmsd", "30", "-vp", "120"]);
+    }
     cmd.kill_on_drop(true).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     { cmd.creation_flags(0x08000000); }
     let mut child = cmd.spawn().context("无法启动 Qwen3-ASR 识别程序")?;
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-    let re = regex::Regex::new(r"progress\s*=\s*(\d+)%").unwrap();
+    static RE_PROG: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| regex::Regex::new(r"progress\s*=\s*(\d+)%").unwrap());
     let mut tail: Vec<String> = Vec::new();
     loop {
         // Checked every turn: with output arriving faster than the 300 ms tick, the tick branch would never run.
@@ -1149,7 +1484,7 @@ pub async fn run_crispasr(bin: &Path, model: &Path, wav: &Path, language: &str, 
         tokio::select! {
             line = lines.next_line() => {
                 let Some(line) = line? else { break };
-                if let Some(c) = re.captures(&line) { on_progress(c[1].parse::<f64>().unwrap_or(0.0) / 100.0); }
+                if let Some(c) = RE_PROG.captures(&line) { on_progress(c[1].parse::<f64>().unwrap_or(0.0) / 100.0); }
                 else if !line.starts_with("ggml_") { tail.push(line); if tail.len() > 6 { tail.remove(0); } }
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {
@@ -1163,14 +1498,95 @@ pub async fn run_crispasr(bin: &Path, model: &Path, wav: &Path, language: &str, 
         return Err(anyhow!("Qwen3-ASR 识别失败：{}", tail.last().cloned().unwrap_or_default()));
     }
     let v: serde_json::Value = serde_json::from_str(&tokio::fs::read_to_string(&json_path).await?)?;
+    let _ = tokio::fs::remove_file(&json_path).await;
     let mut segs = Vec::new();
     for t in v["transcription"].as_array().into_iter().flatten() {
         let start = t["offsets"]["from"].as_f64().unwrap_or(0.0) / 1000.0;
         let end = t["offsets"]["to"].as_f64().unwrap_or(0.0) / 1000.0;
         let text = t["text"].as_str().unwrap_or("").trim();
-        if !text.is_empty() { segs.extend(crate::transcript::split_timed(text, start, end)); }
+        if text.is_empty() { continue; }
+        if let Some(pcm) = samples {
+            let s_idx = ((start * 16_000.0).floor() as usize).min(pcm.len());
+            let e_idx = ((end * 16_000.0).ceil() as usize).min(pcm.len());
+            if e_idx > s_idx + 800 {
+                segs.extend(crate::vad::align_sentences_to_audio(text, offset + start, offset + end, &pcm[s_idx..e_idx], 16_000));
+                continue;
+            }
+        }
+        segs.extend(crate::transcript::split_timed(text, offset + start, offset + end));
     }
     Ok(segs)
+}
+
+pub async fn run_crispasr(bin: &Path, model: &Path, wav: &Path, language: &str, ctx: &AsrContext, cancel: Arc<AtomicBool>, on_progress: impl FnMut(f64)) -> Result<Vec<Segment>> {
+    let wav_clone = wav.to_path_buf();
+    let samples = tokio::task::spawn_blocking(move || decode_16k_mono(&wav_clone).ok()).await.ok().flatten();
+    run_crispasr_one(bin, model, wav, 0.0, samples.as_deref(), language, ctx, cancel, on_progress).await
+}
+
+/// Streams Qwen3-ASR over VAD-bounded chunks from in-memory 16k PCM (zero double WAV decode, fast ~4s TTFT).
+pub async fn run_crispasr_stream(
+    bin: &Path,
+    model: &Path,
+    samples: &[f32],
+    work: &Path,
+    language: &str,
+    ctx: &AsrContext,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: impl FnMut(f64),
+    mut on_segment: impl FnMut(Segment),
+) -> Result<Vec<Segment>> {
+    let total_secs = samples.len() as f64 / 16_000.0;
+    let mut chunks: Vec<(f64, f64, usize, usize)> = if total_secs <= 60.0 {
+        crate::vad::split_audio_chunks(samples, 16_000, 35.0, 60.0)
+    } else {
+        let first = crate::vad::split_audio_chunks(samples, 16_000, 35.0, 50.0);
+        if let Some(&(s0, e0, si0, ei0)) = first.first() {
+            let mut all = vec![(s0, e0, si0, ei0)];
+            if ei0 < samples.len() {
+                for (rs, re, rsi, rei) in crate::vad::split_audio_chunks(&samples[ei0..], 16_000, 120.0, 165.0) {
+                    all.push((e0 + rs, e0 + re, ei0 + rsi, ei0 + rei));
+                }
+            }
+            all
+        } else {
+            vec![]
+        }
+    };
+    if chunks.is_empty() && !samples.is_empty() {
+        chunks.push((0.0, total_secs, 0, samples.len()));
+    }
+    let total_chunks = chunks.len().max(1) as f64;
+    let mut out = Vec::new();
+    for (ci, (c_start, _c_end, s_idx, e_idx)) in chunks.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) { return Err(anyhow!("已取消")); }
+        let chunk_wav = work.join(format!("crisp-chunk-{ci}.wav"));
+        let slice = &samples[s_idx..e_idx];
+        let wav_path = chunk_wav.clone();
+        let slice_vec = slice.to_vec();
+        tokio::task::spawn_blocking(move || write_wav(&wav_path, &slice_vec)).await??;
+        let base_p = ci as f64 / total_chunks;
+        let span_p = 1.0 / total_chunks;
+        let segs = run_crispasr_one(
+            bin,
+            model,
+            &chunk_wav,
+            c_start,
+            Some(slice),
+            language,
+            ctx,
+            cancel.clone(),
+            |p| on_progress(base_p + p * span_p),
+        ).await;
+        let _ = tokio::fs::remove_file(&chunk_wav).await;
+        let segs = segs?;
+        for seg in segs {
+            on_segment(seg.clone());
+            out.push(seg);
+        }
+    }
+    on_progress(1.0);
+    Ok(out)
 }
 
 // ---- running the worker ---------------------------------------------------------------------------
@@ -1183,6 +1599,52 @@ pub enum WorkerEvent {
 pub struct WorkerResult {
     pub language: String,
     pub segments: Vec<Segment>,
+}
+
+const DECODE_FLAG: &str = "--decode";
+
+/// Decodes `audio` to 16 kHz mono in a child process (`--asr-worker --decode`), the way whisper runs: a decoder
+/// crash or runaway allocation on a bad file ends the child, not SubCast. The child writes a 16-bit WAV under
+/// `work`; reading it back here is a plain PCM copy. When the child can't be started (tests, odd installs),
+/// it decodes in-process as before.
+pub async fn decode_16k_isolated(audio: &Path, work: &Path, cancel: &AtomicBool) -> Result<Vec<f32>> {
+    let out = work.join(format!("decoded-{}.wav", uuid::Uuid::new_v4().simple()));
+    let spawned = std::env::current_exe().ok().and_then(|me| {
+        let mut cmd = tokio::process::Command::new(me);
+        cmd.arg("--asr-worker").arg(DECODE_FLAG).arg(audio).arg(&out).kill_on_drop(true)
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        { cmd.creation_flags(0x08000000); }
+        cmd.spawn().ok()
+    });
+    let Some(mut child) = spawned else {
+        let src = audio.to_path_buf();
+        return tokio::task::spawn_blocking(move || decode_16k_mono(&src)).await?;
+    };
+    let mut err = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut tail = String::new();
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) { let _ = child.kill().await; let _ = tokio::fs::remove_file(&out).await; return Err(anyhow!("已取消")); }
+        tokio::select! {
+            line = err.next_line() => { if let Ok(Some(l)) = line { tail = l; } else { break child.wait().await?; } }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+        }
+    };
+    let res = if status.success() {
+        let p = out.clone();
+        tokio::task::spawn_blocking(move || read_wav_16k(&p)).await?
+    } else {
+        Err(anyhow!("音频解码失败：{}", if tail.is_empty() { status.to_string() } else { tail }))
+    };
+    let _ = tokio::fs::remove_file(&out).await;
+    res
+}
+
+/// Reads back a WAV written by [`write_wav`] (16 kHz mono 16-bit PCM, 44-byte header).
+fn read_wav_16k(path: &Path) -> Result<Vec<f32>> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[36..40] != b"data" { return Err(anyhow!("解码结果格式不对")); }
+    Ok(bytes[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect())
 }
 
 pub async fn run_worker(audio: &Path, model: &Path, language: &str, prompt: &str, cancel: Arc<AtomicBool>, mut on: impl FnMut(WorkerEvent)) -> Result<WorkerResult> {
@@ -1202,6 +1664,7 @@ pub async fn run_worker(audio: &Path, model: &Path, language: &str, prompt: &str
         tail.join("\n")
     });
     let mut segments = Vec::new();
+    let mut final_segments = Vec::new();
     let mut language_out = language.to_string();
     let mut error: Option<String> = None;
     loop {
@@ -1214,8 +1677,13 @@ pub async fn run_worker(audio: &Path, model: &Path, language: &str, prompt: &str
                 match v["type"].as_str() {
                     Some("progress") => on(WorkerEvent::Progress(v["p"].as_f64().unwrap_or(0.0))),
                     Some("segment") => {
-                        let s = Segment { start: v["start"].as_f64().unwrap_or(0.0), end: v["end"].as_f64().unwrap_or(0.0), text: v["text"].as_str().unwrap_or("").trim().to_string() };
+                        let s = Segment { speaker: None, start: v["start"].as_f64().unwrap_or(0.0), end: v["end"].as_f64().unwrap_or(0.0), text: v["text"].as_str().unwrap_or("").trim().to_string(), words: None };
                         if !s.text.is_empty() { on(WorkerEvent::Segment(s.clone())); segments.push(s); }
+                    }
+                    Some("final_segment") => {
+                        let words: Option<Vec<WordTiming>> = serde_json::from_value(v["words"].clone()).ok().filter(|w: &Vec<WordTiming>| !w.is_empty());
+                        let s = Segment { speaker: None, start: v["start"].as_f64().unwrap_or(0.0), end: v["end"].as_f64().unwrap_or(0.0), text: v["text"].as_str().unwrap_or("").trim().to_string(), words };
+                        if !s.text.is_empty() { final_segments.push(s); }
                     }
                     Some("language") => language_out = v["language"].as_str().unwrap_or(language).to_string(),
                     Some("error") => error = v["message"].as_str().map(String::from),
@@ -1231,7 +1699,7 @@ pub async fn run_worker(audio: &Path, model: &Path, language: &str, prompt: &str
     let tail = errtail.await.unwrap_or_default();
     if let Some(e) = error { return Err(anyhow!(e)); }
     if !status.success() { return Err(anyhow!("转写进程异常退出：{}", tail.lines().last().unwrap_or(""))); }
-    Ok(WorkerResult { language: language_out, segments })
+    Ok(WorkerResult { language: language_out, segments: if !final_segments.is_empty() { final_segments } else { segments } })
 }
 
 // ---- the worker itself -----------------------------------------------------------------------------
@@ -1256,13 +1724,45 @@ pub fn can_decode(path: &Path) -> bool {
     let Some(track) = probed.format.tracks().iter().find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some()) else {
         return false;
     };
+    if is_he_aac(&track.codec_params) { return false; }
     symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).is_ok()
+}
+
+/// HE-AAC (SBR, and v2 with PS) as symphonia would see it. Symphonia decodes only the AAC-LC core: the result
+/// has half the bandwidth and recognition gets worse, so such files go through ffmpeg instead.
+/// Explicit signalling: the AudioSpecificConfig names object type 5 (SBR) or 29 (PS). Implicit signalling
+/// (common in low-bitrate podcasts): the core runs at ≤24 kHz. A plain AAC-LC file at ≤24 kHz also goes to
+/// ffmpeg, which decodes it the same.
+fn is_he_aac(p: &symphonia::core::codecs::CodecParameters) -> bool {
+    if p.codec != symphonia::core::codecs::CODEC_TYPE_AAC { return false; }
+    let object_type = p.extra_data.as_deref().and_then(|d| d.first()).map(|b| b >> 3);
+    matches!(object_type, Some(5 | 29)) || p.sample_rate.is_some_and(|r| r <= 24_000)
 }
 
 /// Converts any audio/video container (e.g. HLS MPEG-TS or WebM/Opus) to 16 kHz mono WAV via ffmpeg.
 pub async fn transcode_to_wav_16k(ffmpeg: &Path, src: &Path, dest: &Path, cancel: &AtomicBool) -> Result<()> {
+    transcode_range_to_wav_16k(ffmpeg, src, dest, 0.0, 0.0, cancel).await
+}
+
+/// Converts a slice (or full file when `dur_sec <= 0.05`) of any audio/video container to 16 kHz mono WAV via ffmpeg.
+pub async fn transcode_range_to_wav_16k(
+    ffmpeg: &Path,
+    src: &Path,
+    dest: &Path,
+    start_sec: f64,
+    dur_sec: f64,
+    cancel: &AtomicBool,
+) -> Result<()> {
     let mut cmd = tokio::process::Command::new(ffmpeg);
-    cmd.args(["-y", "-v", "error", "-i"]).arg(src).args(["-vn", "-ac", "1", "-ar", "16000", "-f", "wav"]).arg(dest)
+    cmd.args(["-y", "-v", "error"]);
+    if start_sec > 0.01 {
+        cmd.args(["-ss", &format!("{start_sec:.3}")]);
+    }
+    cmd.arg("-i").arg(src);
+    if dur_sec > 0.05 {
+        cmd.args(["-t", &format!("{dur_sec:.3}")]);
+    }
+    cmd.args(["-vn", "-ac", "1", "-ar", "16000", "-f", "wav"]).arg(dest)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -1407,6 +1907,59 @@ mod decode_bench {
 }
 
 #[cfg(test)]
+mod decode_tests {
+    use super::*;
+    use symphonia::core::codecs::{CodecParameters, CODEC_TYPE_AAC, CODEC_TYPE_MP3};
+
+    fn aac(rate: u32, asc: Option<&[u8]>) -> CodecParameters {
+        let mut p = CodecParameters::new();
+        p.for_codec(CODEC_TYPE_AAC).with_sample_rate(rate);
+        if let Some(d) = asc { p.with_extra_data(d.to_vec().into_boxed_slice()); }
+        p
+    }
+
+    #[test]
+    fn he_aac_goes_to_ffmpeg() {
+        // AudioSpecificConfig: object type in the top 5 bits (2 = LC, 5 = SBR, 29 = PS).
+        assert!(!is_he_aac(&aac(44_100, Some(&[2 << 3, 0]))));
+        assert!(is_he_aac(&aac(44_100, Some(&[5 << 3, 0]))));
+        assert!(is_he_aac(&aac(44_100, Some(&[29 << 3, 0]))));
+        // Implicit signalling: ADTS gives only the 22.05/24 kHz core.
+        assert!(is_he_aac(&aac(24_000, None)));
+        assert!(!is_he_aac(&aac(48_000, None)));
+        let mut mp3 = CodecParameters::new();
+        mp3.for_codec(CODEC_TYPE_MP3).with_sample_rate(22_050);
+        assert!(!is_he_aac(&mp3));
+    }
+
+    #[test]
+    fn wav_round_trip() {
+        let dir = std::env::temp_dir().join(format!("subcast-wav-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.wav");
+        let pcm: Vec<f32> = (0..1600).map(|i| ((i as f32) / 40.0).sin() * 0.5).collect();
+        write_wav(&p, &pcm).unwrap();
+        let back = read_wav_16k(&p).unwrap();
+        assert_eq!(back.len(), pcm.len());
+        assert!(back.iter().zip(&pcm).all(|(a, b)| (a - b).abs() < 1e-3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn isolated_decode_reports_a_bad_file() {
+        // Under `cargo test` the child is the test binary, which doesn't know `--asr-worker`: it must fail
+        // cleanly with an error, never hang or return silence.
+        let dir = std::env::temp_dir().join(format!("subcast-dec-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.mp3");
+        std::fs::write(&bad, b"not audio").unwrap();
+        let r = tokio::time::timeout(std::time::Duration::from_secs(60), decode_16k_isolated(&bad, &dir, &AtomicBool::new(false))).await;
+        assert!(matches!(r, Ok(Err(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod resample_tests {
     /// The previous all-in-memory version, kept to check the streaming one against.
     fn batch(input: &[f32], from: u32, to: u32) -> Vec<f32> {
@@ -1439,33 +1992,147 @@ mod resample_tests {
     }
 }
 
+fn collect_whisper_words(state: &whisper_rs::WhisperState, seg_idx: std::ffi::c_int, offset: f64) -> Vec<WordTiming> {
+    let Ok(n_tok) = state.full_n_tokens(seg_idx) else { return vec![]; };
+    let mut words: Vec<WordTiming> = Vec::new();
+    for tidx in 0..n_tok {
+        let Ok(txt) = state.full_get_token_text_lossy(seg_idx, tidx) else { continue };
+        if txt.starts_with("[_") || (txt.starts_with('<') && txt.ends_with('>')) {
+            continue;
+        }
+        let Ok(data) = state.full_get_token_data(seg_idx, tidx) else { continue };
+        let s = offset + data.t0.max(0) as f64 / 100.0;
+        let e = offset + data.t1.max(data.t0 + 2) as f64 / 100.0;
+        let has_leading_space = txt.starts_with(' ');
+        let clean = txt.trim();
+        if clean.is_empty() { continue; }
+        let is_cjk = clean.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c) || ('\u{3040}'..='\u{30ff}').contains(&c) || ('\u{ac00}'..='\u{d7af}').contains(&c));
+        if is_cjk {
+            let chars: Vec<char> = clean.chars().collect();
+            let span = (e - s).max(0.02);
+            for (ci, ch) in chars.iter().enumerate() {
+                let cs = s + span * (ci as f64 / chars.len() as f64);
+                let ce = s + span * ((ci + 1) as f64 / chars.len() as f64);
+                words.push(WordTiming { s: cs, e: ce.max(cs + 0.02), w: ch.to_string() });
+            }
+        } else if has_leading_space || words.is_empty() {
+            words.push(WordTiming { s, e, w: clean.to_string() });
+        } else if let Some(last) = words.last_mut() {
+            last.w.push_str(clean);
+            last.e = last.e.max(e);
+        }
+    }
+    words
+}
+
 pub fn worker_main(args: &[String]) -> i32 {
+    // `--asr-worker --decode <in> <out.wav>`: decode only, so a bad file breaks this child, not the app.
+    if let [flag, input, out] = args {
+        if flag == DECODE_FLAG {
+            return match decode_16k_mono(Path::new(input)).and_then(|pcm| write_wav(Path::new(out), &pcm)) {
+                Ok(()) => 0,
+                Err(e) => { eprintln!("{e:#}"); 1 }
+            };
+        }
+    }
     let run = || -> Result<()> {
         let [audio, model, language, prompt] = args else { return Err(anyhow!("参数错误")) };
         let samples = decode_16k_mono(Path::new(audio))?;
         emit(serde_json::json!({"type": "progress", "p": 0.02}));
-        use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
-        let ctx = WhisperContext::new_with_params(model, WhisperContextParameters::default()).map_err(|e| anyhow!("加载模型失败：{e}"))?;
+        // Split along natural silence valleys (>4s silent stretches skipped) for better accuracy and zero silent hallucinations.
+        let chunks = crate::vad::split_audio_chunks(&samples, 16_000, 120.0, 180.0);
+        let chunks = if chunks.is_empty() {
+            vec![(0.0, samples.len() as f64 / 16_000.0, 0, samples.len())]
+        } else {
+            chunks
+        };
+        use whisper_rs::{DtwMode, DtwModelPreset, FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+        let mut ctx_params = WhisperContextParameters::default();
+        let model_low = Path::new(model).file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+        let preset = if model_low.contains("large-v3-turbo") {
+            Some(DtwModelPreset::LargeV3Turbo)
+        } else if model_low.contains("large-v3") {
+            Some(DtwModelPreset::LargeV3)
+        } else if model_low.contains("small.en") {
+            Some(DtwModelPreset::SmallEn)
+        } else if model_low.contains("small") {
+            Some(DtwModelPreset::Small)
+        } else if model_low.contains("base.en") {
+            Some(DtwModelPreset::BaseEn)
+        } else if model_low.contains("base") {
+            Some(DtwModelPreset::Base)
+        } else if model_low.contains("medium.en") {
+            Some(DtwModelPreset::MediumEn)
+        } else if model_low.contains("medium") {
+            Some(DtwModelPreset::Medium)
+        } else {
+            None
+        };
+        if let Some(model_preset) = preset {
+            ctx_params.dtw_parameters.mode = DtwMode::ModelPreset { model_preset };
+            ctx_params.dtw_parameters.dtw_mem_size = 64 * 1024 * 1024;
+        }
+        let ctx = WhisperContext::new_with_params(model, ctx_params).map_err(|e| anyhow!("加载模型失败：{e}"))?;
         let mut state = ctx.create_state().map_err(|e| anyhow!("{e}"))?;
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8) as i32;
-        params.set_n_threads(threads);
-        params.set_language(if language == "auto" { None } else { Some(language.as_str()) });
-        if !prompt.is_empty() { params.set_initial_prompt(prompt); }
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_special(false);
-        params.set_print_timestamps(false);
-        params.set_suppress_blank(true);
-        // Keeps one stuck hallucination from echoing through the rest of the file.
-        params.set_no_context(true);
-        params.set_progress_callback_safe(|p: i32| emit(serde_json::json!({"type": "progress", "p": (p as f64 / 100.0).max(0.02)})));
-        params.set_segment_callback_safe_lossy(|s: whisper_rs::SegmentCallbackData| {
-            emit(serde_json::json!({"type": "segment", "start": s.start_timestamp as f64 / 100.0, "end": s.end_timestamp as f64 / 100.0, "text": s.text}));
-        });
-        state.full(params, &samples).map_err(|e| anyhow!("转写失败：{e}"))?;
-        if let Ok(id) = state.full_lang_id_from_state() {
-            if let Some(l) = whisper_rs::get_lang_str(id) { emit(serde_json::json!({"type": "language", "language": l})); }
+        let total_chunks = chunks.len().max(1) as f64;
+        let mut detected_lang: Option<String> = None;
+
+        for (ci, (chunk_start, _chunk_end, s_idx, e_idx)) in chunks.into_iter().enumerate() {
+            let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+            params.set_n_threads(threads);
+            let chunk_lang = if language != "auto" {
+                Some(language.as_str())
+            } else {
+                detected_lang.as_deref()
+            };
+            params.set_language(chunk_lang);
+            if !prompt.is_empty() { params.set_initial_prompt(prompt); }
+            params.set_print_progress(false);
+            params.set_print_realtime(false);
+            params.set_print_special(false);
+            params.set_print_timestamps(false);
+            params.set_suppress_blank(true);
+            params.set_token_timestamps(true);
+            params.set_temperature_inc(0.2);
+            params.set_entropy_thold(2.4);
+            params.set_logprob_thold(-1.0);
+            // Keeps one stuck hallucination from echoing through the rest of the file.
+            params.set_no_context(true);
+            let base_p = ci as f64 / total_chunks;
+            let span_p = 1.0 / total_chunks;
+            params.set_progress_callback_safe(move |p: i32| {
+                emit(serde_json::json!({"type": "progress", "p": (base_p + (p as f64 / 100.0) * span_p).max(0.02)}));
+            });
+            params.set_segment_callback_safe_lossy(move |s: whisper_rs::SegmentCallbackData| {
+                emit(serde_json::json!({"type": "segment", "start": chunk_start + s.start_timestamp as f64 / 100.0, "end": chunk_start + s.end_timestamp as f64 / 100.0, "text": s.text}));
+            });
+            state.full(params, &samples[s_idx..e_idx]).map_err(|e| anyhow!("转写失败：{e}"))?;
+            if detected_lang.is_none() {
+                if let Ok(id) = state.full_lang_id_from_state() {
+                    if let Some(l) = whisper_rs::get_lang_str(id) {
+                        detected_lang = Some(l.to_string());
+                        emit(serde_json::json!({"type": "language", "language": l}));
+                    }
+                }
+            }
+            if let Ok(n_seg) = state.full_n_segments() {
+                for si in 0..n_seg {
+                    let Ok(text) = state.full_get_segment_text_lossy(si) else { continue };
+                    let text = text.trim();
+                    if text.is_empty() { continue; }
+                    let s0 = chunk_start + state.full_get_segment_t0(si).unwrap_or(0).max(0) as f64 / 100.0;
+                    let s1 = chunk_start + state.full_get_segment_t1(si).unwrap_or(0).max(0) as f64 / 100.0;
+                    let words = collect_whisper_words(&state, si, chunk_start);
+                    emit(serde_json::json!({
+                        "type": "final_segment",
+                        "start": s0,
+                        "end": s1.max(s0 + 0.05),
+                        "text": text,
+                        "words": words,
+                    }));
+                }
+            }
         }
         emit(serde_json::json!({"type": "progress", "p": 1.0}));
         Ok(())
@@ -1630,5 +2297,56 @@ mod ytdlp_version_tests {
         assert!((super::parse_ytdlp_progress("[download]   0.0% of ~ 50.00MiB at  100.00KiB/s ETA Unknown (frag 12/120)").unwrap() - 0.0).abs() < 1e-6);
         assert!((super::parse_ytdlp_progress("[download] Downloading fragment 12 (frag 12/120)").unwrap() - 0.1).abs() < 1e-6);
         assert!(super::parse_ytdlp_progress("[info] iiM5A0xa5Gg: Downloading webpage").is_none());
+    }
+
+    #[test]
+    fn prefers_orig_automatic_captions_over_translated_tracks() {
+        let v = serde_json::json!({
+            "title": "Orig Captions",
+            "automatic_captions": {
+                "en-orig": [{"ext": "json3", "url": "https://example.com/en-orig.json3"}],
+                "zh-Hans": [{"ext": "json3", "url": "https://example.com/zh-hans.json3"}]
+            }
+        });
+        let info = super::parse_ytdlp_video_info(&v).unwrap();
+        assert_eq!(info.tracks.len(), 1);
+        assert_eq!(info.tracks[0].language, "en");
+    }
+
+    #[test]
+    fn picks_gbk_bot_error_after_warning() {
+        let mut raw = b"WARNING: [youtube] No title found in player responses\r\nERROR: [youtube] X90Z02hojbc: Sign in to confirm you".to_vec();
+        raw.extend_from_slice(&[0xA1, 0xAF]);
+        raw.extend_from_slice(b"re not a bot. Use --cookies for authentication.\r\n\r\n");
+        let picked = super::pick_ytdlp_error(&raw);
+        assert!(picked.starts_with("ERROR: [youtube] X90Z02hojbc:"));
+        assert!(super::bot_check(&picked));
+    }
+
+    #[test]
+    fn prefers_error_even_if_warning_follows() {
+        let with_trailing_warn = b"WARNING: first\nERROR: [youtube] bad video\nWARNING: trailing\n\n";
+        assert_eq!(super::pick_ytdlp_error(with_trailing_warn), "ERROR: [youtube] bad video");
+        let only_warnings = b"WARNING: first\nWARNING: second\n\n";
+        assert_eq!(super::pick_ytdlp_error(only_warnings), "WARNING: second");
+    }
+
+    #[tokio::test]
+    async fn streaming_stderr_and_progress_survive_non_utf8() {
+        let mut raw = b"WARNING: [youtube] No title\nERROR: [youtube] X90Z02hojbc: Sign in to confirm you".to_vec();
+        raw.extend_from_slice(&[0xA1, 0xAF]);
+        raw.extend_from_slice(b"re not a bot.\n");
+        let picked = super::read_ytdlp_stderr_from(std::io::Cursor::new(raw)).await;
+        assert!(picked.starts_with("ERROR: [youtube] X90Z02hojbc:"));
+        assert!(super::bot_check(&picked));
+
+        let mut prog = b"[download] Destination: C:\\Users\\".to_vec();
+        prog.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4]);
+        prog.extend_from_slice(b"\\video.mp4\r\n[download]  42.5% of 10.00MiB at 2.00MiB/s\r\n[download] 100% of 10.00MiB\r\n");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        super::read_ytdlp_progress_from(std::io::Cursor::new(prog), tx, None).await;
+        let mut values = Vec::new();
+        while let Ok(v) = rx.try_recv() { values.push(v); }
+        assert_eq!(values, vec![0.425, 1.0]);
     }
 }

@@ -6,11 +6,28 @@ declare global {
 }
 
 let loading: Promise<any> | null = null;
-let embedUnreachable = false;
+let embedBlockedUntil = 0;
+let embedFailCount = 0;
+const EMBED_BLOCK_TTL_MS = 5 * 60_000;
 
-export const isYouTubeEmbedUnreachable = () => embedUnreachable;
-export const markYouTubeEmbedUnreachable = () => { embedUnreachable = true; };
-export const resetYouTubeEmbedState = () => { embedUnreachable = false; };
+/** The proxy changed in SubCast since launch: the web view still has the old one until a restart, so the
+ *  embedded player would wait 20 s on a route that is gone. Videos go straight to SubCast's own stream instead,
+ *  which follows the new proxy at once. */
+let proxyChangedSinceLaunch = false;
+export const markProxyChangedSinceLaunch = () => { proxyChangedSinceLaunch = true; };
+export const hasProxyChangedSinceLaunch = () => proxyChangedSinceLaunch;
+export const isYouTubeEmbedUnreachable = () => proxyChangedSinceLaunch || Date.now() < embedBlockedUntil;
+export const markYouTubeEmbedUnreachable = (hard = false) => {
+  embedFailCount += 1;
+  if (hard || embedFailCount >= 2) {
+    embedBlockedUntil = Date.now() + EMBED_BLOCK_TTL_MS;
+  }
+};
+export const resetYouTubeEmbedState = () => {
+  embedBlockedUntil = 0;
+  embedFailCount = 0;
+  loading = null;
+};
 
 export function loadYouTube(): Promise<any> {
   if (window.YT?.Player) return Promise.resolve(window.YT);

@@ -98,9 +98,9 @@ pub fn upsert_episodes(conn: &mut Connection, eps: &[Episode]) -> Result<()> {
         let mut st = tx.prepare(
             "INSERT INTO episodes(id,show_id,guid,title,published,duration,audio_url,video_id,link,cover,notes,transcript_url,transcript_type,deep,cloud)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
-             ON CONFLICT(id) DO UPDATE SET title=excluded.title, published=excluded.published, duration=COALESCE(excluded.duration, episodes.duration),
+             ON CONFLICT(id) DO UPDATE SET title=excluded.title, published=COALESCE(excluded.published, episodes.published), duration=COALESCE(excluded.duration, episodes.duration),
              audio_url=COALESCE(excluded.audio_url, episodes.audio_url), video_id=COALESCE(excluded.video_id, episodes.video_id),
-             link=excluded.link, cover=COALESCE(excluded.cover, episodes.cover),
+             link=COALESCE(excluded.link, episodes.link), cover=COALESCE(excluded.cover, episodes.cover),
              notes=COALESCE(excluded.notes, episodes.notes), transcript_url=excluded.transcript_url, transcript_type=excluded.transcript_type, deep=excluded.deep,
              cloud=COALESCE(excluded.cloud, episodes.cloud)",
         )?;
@@ -404,6 +404,12 @@ pub fn find_subscribed_episode_by_video(conn: &Connection, video_id: &str) -> Re
          WHERE e.video_id=?1 AND s.kind != 'single' ORDER BY e.published DESC LIMIT 1"
     );
     Ok(conn.query_row(&sql, [video_id], episode_from).optional()?)
+}
+
+pub fn find_episode_ids_by_video(conn: &Connection, video_id: &str) -> Vec<String> {
+    let Ok(mut st) = conn.prepare("SELECT id FROM episodes WHERE video_id=?1") else { return vec![]; };
+    let Ok(rows) = st.query_map([video_id], |r| r.get::<_, String>(0)) else { return vec![]; };
+    rows.flatten().collect()
 }
 
 pub fn find_subscribed_episode_by_guid(conn: &Connection, guid: &str) -> Result<Option<Episode>> {
@@ -1029,7 +1035,7 @@ mod tests {
                 episode_id: "ep_up".into(),
                 source: "asr".into(),
                 language: "zh".into(),
-                segments: vec![Segment { start: 0.0, end: 2.0, text: "hello".into() }],
+                segments: vec![Segment { speaker: None, start: 0.0, end: 2.0, text: "hello".into(), words: None }],
             },
         )
         .unwrap();
@@ -1136,7 +1142,7 @@ mod tests {
                 episode_id: "single_vid1".into(),
                 source: "youtube".into(),
                 language: "en".into(),
-                segments: vec![Segment { start: 0.0, end: 2.0, text: "hi".into() }],
+                segments: vec![Segment { speaker: None, start: 0.0, end: 2.0, text: "hi".into(), words: None }],
             },
         )
         .unwrap();

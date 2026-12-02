@@ -118,10 +118,10 @@ export function markEnded(ep: Episode, seconds?: number): void {
   if (finalSec > 0) void api.setProgress(ep.id, finalSec);
   void markWatched(ep, true);
   if (useStore.getState().settings.autoCacheClean) {
-    void import("./offline").then(({ clearAudioCache, isSaved, removeDownload, useOffline }) => {
+    // Only this episode's files: the cache of the others (being listened to) stays.
+    void import("./offline").then(({ clearCachedEpisode, isSaved, removeDownload, useOffline }) => {
       if (isSaved(ep.id)) void removeDownload(ep.id);
-      const cachedKeys = Object.keys(useOffline.getState().cached);
-      if (cachedKeys.length === 1 && cachedKeys[0] === ep.id) void clearAudioCache();
+      if (useOffline.getState().cached[ep.id]) void clearCachedEpisode(ep.id);
     }).catch(() => {});
   }
   const week = recordWeeklyCompletion(ep.id);

@@ -894,6 +894,7 @@ pub fn render_cue_overlays(
         out.push(CueOverlay {
             start: cue.start,
             end: cue.end,
+            x: 0,
             y: target_y,
             png_base64: B64.encode(png),
         });

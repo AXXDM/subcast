@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-clear-video-cache"
+description = "Enables the clear_video_cache command without any pre-configured scope."
+commands.allow = ["clear_video_cache"]
+
+[[permission]]
+identifier = "deny-clear-video-cache"
+description = "Denies the clear_video_cache command without any pre-configured scope."
+commands.deny = ["clear_video_cache"]

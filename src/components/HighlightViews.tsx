@@ -7,6 +7,7 @@ import { buildPlatformPost, clearHighlightsError, loadHighlights, montageClip, p
 import { t, tk, useLang } from "../lib/i18n";
 import { useJobs } from "../lib/jobs";
 import { isZh, useZh } from "../lib/zh";
+import { triggerVideoCache } from "../lib/offline";
 import { useStore } from "../store";
 import { openVideoClipDialog } from "./VideoClipDialog";
 import { ClipHistory } from "./ClipHistory";
@@ -38,7 +39,10 @@ export function useClipWarm(ep: Episode, segments: Segment[]) {
     .map((c) => [Math.max(0, (segments[c.startIdx]?.start ?? c.start) - 0.25), (segments[c.endIdx]?.end ?? c.end) + 0.4] as [number, number]), [bundle, segments]);
   const key = topRanges.map((r) => r.join("-")).join("|");
   useEffect(() => {
-    if (ep.videoId && bundle?.clips.length) void api.videoClipWarm(ep.videoId, topRanges).catch(() => {});
+    if (ep.videoId && bundle?.clips.length) {
+      void api.videoClipWarm(ep.videoId, topRanges).catch(() => {});
+      triggerVideoCache(ep.videoId);
+    }
   }, [ep.videoId, key]); // eslint-disable-line react-hooks/exhaustive-deps
 }
 
@@ -59,6 +63,7 @@ export function HighlightsPanel({
   const error = useHighlights((s) => s.error[ep.id]);
   const needsSetup = useHighlights((s) => !!s.needsSetup[ep.id]);
   const liveZh = useJobs((s) => s.translations[ep.id]?.items);
+  const transcriptUpdatedAt = useJobs((s) => s.transcriptUpdatedAt[ep.id]);
   const mergedZh = liveZh ?? zh;
   const { notify, openSettings, isCurrent, playing, playTime } = useStore(useShallow((s) => ({
     notify: s.notify,
@@ -95,6 +100,7 @@ export function HighlightsPanel({
   const startRun = (customIntent?: string) => {
     clearHighlightsError(ep.id);
     setReasking(false);
+    if (ep.videoId) triggerVideoCache(ep.videoId);
     void runHighlights(ep, segments, mergedZh, customIntent ?? intent);
   };
 
@@ -150,7 +156,7 @@ export function HighlightsPanel({
     openMontage(out.map((c) => c.id));
   };
 
-  if (loading) {
+  if (loading && !bundle?.clips.length) {
     return (
       <div className="hl-empty">
         <div className="hl-card-intro">
@@ -231,6 +237,25 @@ export function HighlightsPanel({
           onReask={() => setReasking(!reasking)}
         />
       </div>
+
+      {loading && (
+        <div className="hl-pickbar">
+          <Loader2 size={14} className="spin" />
+          <span className="small">{t("正在继续提取更多高光…")}</span>
+          <span className="spacer" />
+          <button type="button" className="btn ghost sm" onClick={() => stopHighlights(ep.id)}>
+            <Square size={12} fill="currentColor" /> {t("停止")}
+          </button>
+        </div>
+      )}
+
+      {bundle && transcriptUpdatedAt && transcriptUpdatedAt > bundle.createdAt && (
+        <div className="hl-pickbar">
+          <span className="small">{t("字幕已更新，建议重新提取高光")}</span>
+          <span className="spacer" />
+          <button type="button" className="btn primary sm" onClick={() => startRun()}>{t("重新提取")}</button>
+        </div>
+      )}
 
       {reasking && (
         <div className="hl-reask">

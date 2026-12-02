@@ -59,6 +59,7 @@ pub mod subexport;
 pub mod sync;
 pub mod transcript;
 pub mod translate;
+pub mod vad;
 #[cfg(feature = "desktop")]
 pub mod videoclip;
 #[cfg(feature = "desktop")]

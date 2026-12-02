@@ -15,6 +15,26 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.3.21",
+    date: "2026-12-01",
+    items: [
+      { kind: "new", text: tk("本地与云端字幕识别全面升级为流式边出边看，新增 Silero VAD 语音切片、长视频说话人区分与 AI 整理字幕共享回传") },
+      { kind: "improve", text: tk("音频与本地流媒体代理全面加固：修复代理热切换与音频过期续链、优化停顿自愈与单集缓存清理、降低无特效 Web Audio 内存占用") },
+      { kind: "improve", text: tk("YouTube 视频播放提速与稳定增强：支持 HLS/原生直连快路径与纯音频兜底、同名播客与视频孪生声纹对齐，以及设置页一键播放诊断日志") },
+      { kind: "fix", text: tk("修复 YouTube 字幕断句重切与重复滚动行、WebVTT/SRV3 逐词时间、多语种静音幻觉过滤、HLS 首帧卡顿、双倍偏移跳转与 Linux 视频解码依赖缺失") },
+    ],
+  },
+  {
+    version: "0.3.20",
+    date: "2026-12-01",
+    items: [
+      { kind: "new", text: tk("剪映/Capwise 式停靠剪辑时间轴与高光加工台升级：支持按 S 成对切段、0.5 秒叠化/闪黑/轻滑转场、本机与云端重识别、口水词清理与批量替换、字幕大小与拖拽调位置") },
+      { kind: "new", text: tk("零注册端到端加密云端同步与二维码跨设备配对，支持订阅、进度、精读与生词本加密同步") },
+      { kind: "improve", text: tk("英语跟读模式体验全面升级，支持智能/自定义 2–60 秒定时停顿、打分模式无倒计时反复重录，并在设置中新增独立「语音识别」页") },
+      { kind: "fix", text: tk("修复纯中文/单语字幕暖金高亮失效、YouTube 风控字幕一键恢复与音频兜底、YouTube 订阅导入四层兜底，以及云端识别优先 DeepSeek 等多项问题") },
+    ],
+  },
+  {
     version: "0.3.18",
     date: "2026-11-30",
     items: [

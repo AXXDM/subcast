@@ -21,16 +21,20 @@ import { AskArt, NightNote, PageArt, PlugArt } from "./Illustrations";
 import { createManualClip, rangeFromClock } from "../lib/highlights";
 import { openVideoClipDialog } from "./VideoClipDialog";
 
-/** Whether a model is connected for Q&A; re-checked whenever settings change or the settings window closes. */
-export function useConnected() {
-  const { chatProvider, chatModel, providers } = useStore(useShallow((s) => ({
+/** Whether a model is connected for the requested AI use; re-checked whenever settings change or the settings window closes. */
+export function useConnected(use: "chat" | "guide" = "chat") {
+  const { chatProvider, chatModel, guideProvider, guideModel, providers } = useStore(useShallow((s) => ({
     chatProvider: s.settings.chatProvider,
     chatModel: s.settings.chatModel,
+    guideProvider: s.settings.guideProvider,
+    guideModel: s.settings.guideModel,
     providers: s.settings.providers,
   })));
   const open = useStore((s) => s.settingsOpen);
   const [ok, setOk] = useState<boolean | null>(null);
-  useEffect(() => { if (!open) void llmReady("chat").then(setOk); }, [chatProvider, chatModel, providers, open]);
+  useEffect(() => {
+    if (!open) void llmReady(use).then(setOk);
+  }, [use, chatProvider, chatModel, guideProvider, guideModel, providers, open]);
   return ok;
 }
 
@@ -62,18 +66,22 @@ export function ConnectCard({ what }: { what: string }) {
   );
 }
 
-function useReady(ep: Episode) {
+function useReady(ep: Episode, use: "chat" | "guide" = "chat") {
   const transcript = useJobs((s) => s.transcripts[ep.id]);
   const translation = useJobs((s) => s.translations[ep.id]);
-  const { chatProvider, chatModel, providers } = useStore(useShallow((s) => ({
+  const { chatProvider, chatModel, guideProvider, guideModel, providers } = useStore(useShallow((s) => ({
     chatProvider: s.settings.chatProvider,
     chatModel: s.settings.chatModel,
+    guideProvider: s.settings.guideProvider,
+    guideModel: s.settings.guideModel,
     providers: s.settings.providers,
   })));
   const provider = useMemo(() => {
-    const p = providers[chatProvider];
-    return p && chatModel ? { ...p, model: chatModel } : p;
-  }, [providers, chatProvider, chatModel]);
+    const gid = use === "guide" ? (guideProvider || chatProvider) : chatProvider;
+    const p = providers[gid];
+    const m = use === "guide" ? (guideModel || (!guideProvider ? chatModel : "")) : chatModel;
+    return p && m ? { ...p, model: m } : p;
+  }, [use, providers, chatProvider, chatModel, guideProvider, guideModel]);
   const [fallbackCtx, setFallbackCtx] = useState<EpisodeAiContext | null>(null);
   useEffect(() => {
     let live = true;
@@ -353,9 +361,9 @@ const guideAborts = new Map<string, AbortController>();
 const putGuide = (id: string, p: Partial<GuideJob>) => useGuides.setState((s) => ({ [id]: { ...(s[id] ?? { streaming: null, error: null, needsSetup: false }), ...p } }));
 
 export function SummaryPanel({ ep }: { ep: Episode }) {
-  const { transcript, hasContext, isOfficial, provider, context, check } = useReady(ep);
+  const { transcript, hasContext, isOfficial, provider, context, check } = useReady(ep, "guide");
   const translation = useJobs((s) => s.translations[ep.id]);
-  const connected = useConnected();
+  const connected = useConnected("guide");
   const seek = useSeek(ep);
   const clipTools = useClipTools();
   const clipRange = useMemo(() => {
@@ -499,8 +507,8 @@ const putArticle = (id: string, p: Partial<ArticleJob>) => useArticles.setState(
 
 /** Generates or displays an AI long-form deep-read article when the episode lacks a curated 乔木精读 article. */
 export function ArticlePanel({ ep }: { ep: Episode }) {
-  const { hasContext, isOfficial, provider, context, check } = useReady(ep);
-  const connected = useConnected();
+  const { hasContext, isOfficial, provider, context, check } = useReady(ep, "guide");
+  const connected = useConnected("guide");
   const seek = useSeek(ep);
   const job = useArticles((s) => s[ep.id]);
   const article = job?.article ?? null;

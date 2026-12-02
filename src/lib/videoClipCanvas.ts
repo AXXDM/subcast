@@ -43,15 +43,26 @@ export interface ClipVisualConfig {
   brandText: string;
   watermark: boolean;
   liftForBurnedSub: boolean;
-  /** Subtitle size, relative to the default (0.7–1.5). */
+  /** Subtitle size, relative to the default (0.6–1.8). */
   subScale?: number;
+  /** Subtitle vertical lift, as a fraction of frame height (positive = up, negative = down). */
+  subLift?: number;
   /** Bilingual subtitle order; when "orig-first", the original sits on top at primary size. */
   subOrder?: SubtitleOrder;
 }
 
 export interface RenderedCueBand {
   canvas: HTMLCanvasElement;
+  x: number;
   y: number;
+}
+
+export interface UniformCueBox {
+  x: number;
+  y: number;
+  boxW: number;
+  bandH: number;
+  sitsUnderCard: boolean;
 }
 
 const SANS = '-apple-system, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif';
@@ -97,9 +108,47 @@ export function clipGeometry(aspect: ClipAspect, fit: ClipFit, srcW = 1920, srcH
   return { W, H, fit: "card", video: { x: even((W - vw) / 2), y, w: vw, h: vh }, vertical, cropBox };
 }
 
-/** Clip subtitles relative to `clipStart` (0-based): one short line per cue, timed by length within its segment,
- *  the way short-video subtitles read. `lineBreaks` holds model-made lines (by segment index) for the CJK text;
- *  anything else is split here. Bilingual cues pair by meaning (`bilingualParts`), never by length alone. */
+function cueTimesFromWords(
+  seg: Segment,
+  rows: { orig: string; zh?: string }[],
+): { start: number; end: number }[] | null {
+  const words = seg.words;
+  if (!words?.length) return null;
+  const norm = (s: string) => s.replace(/[\s\p{P}\p{S}]/gu, "");
+  const charTimes: { s: number; e: number }[] = [];
+  for (const w of words) {
+    const bare = norm(w.w);
+    const n = bare.length;
+    if (!n) continue;
+    const span = Math.max(0.02, w.e - w.s);
+    for (let k = 0; k < n; k++) {
+      charTimes.push({ s: w.s + span * (k / n), e: w.s + span * ((k + 1) / n) });
+    }
+  }
+  if (!charTimes.length) return null;
+
+  const hasOrig = rows.some((r) => norm(r.orig).length > 0);
+  const weights = rows.map((r) => norm(hasOrig ? r.orig : (r.zh || "")).length || 1);
+  const totalW = weights.reduce((a, b) => a + b, 0) || 1;
+  const out: { start: number; end: number }[] = [];
+  let acc = 0;
+  let lastEnd = seg.start;
+  for (let i = 0; i < rows.length; i++) {
+    const w = weights[i];
+    const i0 = Math.min(charTimes.length - 1, Math.floor((acc / totalW) * charTimes.length));
+    acc += w;
+    const i1 = Math.max(i0, Math.min(charTimes.length - 1, Math.ceil((acc / totalW) * charTimes.length) - 1));
+    const s = Math.max(lastEnd, charTimes[i0].s);
+    const e = Math.max(s + 0.08, charTimes[i1].e);
+    out.push({ start: s, end: e });
+    lastEnd = e;
+  }
+  return out;
+}
+
+/** Clip subtitles relative to `clipStart` (0-based): one short line per cue, using word-level timestamps when
+ *  available and falling back to length proportion within the segment. `lineBreaks` holds model-made lines (by
+ *  segment index) for the CJK text; anything else is split here. Bilingual cues pair by meaning (`bilingualParts`). */
 export function buildClipCues(
   segments: Segment[],
   zhOverrides: (string | null | undefined)[],
@@ -131,14 +180,21 @@ export function buildClipCues(
       rows = lines.map((line) => (isZhLead ? { orig: "", zh: line } : { orig: line }));
     }
     if (!rows.length) continue;
-    const size = (r: { orig: string; zh?: string }) => (r.orig || r.zh || "").length;
-    const total = rows.reduce((n, r) => n + size(r), 0) || 1;
-    let acc = 0;
-    for (const r of rows) {
-      const s = seg.start + (seg.end - seg.start) * (acc / total);
-      acc += size(r);
-      const e = seg.start + (seg.end - seg.start) * (acc / total);
-      raw.push({ start: s, end: e, orig: r.orig, zh: r.zh || undefined });
+    const wordSpans = cueTimesFromWords(seg, rows);
+    if (wordSpans) {
+      rows.forEach((r, k) => {
+        raw.push({ start: wordSpans[k].start, end: wordSpans[k].end, orig: r.orig, zh: r.zh || undefined });
+      });
+    } else {
+      const size = (r: { orig: string; zh?: string }) => (r.orig || r.zh || "").length;
+      const total = rows.reduce((n, r) => n + size(r), 0) || 1;
+      let acc = 0;
+      for (const r of rows) {
+        const s = seg.start + (seg.end - seg.start) * (acc / total);
+        acc += size(r);
+        const e = seg.start + (seg.end - seg.start) * (acc / total);
+        raw.push({ start: s, end: e, orig: r.orig, zh: r.zh || undefined });
+      }
     }
   }
 
@@ -372,104 +428,163 @@ export function renderStaticOverlay(config: ClipVisualConfig): HTMLCanvasElement
   return c;
 }
 
-/** One subtitle band (transparent, full width) and where it goes. Bands of one export share a bottom line. */
-export function renderCueBand(cue: Pick<Cue, "orig" | "zh">, config: ClipVisualConfig): RenderedCueBand {
+interface MeasuredCueLayout {
+  zhLines: string[];
+  origLines: string[];
+  zhSize: number;
+  origSize: number;
+  zhWeight: number;
+  origWeight: number;
+  zhLH: number;
+  origLH: number;
+  zhIsPrimary: boolean;
+  origFirst: boolean;
+  gap: number;
+  textH: number;
+  maxLineW: number;
+}
+
+function measureCueLayout(cue: Pick<Cue, "orig" | "zh">, config: ClipVisualConfig): MeasuredCueLayout {
   const { geo } = config;
-  const { W, H, video, vertical } = geo;
+  const { W, H } = geo;
   const unit = Math.min(W, H) / 1080;
   const card = geo.fit === "card";
   const scale = (W > H ? 1.12 : 1) * (config.subScale ?? 1);
   const origFirst = config.subOrder === "orig-first";
   const primarySize = Math.round((card ? 54 : 60) * unit * scale);
   const secondarySize = Math.round((card ? 34 : 38) * unit * scale);
-  const zhSize = origFirst ? secondarySize : primarySize;
-  const origSize = origFirst ? primarySize : secondarySize;
-  const zhWeight = origFirst ? 500 : 700;
-  const origWeight = origFirst ? 700 : 500;
-  const zhLH = Math.round(zhSize * (origFirst ? 1.34 : 1.3));
-  const origLH = Math.round(origSize * (origFirst ? 1.3 : 1.34));
+  const primaryLH = Math.round(primarySize * 1.3);
+  const secondaryLH = Math.round(secondarySize * 1.34);
+  const hasZhText = config.subLang !== "original" && Boolean(cue.zh?.trim());
+  const hasOrigText = (config.subLang !== "translation" || !hasZhText) && Boolean(cue.orig?.trim());
+  const zhIsPrimary = hasZhText && (!hasOrigText || !origFirst);
+  const origIsPrimary = hasOrigText && (!hasZhText || origFirst);
+  const zhSize = zhIsPrimary ? primarySize : secondarySize;
+  const origSize = origIsPrimary ? primarySize : secondarySize;
+  const zhWeight = zhIsPrimary ? 700 : 500;
+  const origWeight = origIsPrimary ? 700 : 500;
+  const zhLH = zhIsPrimary ? primaryLH : secondaryLH;
+  const origLH = origIsPrimary ? primaryLH : secondaryLH;
   const padX = Math.round(60 * unit);
   const maxTextW = W - padX * 2;
 
   const probe = getProbeCtx();
   probe.font = `${zhWeight} ${zhSize}px ${SANS}`;
-  const zhLines = config.subLang !== "original" && cue.zh ? wrapText(probe, cue.zh, maxTextW, 2) : [];
+  const zhLines = hasZhText && cue.zh ? wrapText(probe, cue.zh, maxTextW, 2) : [];
   probe.font = `${origWeight} ${origSize}px ${SANS}`;
-  const origLines = (config.subLang !== "translation" || !zhLines.length) && cue.orig ? wrapText(probe, cue.orig, maxTextW, 2) : [];
+  const origLines = hasOrigText && cue.orig ? wrapText(probe, cue.orig, maxTextW, 2) : [];
 
   const lineGap = Math.round(8 * unit);
   const gap = zhLines.length && origLines.length ? lineGap : 0;
   const textH = zhLines.length * zhLH + gap + origLines.length * origLH;
+  let maxLineW = 0;
+  probe.font = `${zhWeight} ${zhSize}px ${SANS}`;
+  for (const ln of zhLines) maxLineW = Math.max(maxLineW, probe.measureText(ln).width);
+  probe.font = `${origWeight} ${origSize}px ${SANS}`;
+  for (const ln of origLines) maxLineW = Math.max(maxLineW, probe.measureText(ln).width);
+
+  return { zhLines, origLines, zhSize, origSize, zhWeight, origWeight, zhLH, origLH, zhIsPrimary, origFirst, gap, textH, maxLineW };
+}
+
+/** Computes the tightest shared RGBA bounding box `(x, y, boxW, bandH)` across all cues in an export so FFmpeg streams small overlays. */
+export function computeUniformCueBox(cues: Pick<Cue, "orig" | "zh">[], config: ClipVisualConfig): UniformCueBox {
+  const { geo } = config;
+  const { W, H, video, vertical } = geo;
+  const unit = Math.min(W, H) / 1080;
+  const card = geo.fit === "card";
   const padY = Math.round((config.subStyle === "pill" ? 22 : 14) * unit);
-  // Uniform band height & Y per export config so FFmpeg streams all cues through one O(1) concat overlay.
-  const maxTextH =
-    config.subLang === "bilingual"
-      ? 2 * zhLH + lineGap + 2 * origLH
-      : config.subLang === "original"
-        ? 2 * origLH
-        : Math.max(2 * zhLH, 2 * origLH);
-  const bandH = Math.max(Math.round(70 * unit), Math.max(textH, maxTextH) + padY * 2);
+  const sideMargin = Math.round((config.subStyle === "pill" ? 36 : 20) * unit);
+
+  let maxTextH = 0;
+  let maxLineW = 0;
+  for (const c of cues) {
+    const m = measureCueLayout(c, config);
+    if (m.textH > maxTextH) maxTextH = m.textH;
+    if (m.maxLineW > maxLineW) maxLineW = m.maxLineW;
+  }
+  if (maxTextH <= 0) maxTextH = Math.round(64 * unit);
+  const rawW = maxLineW > 0 ? Math.min(W, Math.ceil(maxLineW + sideMargin * 2)) : Math.min(W, Math.round(320 * unit));
+  const boxW = Math.min(W, Math.max(2, (rawW + 1) & ~1));
+  const rawH = Math.max(Math.round(70 * unit), maxTextH + padY * 2);
+  const bandH = Math.min(H, Math.max(2, (rawH + 1) & ~1));
+
+  let baseY: number;
+  if (card) {
+    const below = H - (video.y + video.h);
+    baseY = below >= bandH + 40 * unit
+      ? video.y + video.h + Math.round(36 * unit)
+      : video.y + video.h - bandH - Math.round(24 * unit);
+  } else {
+    const safe = vertical ? H * 0.2 : H * 0.07;
+    baseY = Math.round(H - safe - bandH - (config.liftForBurnedSub ? H * (vertical ? 0.06 : 0.12) : 0));
+  }
+  const margin = Math.round(16 * unit);
+  const maxY = Math.max(margin, H - bandH - margin);
+  const y = Math.max(margin, Math.min(maxY, baseY - Math.round((config.subLift ?? 0) * H)));
+  const x = Math.max(0, Math.floor((W - boxW) / 2) & ~1);
+  const sitsUnderCard = card && y >= video.y + video.h - Math.round(8 * unit);
+  return { x, y, boxW, bandH, sitsUnderCard };
+}
+
+/** One subtitle band (transparent, compact to the shared uniform bounding box) and where it goes. */
+export function renderCueBand(
+  cue: Pick<Cue, "orig" | "zh">,
+  config: ClipVisualConfig,
+  sharedBox?: UniformCueBox,
+): RenderedCueBand {
+  const { geo } = config;
+  const { W, H } = geo;
+  const unit = Math.min(W, H) / 1080;
+  const card = geo.fit === "card";
+  const m = measureCueLayout(cue, config);
+  const box = sharedBox ?? computeUniformCueBox([cue], config);
+  const { boxW, bandH, x, y, sitsUnderCard } = box;
+  const padY = Math.round((config.subStyle === "pill" ? 22 : 14) * unit);
+  const paper = card && config.cardBg === "paper" && sitsUnderCard;
 
   const c = document.createElement("canvas");
-  c.width = W;
+  c.width = boxW;
   c.height = bandH;
   const g = c.getContext("2d")!;
   g.textBaseline = "alphabetic";
-  let maxLineW = 0;
-  g.font = `${zhWeight} ${zhSize}px ${SANS}`;
-  for (const ln of zhLines) maxLineW = Math.max(maxLineW, g.measureText(ln).width);
-  g.font = `${origWeight} ${origSize}px ${SANS}`;
-  for (const ln of origLines) maxLineW = Math.max(maxLineW, g.measureText(ln).width);
 
-  const paper = card && config.cardBg === "paper";
-  const below = H - (video.y + video.h);
-  const sitsUnderCard = card && below >= bandH + 40 * unit;
   // Below a card: align to top of the band; overlaid on video: anchor to bottom so cues share one baseline.
-  const boxTop = sitsUnderCard ? padY : Math.max(padY, bandH - textH - padY);
-  if (config.subStyle === "pill" && maxLineW > 0) {
+  const boxTop = sitsUnderCard ? padY : Math.max(padY, bandH - m.textH - padY);
+  if (config.subStyle === "pill" && m.maxLineW > 0) {
     const px = Math.round(30 * unit), py = Math.round(14 * unit);
-    const pw = Math.min(W - padX, maxLineW + px * 2);
+    const pw = Math.min(boxW - Math.round(8 * unit), m.maxLineW + px * 2);
     g.fillStyle = paper ? "rgba(255,255,255,0.94)" : "rgba(14,14,18,0.78)";
-    roundRectPath(g, (W - pw) / 2, boxTop - py, pw, textH + py * 2, Math.round(18 * unit));
+    roundRectPath(g, (boxW - pw) / 2, boxTop - py, pw, m.textH + py * 2, Math.round(18 * unit));
     g.fill();
   }
   const primaryColor = paper ? (config.subStyle === "amber" ? "#b45309" : "#141416") : config.subStyle === "amber" ? "#ffd84d" : "#ffffff";
   const secondaryColor = paper ? "#52525b" : config.subStyle === "amber" ? "#ffffff" : "#ececef";
-  const zhColor = origFirst ? secondaryColor : primaryColor;
-  const origColor = origFirst ? primaryColor : secondaryColor;
+  const zhColor = m.zhIsPrimary ? primaryColor : secondaryColor;
+  const origColor = !m.zhIsPrimary && m.origLines.length ? primaryColor : m.zhLines.length ? secondaryColor : primaryColor;
   const outline = config.subStyle !== "pill" && !paper;
   let curY = boxTop;
   const line = (ln: string, size: number, weight: number, color: string, width: number, lh: number) => {
     g.font = `${weight} ${size}px ${SANS}`;
-    const x = (W - g.measureText(ln).width) / 2;
+    const lx = (boxW - g.measureText(ln).width) / 2;
     const base = curY + size * 0.92;
-    if (outline) { g.lineJoin = "round"; g.lineWidth = width * unit; g.strokeStyle = "rgba(0,0,0,0.9)"; g.strokeText(ln, x, base); }
+    if (outline) { g.lineJoin = "round"; g.lineWidth = width * unit; g.strokeStyle = "rgba(0,0,0,0.9)"; g.strokeText(ln, lx, base); }
     g.fillStyle = color;
-    g.fillText(ln, x, base);
+    g.fillText(ln, lx, base);
     curY += lh;
   };
-  const zhStroke = origFirst ? 6 : 8;
-  const origStroke = origFirst ? 8 : 6;
-  if (origFirst) {
-    for (const ln of origLines) line(ln, origSize, origWeight, origColor, origStroke, origLH);
-    curY += gap;
-    for (const ln of zhLines) line(ln, zhSize, zhWeight, zhColor, zhStroke, zhLH);
+  const zhStroke = m.zhIsPrimary ? 8 : 6;
+  const origStroke = m.zhLines.length && m.zhIsPrimary ? 6 : 8;
+  if (m.origFirst) {
+    for (const ln of m.origLines) line(ln, m.origSize, m.origWeight, origColor, origStroke, m.origLH);
+    curY += m.gap;
+    for (const ln of m.zhLines) line(ln, m.zhSize, m.zhWeight, zhColor, zhStroke, m.zhLH);
   } else {
-    for (const ln of zhLines) line(ln, zhSize, zhWeight, zhColor, zhStroke, zhLH);
-    curY += gap;
-    for (const ln of origLines) line(ln, origSize, origWeight, origColor, origStroke, origLH);
+    for (const ln of m.zhLines) line(ln, m.zhSize, m.zhWeight, zhColor, zhStroke, m.zhLH);
+    curY += m.gap;
+    for (const ln of m.origLines) line(ln, m.origSize, m.origWeight, origColor, origStroke, m.origLH);
   }
 
-  // Card: under the picture. Filled: above the platform's bottom bar (or above burned-in subtitles).
-  let y: number;
-  if (card) {
-    const below = H - (video.y + video.h);
-    y = below >= bandH + 40 * unit ? video.y + video.h + Math.round(36 * unit) : video.y + video.h - bandH - Math.round(24 * unit);
-  } else {
-    const safe = vertical ? H * 0.2 : H * 0.07;
-    y = Math.round(H - safe - bandH - (config.liftForBurnedSub ? H * (vertical ? 0.06 : 0.12) : 0));
-  }
-  return { canvas: c, y: Math.max(0, y) };
+  return { canvas: c, x, y };
 }
 
 export function canvasToPngBase64(canvas: HTMLCanvasElement): string {

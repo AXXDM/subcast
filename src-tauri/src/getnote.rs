@@ -145,7 +145,7 @@ pub fn parse(text: &str) -> Vec<Segment> {
         if segments.last().is_some_and(|p| p.start == start && p.text == body) {
             continue;
         }
-        segments.push(Segment { start, end: end.max(start + 0.5), text: body.to_string() });
+        segments.push(Segment { start, end: end.max(start + 0.5), text: body.to_string(), words: None, speaker: None });
     }
     segments
 }

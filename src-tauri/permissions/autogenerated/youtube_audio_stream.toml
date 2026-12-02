@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-youtube-audio-stream"
+description = "Enables the youtube_audio_stream command without any pre-configured scope."
+commands.allow = ["youtube_audio_stream"]
+
+[[permission]]
+identifier = "deny-youtube-audio-stream"
+description = "Denies the youtube_audio_stream command without any pre-configured scope."
+commands.deny = ["youtube_audio_stream"]

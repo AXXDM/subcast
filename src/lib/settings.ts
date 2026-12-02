@@ -12,6 +12,8 @@ export interface LaunchTipsState {
   lastIntroDay?: string;
 }
 export interface SyncSettings {
+  cloudEnabled: boolean;
+  cloudUrl: string;
   icloudEnabled: boolean;
   icloudDir: string;
   webdavEnabled: boolean;
@@ -44,6 +46,7 @@ export interface TtsService {
 export interface Settings {
   providers: Record<string, Provider>;
   chatProvider: string;
+  guideProvider?: string;
   translateProvider: string;
   /** auto: the user's model when it is set up, else Google; google: always Google; llm: always the model. */
   translateMode: "auto" | "google" | "llm";
@@ -98,6 +101,12 @@ export interface Settings {
   voiceBoost?: boolean;
   /** Remove non-pinned cached audio after an episode finishes playing. */
   autoCacheClean?: boolean;
+  /** Automatically cache YouTube videos locally (played > 10 min, or when viewing highlights / clipping). */
+  autoVideoCache?: boolean;
+  /** Maximum local video cache pool size in GB (0 = unlimited, default 20). */
+  videoCacheLimitGb?: number;
+  /** Video cache resolution target ("1080" | "720"). */
+  videoCacheQuality?: 720 | 1080;
   /** Show highlights and clip-making (unset: shown). */
   clipTools?: boolean;
   /** The one-time offer to connect AI agents to SubCast was answered (or done from settings). */
@@ -124,6 +133,10 @@ export interface Settings {
   ttsResource: string;
   /** The chat model picked in the chat box; "" means the chat provider's own model. */
   chatModel: string;
+  /** Optional model override for guides / deep articles ("" follows chat/provider). */
+  guideModel?: string;
+  /** Optional model override for subtitle translation ("" uses the translate provider's model). */
+  translateModel?: string;
   /** A standing instruction added to every question. */
   chatPrompt: string;
   chatPromptOn: boolean;
@@ -165,6 +178,8 @@ export interface Settings {
   learnPauseCard: boolean;
   /** 跟读: hear the listener with the microphone and move on once the sentence was said (else timed pauses). */
   shadowScore?: boolean;
+  /** Timed shadowing pause duration in seconds: 0 or undefined = smart (scales with sentence length), 2–60 = fixed seconds. */
+  shadowPauseSec?: number;
   /** The one-time "想顺便学英语吗？" tip was answered. */
   learnAsked: boolean;
   /** Upload transcripts we make to the shared library (anonymous; reading shared ones is always on). */
@@ -252,11 +267,11 @@ export const GROUPS: { id: NonNullable<G>; name: string; note: string }[] = [
 ];
 
 /** The cloud services shown up front (Settings and the episode's pickers); the rest sit behind 「更多」. */
-export const CLOUD_ASR_MAIN = ["doubao", "siliconflow", "groq"];
+export const CLOUD_ASR_MAIN = ["doubao", "deepseek", "groq"];
 
 /** Cloud transcription services, ported from Capwise. */
 export const ASR_SERVICES: CloudAsr[] = [
-  { id: "doubao", name: tk("豆包语音（极速版）"), note: tk("中文最准，5 分钟一段，速度快"), protocol: "doubao", baseUrl: "https://openspeech.bytedance.com/api/v3", model: "bigmodel", models: ["bigmodel"], keyUrl: "https://console.volcengine.com/speech/new/experience/asr", needsKey: true, chunkSecs: 300 },
+  { id: "doubao", name: tk("豆包语音（极速版）"), note: tk("中文最准，5 分钟一段，老账号正常可用（火山引擎已对新用户下线极速版，新用户可用 DeepSeek）"), protocol: "doubao", baseUrl: "https://openspeech.bytedance.com/api/v3", model: "bigmodel", models: ["bigmodel"], keyUrl: "https://console.volcengine.com/speech/new/experience/asr", needsKey: true, chunkSecs: 300 },
   // DeepSeek's ASR takes ≤120 s per request and returns text only; 60 s pieces keep the timing close.
   { id: "deepseek", name: "DeepSeek", note: tk("和问答共用同一个 DeepSeek Key"), protocol: "deepseek", baseUrl: "https://api.deepseek.com", model: "asr", models: ["asr"], keyUrl: "https://platform.deepseek.com/api_keys", needsKey: true, chunkSecs: 60 },
   { id: "siliconflow", name: tk("硅基流动"), note: tk("Qwen3-ASR、SenseVoice 等，便宜"), protocol: "openai", baseUrl: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen3-ASR-1.7B", models: ["Qwen/Qwen3-ASR-1.7B", "FunAudioLLM/SenseVoiceSmall", "XingChenAGI/XingChenASR-V3.2"], keyUrl: "https://cloud.siliconflow.cn/account/ak", needsKey: true, chunkSecs: 20 },
@@ -455,6 +470,8 @@ export const TTS_SERVICES: TtsService[] = [
 ];
 
 export const DEFAULT_SYNC: SyncSettings = {
+  cloudEnabled: false,
+  cloudUrl: "",
   icloudEnabled: false,
   icloudDir: "",
   webdavEnabled: false,
@@ -469,6 +486,7 @@ export const DEFAULT_SYNC: SyncSettings = {
 export const DEFAULTS: Settings = {
   providers: Object.fromEntries(PRESETS.map((p) => [p.id, p])),
   chatProvider: "deepseek",
+  guideProvider: "",
   translateProvider: "deepseek",
   translateMode: "auto",
   onboarded: false,
@@ -491,6 +509,8 @@ export const DEFAULTS: Settings = {
   ttsVoice: "zh_female_vv_uranus_bigtts",
   ttsResource: "seed-tts-2.0",
   chatModel: "",
+  guideModel: "",
+  translateModel: "",
   chatPrompt: "",
   chatPromptOn: true,
   quickPrompts: null,
@@ -504,6 +524,9 @@ export const DEFAULTS: Settings = {
   trimSilence: false,
   voiceBoost: false,
   autoCacheClean: false,
+  autoVideoCache: true,
+  videoCacheLimitGb: 20,
+  videoCacheQuality: 1080,
   uiLang: "auto",
   youtubePromo: true,
   translateShowNames: false,
@@ -606,7 +629,7 @@ export function migrate(s: Settings): Settings {
   // Translation is always on; someone who turned it off wanted the original only.
   if (out.autoTranslate === false) { out.subtitleMode = "original"; out.autoTranslate = true; }
   out.useShowNotes = true;
-  out.asrLanguage = "auto";
+  if (!out.asrLanguage) out.asrLanguage = "auto";
   if (out.quickPrompts) {
     const filtered = out.quickPrompts.filter((p) => !RETIRED_PROMPTS.has(p.id));
     out.quickPrompts = filtered.length ? filtered : null;

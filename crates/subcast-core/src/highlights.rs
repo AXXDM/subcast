@@ -356,7 +356,7 @@ pub async fn extract_highlights(
     let mut candidates = Vec::new();
     let total_w = windows.len();
     // Windows go to the model side by side (local agents run two processes; APIs take more), in order.
-    let parallel = if resolved.provider.protocol == "cli" || resolved.group == "local" { 2 } else { 4 };
+    let parallel = if resolved.provider.protocol == "cli" || resolved.group == "local" { 2 } else { 6 };
     let done = std::sync::atomic::AtomicUsize::new(0);
     let ask = |content: String, max_tokens: u32| {
         let req_id = format!("hl-{}", uuid::Uuid::new_v4().simple());
@@ -750,6 +750,37 @@ pub fn split_into(text: &str, n: usize) -> Vec<String> {
         .collect()
 }
 
+fn cue_times_from_words(seg: &Segment, line_lens: &[usize]) -> Option<Vec<(f64, f64)>> {
+    let words = seg.words.as_ref().filter(|w| !w.is_empty())?;
+    let mut char_times: Vec<(f64, f64)> = Vec::new();
+    for w in words {
+        let bare_n = w.w.chars().filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation()).count();
+        if bare_n == 0 { continue; }
+        let span = (w.e - w.s).max(0.02);
+        for k in 0..bare_n {
+            char_times.push((w.s + span * (k as f64 / bare_n as f64), w.s + span * ((k + 1) as f64 / bare_n as f64)));
+        }
+    }
+    if char_times.is_empty() { return None; }
+    let total: usize = line_lens.iter().map(|&n| n.max(1)).sum::<usize>().max(1);
+    let mut out = Vec::with_capacity(line_lens.len());
+    let mut acc = 0usize;
+    let mut last_end = seg.start;
+    for &len in line_lens {
+        let w = len.max(1);
+        let i0 = ((acc as f64 / total as f64) * char_times.len() as f64).floor() as usize;
+        let i0 = i0.min(char_times.len() - 1);
+        acc += w;
+        let i1 = (((acc as f64 / total as f64) * char_times.len() as f64).ceil() as usize).saturating_sub(1);
+        let i1 = i1.max(i0).min(char_times.len() - 1);
+        let s = char_times[i0].0.max(last_end);
+        let e = char_times[i1].1.max(s + 0.08);
+        out.push((s, e));
+        last_end = e;
+    }
+    Some(out)
+}
+
 pub fn build_clip_cues(
     segments: &[Segment],
     zh: Option<&[Option<String>]>,
@@ -775,12 +806,19 @@ pub fn build_clip_cues(
         } else {
             vec![]
         };
-        let total = lines.iter().map(|l| l.chars().count()).sum::<usize>().max(1) as f64;
+        let lens: Vec<usize> = lines.iter().map(|l| l.chars().count()).collect();
+        let word_spans = cue_times_from_words(seg, &lens);
+        let total = lens.iter().sum::<usize>().max(1) as f64;
         let mut acc = 0usize;
         for (k, line) in lines.into_iter().enumerate() {
-            let s = seg.start + (seg.end - seg.start) * (acc as f64 / total);
-            acc += line.chars().count();
-            let e = seg.start + (seg.end - seg.start) * (acc as f64 / total);
+            let (s, e) = if let Some(ref ws) = word_spans {
+                ws[k]
+            } else {
+                let s = seg.start + (seg.end - seg.start) * (acc as f64 / total);
+                acc += line.chars().count();
+                let e = seg.start + (seg.end - seg.start) * (acc as f64 / total);
+                (s, e)
+            };
             let is_zh_lead = lead == tr;
             raw.push(Cue {
                 start: s,
@@ -957,9 +995,9 @@ mod tests {
     #[test]
     fn snap_opening_pause_cuts_and_geometry() {
         let segs = vec![
-            Segment { start: 0.0, end: 3.0, text: "So how do we start.".into() },
-            Segment { start: 3.1, end: 6.0, text: "We build tools cleanly.".into() },
-            Segment { start: 6.1, end: 9.0, text: "And what do you think?".into() },
+            Segment { speaker: None, start: 0.0, end: 3.0, text: "So how do we start.".into(), words: None },
+            Segment { speaker: None, start: 3.1, end: 6.0, text: "We build tools cleanly.".into(), words: None },
+            Segment { speaker: None, start: 6.1, end: 9.0, text: "And what do you think?".into(), words: None },
         ];
         assert_eq!(opening_issue(&segs, 0), Some(OpeningIssue::LeadWord("So".into())));
         assert_eq!(better_start(&segs, 0, 2), Some(1));

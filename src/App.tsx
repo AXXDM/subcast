@@ -21,6 +21,7 @@ import { useThemeSetting } from "./lib/theme";
 import { useRevealOnExpand } from "./lib/reveal";
 import { startJobListeners, useJobs } from "./lib/jobs";
 import { useStore } from "./store";
+import { useClipMark } from "./lib/clipMark";
 import { MiniPlayer, Sidebar, Toast, TopBar } from "./components/Chrome";
 import { ManageSubs } from "./components/ManageSubs";
 import { DiscoverView, DownloadsView, LatestView, RecentView, ShowView, SinglesView, ChannelView, firstRunSetup } from "./components/Lists";
@@ -142,6 +143,16 @@ export default function App() {
         subBigger: () => stepSubScale(1),
         subSmaller: () => stepSubScale(-1),
         snip: () => { window.dispatchEvent(new CustomEvent("subcast-snip")); },
+        clipIn: () => {
+          const st = useStore.getState();
+          if (!st.current?.videoId || st.settings.clipTools === false) return false;
+          useClipMark.getState().setIn(st.current.id, time, st.length || st.current.duration || 0);
+        },
+        clipOut: () => {
+          const st = useStore.getState();
+          if (!st.current?.videoId || st.settings.clipTools === false) return false;
+          useClipMark.getState().setOut(st.current.id, time, st.length || st.current.duration || 0);
+        },
         toggleQueue: () => { toggleQueueDrawer(); },
         research: () => { useStore.getState().go({ kind: "research" }); },
         toggleSidebar: () => { const l = useLayout.getState(); l.put({ sideOpen: !l.sideOpen }); },

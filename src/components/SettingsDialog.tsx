@@ -1,9 +1,10 @@
+import { markProxyChangedSinceLaunch } from "../lib/youtube";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { sizeMb } from "../lib/format";
 import { ask } from "../lib/confirm";
 import { useShallow } from "zustand/react/shallow";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { BookOpen, Check, ChevronDown, Cloud, Cpu, ExternalLink, FolderOpen, Github, History, Loader2, MessageCircle, Play, RefreshCw, Terminal, Trash2, Volume2, Wrench, X, Captions, HardDrive, Info, Keyboard, SlidersHorizontal, Sparkles, GraduationCap, type LucideIcon } from "lucide-react";
+import { BookOpen, Check, ChevronDown, Cloud, Cpu, ExternalLink, FolderOpen, Github, History, Loader2, MessageCircle, Mic, Play, RefreshCw, Terminal, Trash2, Volume2, Wrench, X, Captions, HardDrive, Info, Keyboard, SlidersHorizontal, Sparkles, GraduationCap, type LucideIcon } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import { ASR_SERVICES, CLOUD_ASR_MAIN, type ThemeSetting } from "../lib/settings";
 import { stopSpeaking } from "../lib/tts";
@@ -16,7 +17,7 @@ import { useStore } from "../store";
 import { useClipTools } from "../lib/clipTools";
 import { AgentConnectSettings } from "./AgentConnect";
 import { NetworkCheck } from "./NetworkCheck";
-import { bytes, clearAudioCache, clearDownloads, useOffline } from "../lib/offline";
+import { bytes, clearAudioCache, clearDownloads, clearVideoCache, useOffline } from "../lib/offline";
 import { HomeShowCard } from "./YtPromo";
 import { YouTubeAccount } from "./YouTubeAccount";
 import { useModelDownload } from "./TranscriptPanel";
@@ -161,9 +162,9 @@ function SettingRow({ title, note, control, disabled }: { title: string; note?: 
 /** Settings, a page of its own (it was a dialog): room for categorized sections, and the player stays usable. */
 export function SettingsView() {
   const { settings, saveSettings, set, notify, settingsSection, settingsNonce } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings, set: s.set, notify: s.notify, settingsSection: s.settingsSection, settingsNonce: s.settingsNonce })));
-  type Section = "subtitles" | "ai" | "tts" | "learn" | "general" | "sync" | "advanced" | "about";
+  type Section = "subtitles" | "asr" | "ai" | "tts" | "learn" | "general" | "sync" | "advanced" | "about";
   // Old section names (links from elsewhere in the app) land in their new home.
-  const LEGACY: Record<string, Section> = { overview: "subtitles", reading: "subtitles", asr: "subtitles", model: "ai", tts: "tts", learn: "learn", general: "general", shortcuts: "general", storage: "general", sync: "sync", network: "advanced", agents: "advanced", advanced: "advanced", about: "about", subtitles: "subtitles", ai: "ai" };
+  const LEGACY: Record<string, Section> = { overview: "subtitles", reading: "subtitles", asr: "asr", model: "ai", tts: "tts", learn: "learn", general: "general", shortcuts: "general", storage: "general", sync: "sync", network: "advanced", agents: "advanced", advanced: "advanced", about: "about", subtitles: "subtitles", ai: "ai" };
   const [section, setSection] = useState<Section>(LEGACY[settingsSection ?? "subtitles"] ?? "subtitles");
   // Asked for a section while the page is already open (a "去设置" link): go there.
   useEffect(() => {
@@ -199,6 +200,7 @@ export function SettingsView() {
   const bodyRef = useRef<HTMLDivElement>(null);
   const NAV: [Section, string, LucideIcon, boolean?][] = [
     ["subtitles", tk("字幕"), Captions],
+    ["asr", tk("语音识别"), Mic],
     ["ai", tk("AI"), Sparkles],
     ["tts", tk("朗读"), Volume2],
     ["learn", tk("学英语"), GraduationCap],
@@ -242,45 +244,43 @@ export function SettingsView() {
           ))}
         </nav>
         <div className="settings-body" ref={bodyRef}>
-          {section === "subtitles" && (
-            <>
-              <ReadingSettings />
-              <section className="setup-block">
-                <p className="setup-title">{t("如果没有字幕时")}</p>
-                <p className="muted small">{t("先查节目自带的和别人分享的字幕，都没有时才听写。")}</p>
-                <div className="engine-switch">
-                  <button className={`engine ${settings.asrEngine === "local" ? "on" : ""}`} onClick={() => saveSettings({ asrEngine: "local" })}>
-                    <Cpu size={18} /><div><p>{t("本机模型")}</p><p className="muted small">{t("免费，音频不出本机")}</p></div>
-                  </button>
-                  <button className={`engine ${settings.asrEngine !== "local" ? "on" : ""}`} onClick={() => saveSettings({ asrEngine: settings.asrEngine !== "local" ? settings.asrEngine : "doubao" })}>
-                    <Cloud size={18} /><div><p>{t("云端服务")}</p><p className="muted small">{t("更快，需要 Key，按量付费")}</p></div>
-                  </button>
-                </div>
-                {settings.asrEngine === "local" ? (
-                  <>
-                    <div className="model-list">{models.filter((m) => m.id === "qwen3-asr").map(modelRow)}</div>
-                    {elsewhere.length > 0 && !models.find((m) => m.id === "qwen3-asr")?.installed && (
-                      <p className="model-elsewhere small">{t("在 {where} 里找到了 Qwen3-ASR，但它是 {format} 格式，SubCast 的识别程序只能用 GGUF 格式，没法直接共用。下载上面的 Qwen3-ASR（约 960 MB）只需一次。", { where: [...new Set(elsewhere.map((e) => tr(e.app)))].join("、"), format: [...new Set(elsewhere.map((e) => tr(e.format)))].join(" / ") })}</p>
-                    )}
-                    <button className="adv-toggle" aria-expanded={moreLocal} onClick={() => setMoreLocal(!moreLocal)}><ChevronDown size={12} className={moreLocal ? "flip" : ""} /> {t("其他模型")}</button>
-                    {moreLocal && (
-                      <>
-                        <div className="model-list">{models.filter((m) => m.id !== "qwen3-asr").map(modelRow)}</div>
-                        <button className="link-btn small" onClick={async () => { await api.rescanModels(); void refresh(); notify(t("已重新查找本机的识别模型")); }}><RefreshCw size={12} /> {t("重新查找本机已有的模型")}</button>
-                      </>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <div className="provider-tabs">
-                      {ASR_SERVICES.filter((a) => moreCloud || CLOUD_ASR_MAIN.includes(a.id) || settings.asrEngine === a.id).map((a) => <button key={a.id} className={`chip ${settings.asrEngine === a.id ? "on" : ""}`} onClick={() => saveSettings({ asrEngine: a.id })}>{t(a.name)}</button>)}
-                      {!moreCloud && <button className="chip" onClick={() => setMoreCloud(true)}>{t("更多")}</button>}
-                    </div>
-                    {settings.cloudAsr[settings.asrEngine] && <CloudAsrEditor key={settings.asrEngine} a={settings.cloudAsr[settings.asrEngine]} onChange={(na) => saveSettings({ cloudAsr: { ...settings.cloudAsr, [na.id]: na } }, true)} />}
-                  </>
-                )}
-              </section>
-            </>
+          {section === "subtitles" && <ReadingSettings />}
+          {section === "asr" && (
+            <section className="setup-block">
+              <p className="setup-title">{t("语音识别")}</p>
+              <p className="muted small">{t("本机模型用于没有字幕时听写、音频时间轴对齐和跟读打分；云端服务更快，仅用于听写字幕。")}</p>
+              <div className="engine-switch">
+                <button className={`engine ${settings.asrEngine === "local" ? "on" : ""}`} onClick={() => saveSettings({ asrEngine: "local" })}>
+                  <Cpu size={18} /><div><p>{t("本机模型")}</p><p className="muted small">{t("免费，音频不出本机")}</p></div>
+                </button>
+                <button className={`engine ${settings.asrEngine !== "local" ? "on" : ""}`} onClick={() => saveSettings({ asrEngine: settings.asrEngine !== "local" ? settings.asrEngine : "deepseek" })}>
+                  <Cloud size={18} /><div><p>{t("云端服务")}</p><p className="muted small">{t("更快，需要 Key，按量付费")}</p></div>
+                </button>
+              </div>
+              {settings.asrEngine === "local" ? (
+                <>
+                  <div className="model-list">{models.filter((m) => m.id === "qwen3-asr").map(modelRow)}</div>
+                  {elsewhere.length > 0 && !models.find((m) => m.id === "qwen3-asr")?.installed && (
+                    <p className="model-elsewhere small">{t("在 {where} 里找到了 Qwen3-ASR，但它是 {format} 格式，SubCast 的识别程序只能用 GGUF 格式，没法直接共用。下载上面的 Qwen3-ASR（约 960 MB）只需一次。", { where: [...new Set(elsewhere.map((e) => tr(e.app)))].join("、"), format: [...new Set(elsewhere.map((e) => tr(e.format)))].join(" / ") })}</p>
+                  )}
+                  <button className="adv-toggle" aria-expanded={moreLocal} onClick={() => setMoreLocal(!moreLocal)}><ChevronDown size={12} className={moreLocal ? "flip" : ""} /> {t("其他模型")}</button>
+                  {moreLocal && (
+                    <>
+                      <div className="model-list">{models.filter((m) => m.id !== "qwen3-asr").map(modelRow)}</div>
+                      <button className="link-btn small" onClick={async () => { await api.rescanModels(); void refresh(); notify(t("已重新查找本机的识别模型")); }}><RefreshCw size={12} /> {t("重新查找本机已有的模型")}</button>
+                    </>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="provider-tabs">
+                    {ASR_SERVICES.filter((a) => moreCloud || CLOUD_ASR_MAIN.includes(a.id) || settings.asrEngine === a.id).map((a) => <button key={a.id} className={`chip ${settings.asrEngine === a.id ? "on" : ""}`} onClick={() => saveSettings({ asrEngine: a.id })}>{t(a.name)}</button>)}
+                    {!moreCloud && <button className="chip" onClick={() => setMoreCloud(true)}>{t("更多")}</button>}
+                  </div>
+                  {settings.cloudAsr[settings.asrEngine] && <CloudAsrEditor key={settings.asrEngine} a={settings.cloudAsr[settings.asrEngine]} onChange={(na) => saveSettings({ cloudAsr: { ...settings.cloudAsr, [na.id]: na } }, true)} />}
+                </>
+              )}
+            </section>
           )}
           {section === "ai" && <ModelSettings ProviderEditor={ProviderEditor} />}
           {section === "tts" && <TtsSettings />}
@@ -372,7 +372,7 @@ export function SettingsView() {
                     <StorageTotal rev={storageRev} />
                     <ChevronDown size={14} className={showStorage ? "flip" : ""} />
                   </button>
-                  {showStorage && <div className="sg-fold-body"><Storage onAsr={() => setSection("subtitles")} onTts={() => setSection("tts")} onChanged={() => setStorageRev((n) => n + 1)} /></div>}
+                  {showStorage && <div className="sg-fold-body"><Storage onAsr={() => setSection("asr")} onTts={() => setSection("tts")} onChanged={() => setStorageRev((n) => n + 1)} /></div>}
                 </div>
               </section>
             </>
@@ -409,7 +409,7 @@ export function SettingsView() {
                     control={
                       <div className="key-row sg-proxy">
                         <input {...NO_AUTO} aria-label={t("代理")} value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder={t("留空就用系统代理")} />
-                        <button className="btn sm" onClick={async () => { try { const changed = proxy.trim() !== (settings.proxy ?? "").trim(); await saveSettings({ proxy }); notify(changed ? t("代理已保存。视频播放器重启 SubCast 后使用新代理") : t("代理已保存")); } catch (e) { notify(errorText(e)); } }}>{t("保存")}</button>
+                        <button className="btn sm" onClick={async () => { try { const changed = proxy.trim() !== (settings.proxy ?? "").trim(); await saveSettings({ proxy }); if (changed) markProxyChangedSinceLaunch(); notify(changed ? t("代理已保存。视频播放器重启 SubCast 后使用新代理") : t("代理已保存")); } catch (e) { notify(errorText(e)); } }}>{t("保存")}</button>
                       </div>
                     }
                   />
@@ -422,10 +422,11 @@ export function SettingsView() {
                   <div className="ls-row sg-block-row"><YouTubeAccount /></div>
                   <SettingRow
                     title={t("YouTube 要求验证时")}
+                    note={!IS_MAC ? t("Windows 上 Chrome / Edge 启用了 v20 Cookie 加密无法外部读取；建议优先使用「登录 YouTube」、Firefox，或切换非机房代理节点。") : undefined}
                     control={
                       <select className="sg-select sg-select-wide" aria-label={t("YouTube 要求验证时")} value={settings.ytCookiesBrowser ?? ""} onChange={(e) => void saveSettings({ ytCookiesBrowser: e.target.value })}>
                         <option value="">{t("用 SubCast 里登录的账号，没登录就问我")}</option>
-                        {(IS_MAC ? ["chrome", "safari", "edge", "firefox", "brave"] : ["chrome", "edge", "firefox", "brave"]).map((b) => <option key={b} value={b}>{t("借用 {name} 的 YouTube 登录", { name: b[0].toUpperCase() + b.slice(1) })}</option>)}
+                        {(IS_MAC ? ["chrome", "safari", "edge", "firefox", "brave"] : ["firefox", "chrome", "edge", "brave"]).map((b) => <option key={b} value={b}>{t("借用 {name} 的 YouTube 登录", { name: b[0].toUpperCase() + b.slice(1) })}</option>)}
                       </select>
                     }
                   />
@@ -555,24 +556,34 @@ function LibraryRow() {
 
 function StorageTotal({ rev }: { rev: number }) {
   const saved = useOffline((s) => s.saved);
+  const videoCached = useOffline((s) => s.videoCached);
   const [total, setTotal] = useState<number | null>(null);
-  useEffect(() => { void api.storageInfo().then((i) => setTotal(i.downloads + i.models + i.library + i.temp + (i.audioCache ?? 0) + (i.ttsCache ?? 0) + (i.ttsModels ?? 0))).catch(() => {}); }, [rev, saved]);
+  useEffect(() => { void api.storageInfo().then((i) => setTotal(i.downloads + i.models + i.library + i.temp + (i.audioCache ?? 0) + (i.videoCache ?? 0) + (i.clipsCache ?? 0) + (i.ttsCache ?? 0) + (i.ttsModels ?? 0))).catch(() => {}); }, [rev, saved, videoCached]);
   return <span className="muted small">{total == null ? "" : t("占用 {size}", { size: bytes(total) })}</span>;
 }
 
 function Storage({ onAsr, onTts, onChanged }: { onAsr: () => void; onTts: () => void; onChanged: () => void }) {
   const clipTools = useClipTools();
-  const go = useStore((s) => s.go);
-  const notify = useStore((s) => s.notify);
+  const { go, notify, settings, saveSettings } = useStore(useShallow((s) => ({ go: s.go, notify: s.notify, settings: s.settings, saveSettings: s.saveSettings })));
   const saved = useOffline((s) => s.saved);
-  const [info, setInfo] = useState<{ downloads: number; models: number; library: number; temp: number; audioCache: number; ttsCache?: number; ttsModels?: number } | null>(null);
+  const videoCached = useOffline((s) => s.videoCached);
+  const [info, setInfo] = useState<{ downloads: number; models: number; library: number; temp: number; audioCache: number; videoCache?: number; clipsCache?: number; ttsCache?: number; ttsModels?: number } | null>(null);
   const load = () => { void api.storageInfo().then(setInfo).catch(() => {}); onChanged(); };
-  useEffect(() => { void api.storageInfo().then(setInfo).catch(() => {}); }, [saved]);
+  useEffect(() => { void api.storageInfo().then(setInfo).catch(() => {}); }, [saved, videoCached]);
   const n = Object.keys(saved).length;
+  const videoTotal = (info?.videoCache ?? 0) + (info?.clipsCache ?? 0);
+  const videoLimitGb = settings.videoCacheLimitGb ?? 20;
+  const autoVideoCache = settings.autoVideoCache !== false;
+  const videoQuality = settings.videoCacheQuality ?? 1080;
   const size = (b?: number) => (info ? (b ? bytes(b) : "0 MB") : "…");
   const clearAll = async () => {
     if (!(await ask({ title: t("删除全部已下载的音频？"), message: t("字幕、精读和收听进度都会保留。"), ok: t("全部删除"), danger: true }))) return;
     await clearDownloads(); load(); notify(t("已清理"));
+  };
+  const changeLimit = async (gb: number) => {
+    await saveSettings({ videoCacheLimitGb: gb });
+    await api.trimVideoCache().catch(() => {});
+    load();
   };
   return (
     <>
@@ -616,6 +627,47 @@ function Storage({ onAsr, onTts, onChanged }: { onAsr: () => void; onTts: () => 
             <button className="btn sm" onClick={() => void clearAudioCache().then(() => { load(); notify(t("已清理")); })}>{t("清理")}</button>
           </div>
         )}
+        <div className="storage-row">
+          <div className="storage-row-text">
+            <p className="storage-row-name">{t("本地视频缓存")}</p>
+            <p className="muted small">{t("播放超 10 分钟或使用高光/剪辑时自动缓存到本机，超出上限后按最久未用循环覆盖")}</p>
+            <div className="row-actions" style={{ marginTop: 6, flexWrap: "wrap", gap: 8 }}>
+              <label className="small" style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={autoVideoCache}
+                  onChange={(e) => void saveSettings({ autoVideoCache: e.target.checked })}
+                />
+                <span>{t("自动缓存")}</span>
+              </label>
+              <select
+                aria-label={t("缓存空间上限")}
+                value={videoLimitGb}
+                onChange={(e) => void changeLimit(Number(e.target.value))}
+              >
+                <option value={2}>{t("上限 2 GB")}</option>
+                <option value={5}>{t("上限 5 GB")}</option>
+                <option value={10}>{t("上限 10 GB")}</option>
+                <option value={20}>{t("上限 20 GB（默认）")}</option>
+                <option value={50}>{t("上限 50 GB")}</option>
+                <option value={0}>{t("不限空间")}</option>
+              </select>
+              <select
+                aria-label={t("缓存画质")}
+                value={videoQuality}
+                onChange={(e) => void saveSettings({ videoCacheQuality: Number(e.target.value) === 720 ? 720 : 1080 })}
+              >
+                <option value={1080}>{t("1080p（适合剪辑）")}</option>
+                <option value={720}>{t("720p（省空间）")}</option>
+              </select>
+            </div>
+          </div>
+          <span className="storage-size">
+            {videoLimitGb > 0 ? `${size(videoTotal)} / ${videoLimitGb} GB` : size(videoTotal)}
+          </span>
+          <button className="btn sm" onClick={() => void api.openDataFolder("video-cache")}><FolderOpen size={13} /> {t("打开文件夹")}</button>
+          {videoTotal > 0 && <button className="btn sm" onClick={() => void clearVideoCache().then(() => { load(); notify(t("已清理")); })}>{t("清理")}</button>}
+        </div>
         {!!info?.ttsModels && (
           <div className="storage-row">
             <div className="storage-row-text">

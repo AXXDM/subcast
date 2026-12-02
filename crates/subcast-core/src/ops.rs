@@ -97,6 +97,8 @@ pub struct VideoStream {
     pub kind: &'static str,
     /// The video's length in seconds, when known (yt-dlp reports it).
     pub duration: Option<f64>,
+    /// Unix epoch seconds when the underlying signed media URL expires (when known).
+    pub expires_at: Option<u64>,
 }
 
 /// One address lookup per video at a time: a second request (the player and its fallback can both ask) waits for
@@ -181,11 +183,15 @@ async fn youtube_info_with_fallback(ctx: &CoreCtx, video_id: &str, need_tracks: 
         #[cfg(feature = "desktop")]
         Ok(info) => {
             if let Some(ytdlp) = asr::find_ytdlp(&ctx.data) {
-                if let Ok(yt_info) = asr::youtube_video_info(&ytdlp, video_id).await {
-                    if !yt_info.tracks.is_empty() || (info.channel_id.is_none() && yt_info.channel_id.is_some()) {
+                match asr::youtube_video_info(&ytdlp, video_id).await {
+                    Ok(yt_info) if !yt_info.tracks.is_empty() || (info.channel_id.is_none() && yt_info.channel_id.is_some()) => {
                         return Ok(yt_info);
                     }
+                    Err(yt_err) if info.playability_error.is_some() => return Err(yt_err),
+                    _ => {}
                 }
+            } else if let Some(msg) = info.playability_error {
+                return Err(anyhow!("{msg}"));
             }
             Ok(info)
         }
@@ -485,6 +491,87 @@ pub fn keep_preview(ctx: &CoreCtx, show: Show, eps: Vec<Episode>) -> Result<Prev
     Ok(Preview { show, episodes, fetched_at: now })
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadMoreResult {
+    pub added: usize,
+    pub total: usize,
+    pub has_more: bool,
+}
+
+#[cfg(feature = "desktop")]
+pub async fn load_more_episodes(ctx: &CoreCtx, show_id: &str, count: usize) -> Result<LoadMoreResult> {
+    let show = db::get_show(&ctx.db.lock(), show_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    if !show.feed_url.contains("youtube.com/feeds/videos.xml") {
+        return Err(anyhow!("仅支持为 YouTube 订阅加载更早的历史节目"));
+    }
+    let parsed = reqwest::Url::parse(&show.feed_url)?;
+    let mut playlist_id = None;
+    let mut channel_id = None;
+    for (k, v) in parsed.query_pairs() {
+        if k == "playlist_id" && !v.trim().is_empty() { playlist_id = Some(v.into_owned()); }
+        else if k == "channel_id" && !v.trim().is_empty() { channel_id = Some(v.into_owned()); }
+    }
+    let mut targets: Vec<String> = Vec::new();
+    if let Some(pid) = playlist_id {
+        targets.push(format!("https://www.youtube.com/playlist?list={pid}"));
+        if let Some(rest) = pid.strip_prefix("UULF") {
+            targets.push(format!("https://www.youtube.com/channel/UC{rest}/videos"));
+        }
+    } else if let Some(cid) = channel_id {
+        if let Some(rest) = cid.strip_prefix("UC") {
+            targets.push(format!("https://www.youtube.com/playlist?list=UULF{rest}"));
+        }
+        targets.push(format!("https://www.youtube.com/channel/{cid}/videos"));
+    } else {
+        return Err(anyhow!("无法从订阅地址识别 YouTube 频道"));
+    }
+    let ytdlp = asr::ytdlp(&ctx.data).await?;
+    let existing = db::list_episodes(&ctx.db.lock(), Some(show_id), 2000)?;
+    let known: std::collections::HashSet<String> = existing.iter().filter_map(|e| e.video_id.clone()).collect();
+    let step = count.clamp(15, 100);
+    let start = existing.len().saturating_sub(5).max(1);
+    let end = existing.len() + step;
+    let mut fetched: Option<(Vec<asr::FlatVideo>, bool)> = None;
+    let mut last_err = None;
+    for target in &targets {
+        match asr::youtube_channel_episodes(&ytdlp, target, start, end).await {
+            Ok((items, has_more)) if !items.is_empty() || !has_more => {
+                fetched = Some((items, has_more));
+                break;
+            }
+            Ok(res) => { fetched = Some(res); }
+            Err(e) => { last_err = Some(e); }
+        }
+    }
+    let (items, has_more) = match fetched {
+        Some(v) => v,
+        None => return Err(last_err.unwrap_or_else(|| anyhow!("无法获取历史节目"))),
+    };
+    let mut seen = known;
+    let new_eps: Vec<Episode> = items.into_iter().filter_map(|v| {
+        if !seen.insert(v.video_id.clone()) { return None; }
+        let guid = v.video_id.clone();
+        Some(Episode {
+            id: short_hash(&format!("{show_id}:{guid}"), 20),
+            show_id: show_id.to_string(),
+            guid,
+            title: v.title,
+            published: v.published,
+            duration: v.duration,
+            video_id: Some(v.video_id.clone()),
+            link: Some(format!("https://www.youtube.com/watch?v={}", v.video_id)),
+            cover: v.cover,
+            ..Default::default()
+        })
+    }).collect();
+    let added = new_eps.len();
+    if added > 0 {
+        db::upsert_episodes(&mut ctx.db.lock(), &new_eps)?;
+    }
+    Ok(LoadMoreResult { added, total: existing.len() + added, has_more })
+}
+
 pub async fn refresh_show(ctx: &CoreCtx, id: &str) -> Result<Show> {
     let show = db::get_show(&ctx.db.lock(), id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let existing = show.cover.clone();
@@ -666,7 +753,15 @@ pub async fn youtube_transcript(
     track: &youtube::Track,
     want_zh: &str,
 ) -> Result<Transcript> {
-    let segs = transcript::resegment(transcript::clean(youtube::fetch_track(track).await?));
+    let zh_track = youtube::official_chinese(&info.tracks, &track.language, want_zh);
+    let (primary_res, zh_res) = match zh_track {
+        Some(zh) => {
+            let (p, z) = tokio::join!(youtube::fetch_track(track), youtube::fetch_track(zh));
+            (p, Some(z))
+        }
+        None => (youtube::fetch_track(track).await, None),
+    };
+    let segs = transcript::resegment(transcript::clean(primary_res?));
     let t = Transcript {
         episode_id: ep.id.clone(),
         source: if track.auto { "youtube-auto" } else { "youtube" }.into(),
@@ -677,14 +772,12 @@ pub async fn youtube_transcript(
         return Ok(t);
     }
     db::save_transcript(&ctx.db.lock(), &t)?;
-    if let Some(zh) = youtube::official_chinese(&info.tracks, &track.language, want_zh) {
-        if let Ok(lines) = youtube::fetch_track(zh).await {
-            let items = youtube::align(&t.segments, &transcript::clean(lines));
-            if items.iter().filter(|x| x.is_some()).count() * 10 >= items.len() * 6 {
-                let conn = ctx.db.lock();
-                db::set_blob(&conn, &ep.id, "zh", &serde_json::to_string(&items)?)?;
-                db::set_blob(&conn, &ep.id, "zh-engine", "youtube")?;
-            }
+    if let Some(Ok(lines)) = zh_res {
+        let items = youtube::align(&t.segments, &transcript::clean(lines));
+        if items.iter().filter(|x| x.is_some()).count() * 10 >= items.len() * 6 {
+            let conn = ctx.db.lock();
+            db::set_blob(&conn, &ep.id, "zh", &serde_json::to_string(&items)?)?;
+            db::set_blob(&conn, &ep.id, "zh-engine", "youtube")?;
         }
     }
     Ok(t)
@@ -772,11 +865,19 @@ pub async fn fetch_official_transcript(ctx: &CoreCtx, episode_id: &str, lang: Op
         }
         None if ep.transcript_type.as_deref() == Some("qiaomu") => match &ep.link {
             Some(link) => {
-                let d = qiaomu::detail(link).await?;
-                let audio = ep.audio_url.as_deref().or(d.audio.as_deref());
-                let timed = match audio {
-                    Some(u) => qiaomu::timed_transcript(u).await,
-                    None => None,
+                let (d_res, early_timed) = if let Some(u) = ep.audio_url.as_deref() {
+                    let (d, t) = tokio::join!(qiaomu::detail(link), qiaomu::timed_transcript(u));
+                    (d, t)
+                } else {
+                    (qiaomu::detail(link).await, None)
+                };
+                let d = d_res?;
+                let timed = match early_timed {
+                    Some(segs) => Some(segs),
+                    None => match d.audio.as_deref() {
+                        Some(u) if ep.audio_url.as_deref() != Some(u) => qiaomu::timed_transcript(u).await,
+                        _ => None,
+                    },
                 };
                 if let (Some(a), None) = (&d.audio, &ep.audio_url) {
                     let _ = db::set_audio_url(&ctx.db.lock(), &ep.id, a);
@@ -917,6 +1018,17 @@ pub async fn learn_clip(ctx: &CoreCtx, episode_id: &str, start: f64, end: f64) -
 }
 
 #[cfg(feature = "desktop")]
+pub fn find_local_video_for(ctx: &CoreCtx, video_id: &str) -> Option<PathBuf> {
+    let ep_ids = db::find_episode_ids_by_video(&ctx.db.lock(), video_id);
+    for id in &ep_ids {
+        if let Some(p) = offline::find_local_video(&ctx.data, Some(id), video_id) {
+            return Some(p);
+        }
+    }
+    offline::find_local_video(&ctx.data, None, video_id)
+}
+
+#[cfg(feature = "desktop")]
 pub async fn video_clip_prepare(
     ctx: &CoreCtx,
     job_id: &str,
@@ -924,10 +1036,12 @@ pub async fn video_clip_prepare(
     start: f64,
     end: f64,
     ranges: Option<Vec<(f64, f64)>>,
+    transition: Option<&str>,
     sink: &dyn ProgressSink,
 ) -> Result<videoclip::PreparedClip> {
     let cancel = ctx.job(job_id);
     let jid = job_id.to_string();
+    let local = find_local_video_for(ctx, video_id);
     let report = |stage: &str, progress: f64, message: &str| {
         sink.emit(ProgressEvent::VideoClip {
             job_id: jid.clone(),
@@ -937,11 +1051,23 @@ pub async fn video_clip_prepare(
         });
     };
     let res = match ranges.filter(|r| r.len() > 1) {
-        Some(r) => videoclip::prepare_montage(&ctx.data, video_id, &r, cancel.clone(), report).await,
-        None => videoclip::prepare_segment(&ctx.data, video_id, start, end, cancel.clone(), report).await,
+        Some(r) => videoclip::prepare_montage(&ctx.data, video_id, &r, transition, local.as_deref(), cancel.clone(), report).await,
+        None => videoclip::prepare_segment(&ctx.data, video_id, start, end, local.as_deref(), cancel.clone(), report).await,
     };
     ctx.done_with(job_id, &cancel);
+    let (_, limit_bytes, _) = read_video_cache_prefs(ctx);
+    offline::trim_video_cache(&ctx.data, limit_bytes, Some(video_id));
     res
+}
+
+#[cfg(feature = "desktop")]
+pub async fn video_clip_analyze(
+    ctx: &CoreCtx,
+    path: &str,
+    lead: f64,
+    duration: f64,
+) -> Result<videoclip::ClipAnalysis> {
+    videoclip::analyze_prepared(&ctx.data, Path::new(path), lead, duration).await
 }
 
 #[cfg(feature = "desktop")]
@@ -966,6 +1092,128 @@ pub async fn video_clip_render(
     res
 }
 
+/// Re-transcribes only the prepared video clip range with an installed local ASR model (`whisper`/`qwen3`) or configured cloud ASR.
+#[cfg(feature = "desktop")]
+pub async fn retranscribe_clip(
+    ctx: &CoreCtx,
+    job_id: &str,
+    media_path: &str,
+    start_offset: f64,
+    duration: f64,
+    base_time: f64,
+    model: &str,
+    language: &str,
+    episode_id: Option<&str>,
+    cloud: Option<cloud::CloudAsr>,
+    sink: &dyn ProgressSink,
+) -> Result<Vec<Segment>> {
+    let spec = if cloud.is_none() {
+        let resolved_id = if model.trim().is_empty() || model == "auto" {
+            ["qwen3-asr", "large-v3-turbo", "small", "base"]
+                .into_iter()
+                .find(|id| asr::resolve(&ctx.data, id).is_some_and(|s| s.path.is_file()))
+                .ok_or_else(|| anyhow!("请先在「设置 › 语音识别」下载一个本机模型"))?
+                .to_string()
+        } else {
+            model.trim().to_string()
+        };
+        let s = asr::resolve(&ctx.data, &resolved_id).ok_or_else(|| anyhow!("未知模型"))?;
+        if !s.path.is_file() {
+            return Err(anyhow!("请先在「设置 › 语音识别」下载一个本机模型"));
+        }
+        Some(s)
+    } else {
+        None
+    };
+    let media = Path::new(media_path);
+    if !media.is_file() {
+        return Err(anyhow!("找不到已准备的视频片段"));
+    }
+    let ep_ctx = episode_id.and_then(|id| db::get_episode(&ctx.db.lock(), id).ok().flatten());
+    let asr_ctx = match &ep_ctx {
+        Some(ep) => build_asr_context(ctx, ep, language),
+        None => asr::AsrContext::default(),
+    };
+    let cancel = ctx.job(job_id);
+    let jid = job_id.to_string();
+    let report = |progress: f64, message: &str| {
+        sink.emit(ProgressEvent::VideoClip {
+            job_id: jid.clone(),
+            stage: "retranscribe".to_string(),
+            progress,
+            message: message.to_string(),
+        });
+    };
+    let work = ctx.data.join("work").join(format!("clip-asr-{}", uuid::Uuid::new_v4().simple()));
+    let res: Result<Vec<Segment>> = async {
+        let _ = tokio::fs::create_dir_all(&work).await;
+        report(0.08, "正在提取片段音频…");
+        let ff = videoclip::ensure_ffmpeg(&ctx.data, &cancel, |got, total| {
+            let p = total.map(|t| got as f64 / t as f64).unwrap_or(0.0);
+            report(p * 0.08, "正在准备 ffmpeg…");
+        })
+        .await?;
+        let wav = work.join("clip-16k.wav");
+        asr::transcode_range_to_wav_16k(&ff, media, &wav, start_offset.max(0.0), duration.max(0.5), &cancel).await?;
+        let segments = if let Some(cfg) = cloud {
+            report(0.16, "正在解码片段音频…");
+            let wav_src = wav.clone();
+            let samples = tokio::task::spawn_blocking(move || asr::decode_16k_mono(&wav_src)).await??;
+            cloud::transcribe(&cfg, samples, language, &asr_ctx, cancel.clone(), |p| {
+                report(0.2 + p * 0.78, "云端模型识别中…");
+            })
+            .await?
+        } else {
+            let spec = spec.expect("local spec");
+            if spec.engine == "qwen3" {
+                let bin = match asr::find_crispasr(&ctx.data) {
+                    Some(p) => p,
+                    None => {
+                        report(0.12, "正在准备 Qwen3-ASR 识别程序");
+                        asr::install_crispasr(&ctx.data, &cancel, |got, total| {
+                            let p = total.map(|t| got as f64 / t as f64).unwrap_or(0.0);
+                            report(0.12 + p * 0.08, "正在准备 Qwen3-ASR 识别程序");
+                        })
+                        .await?
+                    }
+                };
+                asr::run_crispasr(&bin, &spec.path, &wav, language, &asr_ctx, cancel.clone(), |p| {
+                    report(0.2 + p * 0.78, "本机模型识别中…");
+                })
+                .await?
+            } else {
+                asr::run_worker(&wav, &spec.path, language, &asr_ctx.prompt, cancel.clone(), |ev| {
+                    if let asr::WorkerEvent::Progress(p) = ev {
+                        report(0.2 + p * 0.78, "本机模型识别中…");
+                    }
+                })
+                .await?
+                .segments
+            }
+        };
+        let echo_of = format!("{} {} {}", asr_ctx.background, asr_ctx.prompt, asr_ctx.doubao);
+        let heard: Vec<Segment> = if echo_of.trim().is_empty() {
+            segments
+        } else {
+            segments.into_iter().filter(|s| !asr_context::is_echo(&s.text, &echo_of)).collect()
+        };
+        let mut cleaned = transcript::resegment(transcript::clean(heard));
+        if cleaned.is_empty() {
+            return Err(anyhow!("这段音频没有识别出语音内容"));
+        }
+        for seg in &mut cleaned {
+            seg.start = (base_time + seg.start).max(base_time);
+            seg.end = (base_time + seg.end).max(seg.start + 0.1);
+        }
+        report(1.0, "完成");
+        Ok(cleaned)
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&work).await;
+    ctx.done_with(job_id, &cancel);
+    res
+}
+
 #[cfg(feature = "desktop")]
 pub async fn youtube_stream(
     ctx: &CoreCtx,
@@ -984,34 +1232,109 @@ pub async fn youtube_stream(
             progress,
         });
     };
-    asr::ytdlp_with(&ctx.data, |got, total| {
-        emit("tool", total.map_or(0.0, |t| got as f64 / t.max(1) as f64));
-    })
-    .await?;
     emit("resolve", 0.0);
-    let lock = stream_lock(video_id);
-    // Bounded: the player gives up after 85 s and tries something else; past this the lookup (and its yt-dlp,
-    // killed when dropped) stops too instead of holding the network for minutes.
-    let url = tokio::time::timeout(std::time::Duration::from_secs(75), async {
-        let _one = lock.lock().await;
-        asr::with_ytdlp(&ctx.data, |bin| {
-            let v = video_id.to_string();
-            async move { asr::youtube_stream_url(&bin, &v, hls, fresh).await }
+
+    // Fast InnerTube HLS path (~0.5s) before paying yt-dlp cold-start latency.
+    let mut fast_headers: Vec<(String, String)> = Vec::new();
+    let mut fast_duration: Option<f64> = None;
+    let raw_url = if hls && !fresh {
+        if let Some(cached) = asr::streams::get(&format!("{video_id}|true")) {
+            cached
+        } else if let Some((u, dur, hdrs)) = youtube::hls_stream(video_id).await {
+            asr::streams::put(&format!("{video_id}|true"), &u);
+            if let Some(d) = dur { let _ = db::fill_video_duration(&ctx.db.lock(), video_id, d); }
+            fast_headers = hdrs;
+            fast_duration = dur;
+            u
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let url = if !raw_url.is_empty() {
+        raw_url
+    } else {
+        asr::ytdlp_with(&ctx.data, |got, total| {
+            emit("tool", total.map_or(0.0, |t| got as f64 / t.max(1) as f64));
         })
-        .await
-    })
-    .await
-    .map_err(|_| anyhow!("获取视频地址超时，请检查网络或代理"))??;
-    let duration = asr::video_duration(video_id);
+        .await?;
+        emit("resolve", 0.0);
+        let lock = stream_lock(video_id);
+        // Cancellable as job `yt-stream:<id>`: the player gives up after 40 s (or the listener leaves the
+        // episode) and cancels it, which drops the lookup, kills its yt-dlp (kill_on_drop) and frees the
+        // per-video lock at once, so the next try isn't stuck behind a lookup nobody waits for. 60 s at most.
+        let job = format!("yt-stream:{video_id}");
+        let cancel = ctx.job(&job);
+        let lookup = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let _one = lock.lock().await;
+            asr::with_ytdlp(&ctx.data, |bin| {
+                let v = video_id.to_string();
+                async move { asr::youtube_stream_url(&bin, &v, hls, fresh).await }
+            })
+            .await
+        });
+        let cancelled = async {
+            while !cancel.load(Ordering::Relaxed) { tokio::time::sleep(std::time::Duration::from_millis(200)).await; }
+        };
+        let res = tokio::select! {
+            r = lookup => r.map_err(|_| anyhow!("获取视频地址超时，请检查网络或代理")),
+            _ = cancelled => Err(anyhow!("已取消")),
+        };
+        ctx.done_with(&job, &cancel);
+        res??
+    };
+
+    let expires_at = asr::streams::expiry(&url);
+    let duration = fast_duration.or_else(|| asr::video_duration(video_id));
     if let Some(d) = duration { let _ = db::fill_video_duration(&ctx.db.lock(), video_id, d); }
     let is_hls = url.contains("m3u8") || url.contains("/manifest/hls");
     if is_hls && mode == "proxy-hls" {
-        return Ok(VideoStream { url: hlsproxy::proxied(&url).await?, kind: "hls", duration });
+        return Ok(VideoStream {
+            url: hlsproxy::proxied_with_headers(&url, &fast_headers).await?,
+            kind: "hls",
+            duration,
+            expires_at,
+        });
     }
     if is_hls {
-        return Ok(VideoStream { url: hlsproxy::master_only(&url).await?, kind: "hls", duration });
+        return Ok(VideoStream {
+            url: hlsproxy::master_only(&url).await?,
+            kind: "hls",
+            duration,
+            expires_at,
+        });
     }
-    Ok(VideoStream { url, kind: "mp4", duration })
+    // Proxy googlevideo MP4 streams too when a SubCast proxy is active or non-native mode is requested,
+    // avoiding IP-binding 403s between yt-dlp and WebView.
+    let final_url = if (!net::effective_proxy().is_empty() || mode != "native-hls")
+        && url.starts_with("https://")
+        && url.contains("googlevideo.com")
+    {
+        hlsproxy::proxied(&url).await.unwrap_or(url)
+    } else {
+        url
+    };
+    Ok(VideoStream { url: final_url, kind: "mp4", duration, expires_at })
+}
+
+/// An audio-only address for a YouTube video, for listening without the picture (a video that won't play here,
+/// screen off, >2× speed) when the episode has no podcast audio. InnerTube's original-language m4a first
+/// (~0.5 s, a fraction of the video's bandwidth); else yt-dlp's progressive MP4, whose sound plays the same in
+/// an <audio>. Both go through the loopback proxy: googlevideo sends no CORS header, wants the client's
+/// User-Agent, and the web view may not have SubCast's proxy.
+#[cfg(feature = "desktop")]
+pub async fn youtube_audio_stream(ctx: &CoreCtx, video_id: &str) -> Result<String> {
+    if let Some((url, headers)) = youtube::adaptive_audio(video_id).await {
+        return hlsproxy::proxied_with_headers(&url, &headers).await;
+    }
+    let url = asr::with_ytdlp(&ctx.data, |bin| {
+        let v = video_id.to_string();
+        async move { asr::youtube_stream_url(&bin, &v, false, false).await }
+    })
+    .await?;
+    hlsproxy::proxied(&url).await
 }
 
 #[cfg(feature = "desktop")]
@@ -1091,18 +1414,75 @@ fn dir_bytes(p: &Path) -> u64 {
 }
 
 #[cfg(feature = "desktop")]
+pub fn read_video_cache_prefs(ctx: &CoreCtx) -> (bool, Option<u64>, u32) {
+    let raw = db::get_setting(&ctx.db.lock(), "app").ok().flatten();
+    let val = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
+    let auto_on = val["autoVideoCache"].as_bool().unwrap_or(true);
+    let limit_gb = val["videoCacheLimitGb"].as_u64().unwrap_or(offline::DEFAULT_VIDEO_CACHE_LIMIT_GB);
+    let quality = val["videoCacheQuality"].as_u64().map(|q| if q <= 720 { 720 } else { 1080 }).unwrap_or(1080);
+    (auto_on, offline::video_cache_limit_bytes(limit_gb), quality)
+}
+
+#[cfg(feature = "desktop")]
+pub async fn cache_video(ctx: &CoreCtx, video_id: &str, force: bool, sink: &dyn ProgressSink) -> Result<Option<offline::Saved>> {
+    let (auto_on, limit_bytes, quality) = read_video_cache_prefs(ctx);
+    if !force && !auto_on {
+        return Ok(None);
+    }
+    if let Some(hit) = offline::cached_video(&ctx.data, video_id) {
+        return Ok(Some(hit));
+    }
+    let job = format!("vcache:{video_id}");
+    let cancel = ctx.job(&job);
+    let vid = video_id.to_string();
+    let res = offline::cache_video(&ctx.data, &vid, quality, limit_bytes, cancel.clone(), |_| {
+        let _ = sink;
+    }).await;
+    ctx.done_with(&job, &cancel);
+    res.map(Some)
+}
+
+#[cfg(feature = "desktop")]
+pub fn trim_video_cache(ctx: &CoreCtx, keep_video_id: Option<&str>) {
+    let (_, limit_bytes, _) = read_video_cache_prefs(ctx);
+    offline::trim_video_cache(&ctx.data, limit_bytes, keep_video_id);
+}
+
+pub fn save_transcript_direct(
+    ctx: &CoreCtx,
+    episode_id: &str,
+    source: &str,
+    language: &str,
+    segments: Vec<Segment>,
+) -> Result<Transcript> {
+    let t = Transcript {
+        episode_id: episode_id.to_string(),
+        source: source.to_string(),
+        language: language.to_string(),
+        segments,
+    };
+    db::save_transcript(&ctx.db.lock(), &t)?;
+    Ok(t)
+}
+
+#[cfg(feature = "desktop")]
 pub fn storage_info(ctx: &CoreCtx) -> Value {
     let d = &ctx.data;
     let library: u64 = ["subcast.db", "subcast.db-wal", "subcast.db-shm"]
         .iter()
         .map(|f| std::fs::metadata(d.join(f)).map(|m| m.len()).unwrap_or(0))
         .sum();
+    let video_cache = offline::video_cache_bytes(d);
+    let clips_cache = offline::clips_cache_bytes(d);
+    let work_total = dir_bytes(&d.join("work"));
     json!({
         "downloads": dir_bytes(&offline::dir(d)),
         "models": dir_bytes(&asr::models_dir(d)),
         "library": library,
-        "temp": dir_bytes(&d.join("work")),
+        "temp": work_total.saturating_sub(clips_cache),
         "audioCache": dir_bytes(&offline::cache_dir(d)),
+        "videoCache": video_cache,
+        "clipsCache": clips_cache,
         "ttsCache": dir_bytes(&speech::cache_dir(d)),
         "ttsModels": dir_bytes(&local_tts::models_dir(d)),
     })
@@ -1112,7 +1492,19 @@ pub fn storage_info(ctx: &CoreCtx) -> Value {
 pub fn clear_temp(ctx: &CoreCtx) -> Result<()> {
     let dir = ctx.data.join("work");
     if dir.exists() {
-        std::fs::remove_dir_all(&dir)?;
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.file_name().and_then(|n| n.to_str()) == Some("clips") {
+                    continue;
+                }
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1348,6 +1740,36 @@ async fn run_staged_probes(
     Ok(Some((bytes, align::map_anchors(&anchors))))
 }
 
+/// The fingerprint of the audio the subtitles were made from: kept in the audio-ref, else fetched once from the
+/// shared library (and kept).
+#[cfg(feature = "desktop")]
+async fn reference_fp(ctx: &CoreCtx, episode_id: &str, aref: &align::AudioRef) -> Result<Vec<u32>> {
+    if let Some(fp) = aref.fp.as_deref().and_then(align::decode_fp) { return Ok(fp); }
+    let fp = shared::fingerprint(aref.shared_id.as_deref().unwrap_or(""))
+        .await
+        .ok_or_else(|| anyhow!("没有拿到字幕对应音频的指纹"))?;
+    let mut a = aref.clone();
+    a.fp = Some(align::encode_fp(&fp));
+    let _ = db::set_blob(&ctx.db.lock(), episode_id, "audio-ref", &serde_json::to_string(&a).unwrap_or_default());
+    Ok(fp)
+}
+
+/// The 2-second answer for a re-cut episode (other ads than the subtitles' file): 30 s of the playing file around
+/// the playhead, read with Range requests, fingerprinted and found in the subtitles' fingerprint. A provisional
+/// map for where the listener is, sent at once; the whole-file map follows when the download finishes.
+#[cfg(feature = "desktop")]
+async fn window_map(url: &str, reference: &[u32], playhead: f64) -> Option<align::TimeMap> {
+    let start = (playhead - 5.0).max(0.0);
+    let windows = [(start, start + 30.0)];
+    let (url, rt) = (url.to_string(), tokio::runtime::Handle::current());
+    let cut = tokio::task::spawn_blocking(move || clip::cut_url_windows(rt, url, &windows));
+    let (_, bytes, pcms) = tokio::time::timeout(std::time::Duration::from_secs(12), cut).await.ok()?.ok()?.ok()?;
+    let pcm = pcms.into_iter().next().filter(|p| p.len() > 16_000 * 10)?;
+    let fp = align::fingerprint_pcm(&pcm, 16_000).ok()?;
+    let pieces = align::locate_window(reference, &fp, start);
+    (!pieces.is_empty()).then(|| align::TimeMap { play_bytes: bytes, method: "window".into(), pieces })
+}
+
 #[cfg(feature = "desktop")]
 pub async fn align_audio(
     ctx: &CoreCtx,
@@ -1377,7 +1799,14 @@ pub async fn align_audio(
         return none("same");
     };
     if let Some(m) = saved {
-        let fits = m.play_bytes == local_bytes || ((m.method == "same" || (m.method == "probe" && m.play_bytes > 0)) && local.is_none());
+        let mut fits = m.play_bytes == local_bytes || ((m.method == "same" || (m.method == "probe" && m.play_bytes > 0)) && local.is_none());
+        if fits && local.is_none() && m.method == "probe" && m.play_bytes > 0 {
+            if let Some((remote_bytes, _)) = align::remote_size(&url).await {
+                if remote_bytes != m.play_bytes {
+                    fits = false;
+                }
+            }
+        }
         if fits && m.method != "same" && !(force && m.method != "manual") {
             return Ok(Aligned { status: "aligned", map: Some(m), path: local.map(|l| l.path), local_bytes });
         }
@@ -1408,6 +1837,14 @@ pub async fn align_audio(
                 save(&align::TimeMap::same(a.bytes));
                 return none("same");
             }
+            // Another cut, nothing local yet: align where the listener is now, before the whole file loads.
+            if has_fp && local.is_none() {
+                if let Ok(reference) = reference_fp(ctx, episode_id, a).await {
+                    if let Some(m) = window_map(&url, &reference, playhead.unwrap_or(0.0)).await {
+                        emit_align(sink, episode_id, None, None, Some(m));
+                    }
+                }
+            }
         }
         let transcript_opt = db::get_transcript(&ctx.db.lock(), episode_id)?;
         let secs_est = ep
@@ -1433,13 +1870,13 @@ pub async fn align_audio(
             Some(l) => PathBuf::from(&l.path),
             None => {
                 let dest = offline::cache_path(&ctx.data, episode_id, &url);
-                let part = dest.with_extension("part");
                 let _ = tokio::fs::create_dir_all(offline::cache_dir(&ctx.data)).await;
-                asr::download(&url, &part, &cancel, |got, total| {
+                asr::download(&url, &dest, &cancel, |got, total| {
                     emit_align(sink, episode_id, total.map(|t| got as f64 / t.max(1) as f64), None, None);
                 })
                 .await?;
-                PathBuf::from(offline::keep_cached(&ctx.data, episode_id, &part)?.path)
+                offline::trim_cache(&ctx.data, offline::CACHE_LIMIT, episode_id);
+                dest
             }
         };
         emit_align(sink, episode_id, None, None, None);
@@ -1448,26 +1885,11 @@ pub async fn align_audio(
         let mut method: Option<&str> = None;
         let mut pieces: Vec<align::Piece> = Vec::new();
 
-        if let Some(mut a) = aref.clone().filter(|_| has_fp) {
+        if let Some(a) = aref.clone().filter(|_| has_fp) {
             let p2 = path.clone();
             let (fp_secs, play_fp) = tokio::task::spawn_blocking(move || align::fingerprint_file(&p2)).await??;
             secs = fp_secs;
-            let ref_fp = match a.fp.as_deref().and_then(align::decode_fp) {
-                Some(fp) => fp,
-                None => {
-                    let fp = shared::fingerprint(a.shared_id.as_deref().unwrap_or(""))
-                        .await
-                        .ok_or_else(|| anyhow!("没有拿到字幕对应音频的指纹"))?;
-                    a.fp = Some(align::encode_fp(&fp));
-                    let _ = db::set_blob(
-                        &ctx.db.lock(),
-                        episode_id,
-                        "audio-ref",
-                        &serde_json::to_string(&a).unwrap_or_default(),
-                    );
-                    fp
-                }
-            };
+            let ref_fp = reference_fp(ctx, episode_id, &a).await?;
             let fp_pieces = align::map_fingerprints(&ref_fp, &play_fp)?;
             let shared_secs: f64 = fp_pieces.iter().map(|p| p.ref_end - p.ref_start).sum();
             if !fp_pieces.is_empty() && shared_secs >= secs / 3.0 {
@@ -1513,46 +1935,69 @@ pub async fn align_audio(
     result
 }
 
+/// Lines the subtitles up with an episode's YouTube video when they were made from its podcast audio (the
+/// "twin" video often has another intro, no ads, or a different cut). The video's own sound is fingerprinted (the
+/// saved or cached video, else YouTube's audio stream, downloaded to a work folder and deleted) and matched to the
+/// subtitles' fingerprint. The map is kept apart from the audio's (blob "tmap-video"), since the two files differ.
+/// "same" when there is nothing to line up: subtitles from the video itself, or no fingerprint to match.
 #[cfg(feature = "desktop")]
-async fn listen_probes(
-    ctx: &CoreCtx,
-    path: &Path,
-    starts: &[f64],
-    model: &str,
-    language: &str,
-    cancel: Arc<AtomicBool>,
-) -> Result<Vec<Segment>> {
-    let spec = asr::resolve(&ctx.data, model).ok_or_else(|| anyhow!("未知模型"))?;
-    if !spec.path.is_file() {
-        return Err(anyhow!("先在「语音识别」里下载一个本机模型，才能自动比对"));
-    }
-    let work = ctx.data.join("work").join(format!("align-{}", uuid::Uuid::new_v4().simple()));
-    tokio::fs::create_dir_all(&work).await?;
-    let wav = work.join("probes.wav");
-    let (p, st, w) = (path.to_path_buf(), starts.to_vec(), wav.clone());
-    let made = tokio::task::spawn_blocking(move || -> Result<()> {
-        let ext = p.extension().and_then(|x| x.to_str()).map(str::to_string);
-        let slot = (align::SLOT_SECS * 16000.0) as usize;
-        let mut all: Vec<f32> = Vec::with_capacity(slot * st.len());
-        for s in st {
-            let mut v = clip::cut(Box::new(std::fs::File::open(&p)?), ext.as_deref(), s, s + align::PROBE_SECS)
-                .unwrap_or_default();
-            v.resize(slot, 0.0);
-            all.extend(v);
-        }
-        asr::write_wav(&w, &all)
-    })
-    .await?;
-    let heard = match made {
-        Err(err) => Err(err),
-        Ok(()) if spec.engine == "qwen3" => match asr::find_crispasr(&ctx.data) {
-            Some(bin) => asr::run_crispasr(&bin, &spec.path, &wav, language, &asr::AsrContext::default(), cancel, |_| {}).await,
-            None => Err(anyhow!("Qwen3-ASR 识别程序还没准备好，先转写一集就会自动安装")),
-        },
-        Ok(()) => asr::run_worker(&wav, &spec.path, language, "", cancel, |_| {}).await.map(|r| r.segments),
+pub async fn align_video(ctx: &CoreCtx, episode_id: &str, force: bool) -> Result<Aligned> {
+    let none = |status| Ok(Aligned { status, map: None, path: None, local_bytes: 0 });
+    let (ep, aref, saved) = {
+        let conn = ctx.db.lock();
+        let ep = db::get_episode(&conn, episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+        let aref = db::get_blob(&conn, episode_id, "audio-ref").ok().flatten()
+            .and_then(|s| serde_json::from_str::<align::AudioRef>(&s).ok());
+        let saved = db::get_blob(&conn, episode_id, "tmap-video").ok().flatten()
+            .and_then(|s| serde_json::from_str::<align::TimeMap>(&s).ok());
+        (ep, aref, saved)
     };
+    let Some(vid) = ep.video_id.clone() else { return none("same") };
+    let Some(aref) = aref.filter(|a| a.fp.is_some() || a.has_fp) else { return none("same") };
+    if let (Some(m), false) = (saved, force) {
+        return Ok(Aligned { status: if m.pieces.is_empty() { "same" } else { "aligned" }, map: Some(m).filter(|m| !m.pieces.is_empty()), path: None, local_bytes: 0 });
+    }
+    let job = format!("alv:{episode_id}");
+    if ctx.running(&job) { return none("unknown"); }
+    let cancel = ctx.job(&job);
+    let work = ctx.data.join("work").join(format!("alv-{}", uuid::Uuid::new_v4().simple()));
+    let result: Result<Aligned> = async {
+        let is_video_file = |p: &Path| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov" | "webm"))
+        };
+        let local = offline::find(&ctx.data, episode_id)
+            .map(|s| PathBuf::from(s.path))
+            .filter(|p| p.is_file() && is_video_file(p))
+            .or_else(|| offline::cached_video(&ctx.data, &vid).map(|s| PathBuf::from(s.path)).filter(|p| p.is_file()));
+        let path = match local {
+            Some(p) => p,
+            None => {
+                tokio::fs::create_dir_all(&work).await?;
+                let dest = work.join("yt-audio.m4a");
+                crate::fastclip::download_youtube_audio(&vid, &dest, &cancel, |_| {}).await?;
+                dest
+            }
+        };
+        let p2 = path.clone();
+        let (_, play_fp) = tokio::task::spawn_blocking(move || align::fingerprint_file(&p2)).await??;
+        let reference = reference_fp(ctx, episode_id, &aref).await?;
+        let pieces = align::map_fingerprints(&reference, &play_fp)?;
+        let shared_secs: f64 = pieces.iter().map(|p| p.ref_end - p.ref_start).sum();
+        if pieces.is_empty() || shared_secs < aref.secs.max(60.0) / 3.0 {
+            return Ok(Aligned { status: "failed", map: None, path: None, local_bytes: 0 });
+        }
+        // Already in step (the same cut): nothing to map, remembered as such.
+        let in_step = pieces.len() == 1 && (pieces[0].play_start - pieces[0].ref_start).abs() < 0.3;
+        let map = align::TimeMap { play_bytes: 0, method: "fingerprint".into(), pieces: if in_step { vec![] } else { pieces } };
+        let _ = db::set_blob(&ctx.db.lock(), episode_id, "tmap-video", &serde_json::to_string(&map).unwrap_or_default());
+        Ok(if in_step { Aligned { status: "same", map: None, path: None, local_bytes: 0 } } else { Aligned { status: "aligned", map: Some(map), path: None, local_bytes: 0 } })
+    }
+    .await;
     let _ = tokio::fs::remove_dir_all(&work).await;
-    heard
+    ctx.done_with(&job, &cancel);
+    result
 }
 
 #[cfg(feature = "desktop")]
@@ -1584,6 +2029,95 @@ fn emit_asr(sink: &dyn ProgressSink, id: &str, stage: &str, progress: f64, messa
     });
 }
 
+fn extract_chapter_titles(notes: Option<&str>) -> Vec<String> {
+    let Some(raw) = notes else { return vec![] };
+    static TS_CH: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?m)^\s*(?:\[\s*)?(?:\d{1,2}:)?\d{1,2}:\d{2}(?:\s*\])?\s+(.{2,80})$").unwrap()
+    });
+    TS_CH.captures_iter(raw)
+        .map(|c| c[1].trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(24)
+        .collect()
+}
+
+fn detect_transcript_language(segments: &[Segment], requested: &str) -> String {
+    if requested != "auto" {
+        return requested.to_string();
+    }
+    let sample: String = segments.iter().take(15).map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+    let mut cjk = 0usize;
+    let mut ja = 0usize;
+    let mut ko = 0usize;
+    let mut latin = 0usize;
+    for c in sample.chars() {
+        if ('\u{3040}'..='\u{30ff}').contains(&c) { ja += 1; }
+        else if ('\u{ac00}'..='\u{d7af}').contains(&c) { ko += 1; }
+        else if ('\u{4e00}'..='\u{9fff}').contains(&c) { cjk += 1; }
+        else if c.is_ascii_alphabetic() { latin += 1; }
+    }
+    if ja >= 4 { "ja".into() }
+    else if ko >= 4 { "ko".into() }
+    else if cjk >= 6 && cjk * 3 >= latin { "zh".into() }
+    else if latin >= 20 { "en".into() }
+    else if cjk > 0 { "zh".into() }
+    else { "auto".into() }
+}
+
+#[cfg(feature = "desktop")]
+fn build_asr_context(ctx: &CoreCtx, ep: &Episode, language: &str) -> asr::AsrContext {
+    let use_notes = {
+        let conn = ctx.db.lock();
+        db::get_setting(&conn, "app")
+            .ok()
+            .flatten()
+            .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+            .and_then(|s| s["useShowNotes"].as_bool())
+            .unwrap_or(true)
+    };
+    let meta = if use_notes {
+        asr_context::Meta {
+            title: ep.title.clone(),
+            show: ep.show_title.clone().unwrap_or_default(),
+            description: ep.notes.clone().unwrap_or_default(),
+            chapters: extract_chapter_titles(ep.notes.as_deref()),
+        }
+    } else {
+        asr_context::Meta::default()
+    };
+    let hotwords: Vec<String> = if use_notes {
+        db::get_blob(&ctx.db.lock(), &ep.id, "ctx")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .map(|v| v["terms"].as_array().into_iter().flatten().filter_map(|t| t["src"].as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
+    } else {
+        vec![]
+    };
+    let fit = |text: String| {
+        if language == "auto" || asr_context::fits_language(&text, language) {
+            text
+        } else {
+            String::new()
+        }
+    };
+    asr::AsrContext {
+        prompt: fit(asr_context::prompt(&meta, asr_context::BUDGET_PROMPT)),
+        background: fit(asr_context::background(&meta, asr_context::BUDGET_QWEN)),
+        doubao: {
+            let b = fit(asr_context::background(&meta, asr_context::BUDGET_DOUBAO));
+            if b.is_empty() && hotwords.is_empty() {
+                String::new()
+            } else {
+                asr_context::doubao(&asr_context::Meta { description: b, ..Default::default() }, &hotwords)
+            }
+        },
+        hotwords,
+        vad_model: None,
+    }
+}
+
 #[cfg(feature = "desktop")]
 async fn run_asr_pipeline(
     ctx: &CoreCtx,
@@ -1602,81 +2136,26 @@ async fn run_asr_pipeline(
         return Err(anyhow!("请先下载识别模型"));
     }
     emit_asr(sink, &ep.id, "transcribe", 0.0, None, None);
-    let use_notes = {
-        let conn = ctx.db.lock();
-        db::get_setting(&conn, "app")
-            .ok()
-            .flatten()
-            .and_then(|r| serde_json::from_str::<Value>(&r).ok())
-            .and_then(|s| s["useShowNotes"].as_bool())
-            .unwrap_or(true)
-    };
-    let meta = if use_notes {
-        asr_context::Meta {
-            title: ep.title.clone(),
-            show: ep.show_title.clone().unwrap_or_default(),
-            description: ep.notes.clone().unwrap_or_default(),
-            chapters: vec![],
-        }
-    } else {
-        asr_context::Meta::default()
-    };
-    let hotwords: Vec<String> = if use_notes {
-        db::get_blob(&ctx.db.lock(), &ep.id, "ctx")
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .map(|v| v["terms"].as_array().into_iter().flatten().filter_map(|t| t["src"].as_str().map(str::to_string)).collect())
-            .unwrap_or_default()
-    } else {
-        vec![]
-    };
-    let lang_for = |text: &str| {
-        if language == "auto" {
-            asr_context::script_of(&format!("{} {}", ep.title, text))
-        } else {
-            language
-        }
-    };
-    let fit = |text: String| {
-        if asr_context::fits_language(&text, lang_for(&text))
-            && (language != "auto" || asr_context::script_of(&ep.title) == asr_context::script_of(&text))
-        {
-            text
-        } else {
-            String::new()
-        }
-    };
-    let asr_ctx = asr::AsrContext {
-        prompt: fit(asr_context::prompt(&meta, asr_context::BUDGET_PROMPT)),
-        background: fit(asr_context::background(&meta, asr_context::BUDGET_QWEN)),
-        doubao: {
-            let b = fit(asr_context::background(&meta, asr_context::BUDGET_DOUBAO));
-            if b.is_empty() && hotwords.is_empty() {
-                String::new()
-            } else {
-                asr_context::doubao(&asr_context::Meta { description: b, ..Default::default() }, &hotwords)
-            }
-        },
-        hotwords,
-    };
+    let asr_ctx = build_asr_context(ctx, ep, language);
 
     let out = if let Some(cfg) = cloud {
         emit_asr(sink, &ep.id, "transcribe", 0.01, Some("正在解码音频"), None);
-        let src = audio.to_path_buf();
-        let samples = tokio::task::spawn_blocking(move || asr::decode_16k_mono(&src)).await??;
-        let segments = cloud::transcribe(cfg, samples, language, &asr_ctx, cancel.clone(), |p| {
-            emit_asr(sink, &ep.id, "transcribe", p, Some("云端识别中"), None);
-        })
+        let samples = asr::decode_16k_isolated(audio, work, cancel).await?;
+        let segments = cloud::transcribe_stream(
+            cfg,
+            samples,
+            language,
+            &asr_ctx,
+            cancel.clone(),
+            |p| emit_asr(sink, &ep.id, "transcribe", p, Some("云端识别中"), None),
+            |chunk_segs| {
+                for seg in chunk_segs {
+                    emit_asr(sink, &ep.id, "segment", 0.0, None, Some(seg.clone()));
+                }
+            },
+        )
         .await?;
-        let sample: String = segments.iter().take(5).map(|s| s.text.as_str()).collect();
-        let lang = if language != "auto" {
-            language.to_string()
-        } else if sample.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
-            "zh".into()
-        } else {
-            "auto".into()
-        };
+        let lang = detect_transcript_language(&segments, language);
         asr::WorkerResult { language: lang, segments }
     } else if spec.engine == "qwen3" {
         let bin = match asr::find_crispasr(&ctx.data) {
@@ -1697,24 +2176,22 @@ async fn run_asr_pipeline(
             }
         };
         emit_asr(sink, &ep.id, "transcribe", 0.01, Some("正在解码音频"), None);
-        let (src, wav) = (audio.to_path_buf(), work.join("audio16k.wav"));
-        let wav2 = wav.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            asr::write_wav(&wav2, &asr::decode_16k_mono(&src)?)
-        })
-        .await??;
-        let segments = asr::run_crispasr(&bin, &model_path, &wav, language, &asr_ctx, cancel.clone(), |p| {
-            emit_asr(sink, &ep.id, "transcribe", p, None, None);
-        })
+        let samples = asr::decode_16k_isolated(audio, work, cancel).await?;
+        // Silero VAD (885 KB, fetched once): slices start where speech does, music and silence are skipped.
+        let asr_ctx = asr::AsrContext { vad_model: asr::ensure_silero(&ctx.data).await, ..asr_ctx.clone() };
+        let segments = asr::run_crispasr_stream(
+            &bin,
+            &model_path,
+            &samples,
+            work,
+            language,
+            &asr_ctx,
+            cancel.clone(),
+            |p| emit_asr(sink, &ep.id, "transcribe", p, None, None),
+            |seg| emit_asr(sink, &ep.id, "segment", 0.0, None, Some(seg)),
+        )
         .await?;
-        let sample: String = segments.iter().take(5).map(|s| s.text.as_str()).collect();
-        let lang = if language != "auto" {
-            language.to_string()
-        } else if sample.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
-            "zh".into()
-        } else {
-            "auto".into()
-        };
+        let lang = detect_transcript_language(&segments, language);
         asr::WorkerResult { language: lang, segments }
     } else {
         asr::run_worker(audio, &model_path, language, &asr_ctx.prompt, cancel.clone(), |ev| match ev {
@@ -1724,7 +2201,7 @@ async fn run_asr_pipeline(
         .await?
     };
 
-    let echo_of = format!("{} {} {}", asr_ctx.background, asr_ctx.prompt, asr_ctx.doubao);
+    let echo_of = format!("{} {}", asr_ctx.background, asr_ctx.prompt);
     let heard: Vec<Segment> = out.segments.into_iter().filter(|s| !asr_context::is_echo(&s.text, &echo_of)).collect();
     let segments = transcript::resegment(transcript::clean(heard));
     if segments.is_empty() {
@@ -1743,6 +2220,115 @@ async fn run_asr_pipeline(
     let made_by = json!({ "source": engine_label, "model": model_name });
     let _ = db::set_blob(&ctx.db.lock(), &ep.id, "asr-meta", &made_by.to_string());
     Ok((t, engine_label, model_name))
+}
+
+fn is_direct_audio_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.contains("youtube.com") && !lower.contains("youtu.be")
+}
+
+/// The file the recogniser can read: `audio` itself when symphonia decodes it, else a 16 kHz WAV made by ffmpeg.
+/// Covers every source (podcast download, offline copy, cached video, YouTube audio), not only YouTube.
+#[cfg(feature = "desktop")]
+async fn decodable_audio(
+    ctx: &CoreCtx,
+    audio: &Path,
+    work: &Path,
+    cancel: &Arc<AtomicBool>,
+    sink: &dyn ProgressSink,
+    episode_id: &str,
+) -> Result<PathBuf> {
+    let probe = audio.to_path_buf();
+    if tokio::task::spawn_blocking(move || asr::can_decode(&probe)).await.unwrap_or(false) {
+        return Ok(audio.to_path_buf());
+    }
+    emit_asr(sink, episode_id, "transcribe", 0.01, Some("正在转换音频格式"), None);
+    let ff = crate::videoclip::ensure_ffmpeg(&ctx.data, cancel, |_, _| {}).await?;
+    let wav = work.join("asr-audio16k.wav");
+    asr::transcode_to_wav_16k(&ff, audio, &wav, cancel).await?;
+    Ok(wav)
+}
+
+#[cfg(feature = "desktop")]
+async fn download_episode_audio(
+    url: &str,
+    work: &Path,
+    cancel: &AtomicBool,
+    sink: &dyn ProgressSink,
+    episode_id: &str,
+) -> Result<PathBuf> {
+    if Path::new(url).is_file() {
+        return Ok(PathBuf::from(url));
+    }
+    let dest = work.join(format!("audio.{}", offline::audio_ext(url)));
+    asr::download(url, &dest, cancel, |got, total| {
+        let p = total.map(|t| got as f64 / t as f64).unwrap_or(0.0);
+        emit_asr(sink, episode_id, "download", p, None, None);
+    })
+    .await?;
+    Ok(dest)
+}
+
+/// Whether the listener shares what SubCast makes (Settings, on by default).
+fn sharing_on(ctx: &CoreCtx) -> bool {
+    db::get_setting(&ctx.db.lock(), "app").ok().flatten()
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .and_then(|s| s["shareTranscripts"].as_bool())
+        .unwrap_or(true)
+}
+
+/// What goes with a transcript to the shared library: titles, length, how it was made, its language, the cached
+/// Chinese translation when most lines have one, and the audio it was timed against.
+#[cfg(feature = "desktop")]
+fn upload_meta(ctx: &CoreCtx, ep: &Episode, t: &Transcript, source: &str, model: String) -> shared::UploadMeta {
+    let install = install_id(&ctx.db.lock());
+    let last_end = t.segments.last().map(|s| s.end).unwrap_or(0.0);
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, None));
+    let language = if t.language.eq_ignore_ascii_case("zh") || t.language == "auto" {
+        shared::detect_zh_script_segments(&t.segments).unwrap_or(&t.language).to_string()
+    } else {
+        t.language.clone()
+    };
+    let translation = {
+        let conn = ctx.db.lock();
+        let items: Vec<Option<String>> = t
+            .segments
+            .iter()
+            .map(|s| db::tr_get(&conn, &short_hash(&format!("{want_zh}|{}", s.text), 24)).ok().flatten())
+            .collect();
+        let filled = items.iter().filter(|i| i.is_some()).count();
+        (filled * 5 >= items.len() * 3).then(|| (want_zh.to_string(), items))
+    };
+    shared::UploadMeta {
+        title: ep.title.clone(),
+        show: ep.show_title.clone().unwrap_or_default(),
+        duration: ep.duration.unwrap_or(0.0).max(last_end).max(1.0),
+        source: source.into(),
+        model,
+        language,
+        install,
+        translation,
+        audio: audio_ref(ctx, &ep.id),
+    }
+}
+
+/// Shares YouTube auto captions an LLM gave punctuation and sentence breaks (`youtube-auto-polished`), as
+/// source `polished`: the next listener of this video gets readable subtitles without spending tokens.
+/// Ranked below a real transcription on the server. Returns the server's action; "" when sharing is off.
+#[cfg(feature = "desktop")]
+pub async fn share_polished(ctx: &CoreCtx, episode_id: &str, model: &str) -> Result<String> {
+    let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    let t = db::get_transcript(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("还没有字幕"))?;
+    if t.source != "youtube-auto-polished" { return Err(anyhow!("只分享补过标点的 YouTube 字幕")); }
+    let keys = shared::keys(&ep);
+    if keys.is_empty() || !sharing_on(ctx) { return Ok(String::new()); }
+    let model = if model.trim().is_empty() { "llm".to_string() } else { model.trim().chars().take(100).collect() };
+    let meta = upload_meta(ctx, &ep, &t, "polished", model);
+    shared::upload(&keys, meta, &t.segments).await
 }
 
 #[cfg(feature = "desktop")]
@@ -1776,67 +2362,69 @@ pub async fn transcribe(
     let result: Result<(Transcript, &'static str, String)> = async {
         let _ = tokio::fs::create_dir_all(&work).await;
         emit_asr(sink.as_ref(), episode_id, "download", 0.0, None, None);
-        let audio = if let Some(saved) = offline::find(&ctx.data, episode_id) {
+        let mut used_podcast_audio = ep.video_id.is_none();
+        let audio = if let Some(saved) = offline::find(&ctx.data, episode_id).or_else(|| offline::cached(&ctx.data, episode_id)) {
             PathBuf::from(saved.path)
+        } else if let Some(cached_vid) = ep.video_id.as_deref().and_then(|v| offline::cached_video(&ctx.data, v)) {
+            PathBuf::from(cached_vid.path)
         } else if let Some(vid) = &ep.video_id {
-            if asr::find_ytdlp(&ctx.data).is_none() {
-                emit_asr(sink.as_ref(), episode_id, "download", 0.0, Some("正在准备 YouTube 下载工具"), None);
-            }
-            let ffmpeg = crate::videoclip::find_ffmpeg(&ctx.data);
-            let dl_audio = asr::with_ytdlp(&ctx.data, |bin| {
-                let (v, w, c, ff, sink_dl, ep_dl) = (vid.clone(), work.clone(), cancel.clone(), ffmpeg.clone(), sink.clone(), episode_id.to_string());
-                async move {
-                    asr::youtube_audio(&bin, ff.as_deref(), &v, &w, c, move |p| {
-                        emit_asr(sink_dl.as_ref(), &ep_dl, "download", p, None, None);
-                    }).await
-                }
-            })
-            .await?;
-            let src_check = dl_audio.clone();
-            if tokio::task::spawn_blocking(move || asr::can_decode(&src_check)).await.unwrap_or(false) {
-                dl_audio
+            let fast_m4a = work.join("yt-fast.m4a");
+            let fast_ok = crate::fastclip::download_youtube_audio(vid, &fast_m4a, &cancel, |p| {
+                emit_asr(sink.as_ref(), episode_id, "download", p, None, None);
+            }).await.is_ok();
+            let yt_res = if fast_ok {
+                Ok(fast_m4a)
             } else {
-                emit_asr(sink.as_ref(), episode_id, "transcribe", 0.01, Some("正在转换音频格式"), None);
-                let ff = crate::videoclip::ensure_ffmpeg(&ctx.data, &cancel, |_, _| {}).await?;
-                let wav = work.join("yt-audio16k.wav");
-                asr::transcode_to_wav_16k(&ff, &dl_audio, &wav, &cancel).await?;
-                wav
+                if asr::find_ytdlp(&ctx.data).is_none() {
+                    emit_asr(sink.as_ref(), episode_id, "download", 0.0, Some("正在准备 YouTube 下载工具"), None);
+                }
+                let ffmpeg = crate::videoclip::find_ffmpeg(&ctx.data);
+                asr::with_ytdlp(&ctx.data, |bin| {
+                    let (v, w, c, ff, sink_dl, ep_dl) = (vid.clone(), work.clone(), cancel.clone(), ffmpeg.clone(), sink.clone(), episode_id.to_string());
+                    async move {
+                        asr::youtube_audio(&bin, ff.as_deref(), &v, &w, c, move |p| {
+                            emit_asr(sink_dl.as_ref(), &ep_dl, "download", p, None, None);
+                        }).await
+                    }
+                })
+                .await
+            };
+            match yt_res {
+                Ok(dl_audio) => dl_audio,
+                Err(yt_err) => {
+                    if let Some(url) = ep.audio_url.as_deref().filter(|u| is_direct_audio_url(u)) {
+                        emit_asr(sink.as_ref(), episode_id, "download", 0.0, Some("YouTube 音频受限，改用播客源音频"), None);
+                        match download_episode_audio(url, &work, &cancel, sink.as_ref(), episode_id).await {
+                            Ok(dest) => {
+                                used_podcast_audio = true;
+                                dest
+                            }
+                            Err(dl_err) if cancel.load(Ordering::Relaxed) => return Err(dl_err),
+                            Err(_) => return Err(yt_err),
+                        }
+                    } else {
+                        return Err(yt_err);
+                    }
+                }
             }
         } else if let Some(fid) = ep.cloud.as_deref().and_then(|c| c.strip_prefix("quark:")) {
-            // A drive video: fetch the file once, then let the ASR pipeline treat it like any other local media.
+            // A drive video: fetch the file once; `decodable_audio` below converts it if the recogniser can't read it.
             let creds = crate::quark::creds()?;
             let src = work.join("quark-source.mp4");
             crate::quark::download_to(&creds, fid, &src, |p| {
                 emit_asr(sink.as_ref(), episode_id, "download", p, None, None);
             })
             .await?;
-            let check = src.clone();
-            if tokio::task::spawn_blocking(move || asr::can_decode(&check)).await.unwrap_or(false) {
-                src
-            } else {
-                emit_asr(sink.as_ref(), episode_id, "transcribe", 0.01, Some("正在转换音频格式"), None);
-                let ff = crate::videoclip::ensure_ffmpeg(&ctx.data, &cancel, |_, _| {}).await?;
-                let wav = work.join("quark-audio16k.wav");
-                asr::transcode_to_wav_16k(&ff, &src, &wav, &cancel).await?;
-                wav
-            }
+            src
         } else {
             let url = ep.audio_url.clone().ok_or_else(|| anyhow!("这集没有音频地址"))?;
-            if Path::new(&url).is_file() {
-                PathBuf::from(url)
-            } else {
-                let dest = work.join(format!("audio.{}", offline::audio_ext(&url)));
-                asr::download(&url, &dest, &cancel, |got, total| {
-                    let p = total.map(|t| got as f64 / t as f64).unwrap_or(0.0);
-                    emit_asr(sink.as_ref(), episode_id, "download", p, None, None);
-                })
-                .await?;
-                dest
-            }
+            download_episode_audio(&url, &work, &cancel, sink.as_ref(), episode_id).await?
         };
+        // The recogniser reads `asr_in`; `audio` stays the file that plays, for the fingerprint and the cache.
+        let asr_in = decodable_audio(ctx, &audio, &work, &cancel, sink.as_ref(), episode_id).await?;
         let (t, engine_label, model_name) =
-            run_asr_pipeline(ctx, &ep, &audio, &work, model, language, cloud.as_ref(), &cancel, sink.as_ref()).await?;
-        if ep.video_id.is_none() {
+            run_asr_pipeline(ctx, &ep, &asr_in, &work, model, language, cloud.as_ref(), &cancel, sink.as_ref()).await?;
+        if used_podcast_audio {
             let src = audio.clone();
             if let Ok(Ok((secs, fp))) = tokio::task::spawn_blocking(move || align::fingerprint_file(&src)).await {
                 let bytes = std::fs::metadata(&audio).map(|m| m.len()).unwrap_or(0);
@@ -1851,9 +2439,9 @@ pub async fn transcribe(
                 let _ = db::set_blob(&ctx.db.lock(), &ep.id, "audio-ref", &serde_json::to_string(&r).unwrap_or_default());
                 let _ = db::set_blob(&ctx.db.lock(), &ep.id, "tmap", &serde_json::to_string(&align::TimeMap::same(bytes)).unwrap_or_default());
             }
-            if audio.starts_with(&work) {
-                let _ = offline::keep_cached(&ctx.data, &ep.id, &audio);
-            }
+        }
+        if audio.starts_with(&work) {
+            let _ = offline::keep_cached(&ctx.data, &ep.id, &audio);
         }
         Ok((t, engine_label, model_name))
     }
@@ -1864,45 +2452,8 @@ pub async fn transcribe(
     match result {
         Ok((t, engine_label, model_name)) => {
             if !share_keys.is_empty() {
-                let (share_on, install) = {
-                    let conn = ctx.db.lock();
-                    let on = db::get_setting(&conn, "app")
-                        .ok()
-                        .flatten()
-                        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
-                        .and_then(|s| s["shareTranscripts"].as_bool())
-                        .unwrap_or(true);
-                    (on, install_id(&conn))
-                };
-                if share_on {
-                    let last_end = t.segments.last().map(|s| s.end).unwrap_or(0.0);
-                    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, None));
-                    let upload_lang = if t.language.eq_ignore_ascii_case("zh") || t.language == "auto" {
-                        shared::detect_zh_script_segments(&t.segments).unwrap_or(&t.language).to_string()
-                    } else {
-                        t.language.clone()
-                    };
-                    let translation = {
-                        let conn = ctx.db.lock();
-                        let items: Vec<Option<String>> = t
-                            .segments
-                            .iter()
-                            .map(|s| db::tr_get(&conn, &short_hash(&format!("{want_zh}|{}", s.text), 24)).ok().flatten())
-                            .collect();
-                        let filled = items.iter().filter(|i| i.is_some()).count();
-                        (filled * 5 >= items.len() * 3).then(|| (want_zh.to_string(), items))
-                    };
-                    let meta = shared::UploadMeta {
-                        title: ep.title.clone(),
-                        show: ep.show_title.clone().unwrap_or_default(),
-                        duration: ep.duration.unwrap_or(0.0).max(last_end).max(1.0),
-                        source: engine_label.into(),
-                        model: model_name,
-                        language: upload_lang,
-                        install,
-                        translation,
-                        audio: audio_ref(ctx, &ep.id),
-                    };
+                if sharing_on(ctx) {
+                    let meta = upload_meta(ctx, &ep, &t, engine_label, model_name);
                     let segs = t.segments.clone();
                     if wait_share {
                         if let Ok(Ok(action)) =
@@ -2441,16 +2992,32 @@ pub async fn clip_video_full(
         .ok_or_else(|| anyhow!("这一集没有 YouTube 视频，无法剪辑视频"))?; // i18n-ignore
 
     let (start, end) = (opts.ranges[0].0, opts.ranges[0].1);
-    let prepared = video_clip_prepare(
+    let mut prepared = video_clip_prepare(
         ctx,
         &opts.job_id,
         &video_id,
         start,
         end,
         (opts.ranges.len() > 1).then(|| opts.ranges.clone()),
+        None,
         sink,
     )
     .await?;
+    if prepared.frames.is_empty() || prepared.silences.is_empty() || prepared.subject_track.is_empty() {
+        if let Ok(a) = videoclip::analyze_prepared(&ctx.data, Path::new(&prepared.path), prepared.lead, prepared.duration).await {
+            prepared.has_burned_subtitles = a.has_burned_subtitles;
+            if prepared.frames.is_empty() {
+                prepared.frames = a.frames;
+                prepared.best_frame = a.best_frame;
+            }
+            if prepared.silences.is_empty() {
+                prepared.silences = a.silences;
+            }
+            if prepared.subject_track.is_empty() {
+                prepared.subject_track = a.subject_track;
+            }
+        }
+    }
 
     let preset = opts
         .preset
@@ -3091,7 +3658,7 @@ mod library_search_tests {
             episode_id: "e1".into(),
             source: "youtube".into(),
             language: "en".into(),
-            segments: vec![Segment { start: 120.0, end: 130.0, text: "Inference cost is dropping by 10x every year".into() }],
+            segments: vec![Segment { speaker: None, start: 120.0, end: 130.0, text: "Inference cost is dropping by 10x every year".into(), words: None }],
         }).unwrap();
         db::set_blob(&conn, "e2", "summary", "本期重点拆解了 Agent 产品的推理成本与毛利率变化。").unwrap();
         db::set_blob(&conn, "_app", "notes", r#"[{"id":"n1","episodeId":"e2","time":42,"summary":"推理成本决定商业模式","zh":"推理成本下降后 Agent 才能真正跑通","orig":""}]"#).unwrap();
