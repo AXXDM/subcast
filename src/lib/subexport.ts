@@ -67,8 +67,8 @@ function clockOf(t: number): string {
   return h ? `${h}:${p(m)}:${p(x)}` : `${p(m)}:${p(x)}`;
 }
 
-/** The lines of a cue, translation first (as on screen). */
-const linesOf = (c: Cue) => [c.zh, c.orig].filter((x): x is string => !!x);
+/** The lines of a cue, in the caller's chosen bilingual order (Chinese first by default). */
+const linesOf = (c: Cue, origFirst = false) => (origFirst ? [c.orig, c.zh] : [c.zh, c.orig]).filter((x): x is string => !!x);
 
 function assText(s: string) { return s.replace(/[{}]/g, "").replace(/\r?\n/g, "\\N"); }
 
@@ -81,12 +81,12 @@ function assTime(t: number) {
 export interface ExportMeta { title: string; show?: string; url?: string }
 
 /** Sentence cues as subtitle files; TXT and Markdown keep whole blocks (paragraphs read better than fragments). */
-export function render(format: SubFormat, cues: Cue[], blocks: Cue[], meta: ExportMeta): string {
+export function render(format: SubFormat, cues: Cue[], blocks: Cue[], meta: ExportMeta, origFirst = false): string {
   switch (format) {
     case "srt":
-      return cues.map((c, i) => `${i + 1}\n${stamp(c.start, ",")} --> ${stamp(c.end, ",")}\n${linesOf(c).join("\n")}\n`).join("\n");
+      return cues.map((c, i) => `${i + 1}\n${stamp(c.start, ",")} --> ${stamp(c.end, ",")}\n${linesOf(c, origFirst).join("\n")}\n`).join("\n");
     case "vtt":
-      return `WEBVTT\n\n${cues.map((c) => `${stamp(c.start, ".")} --> ${stamp(c.end, ".")}\n${linesOf(c).map((l) => l.replace(/-->/g, "→")).join("\n")}\n`).join("\n")}`;
+      return `WEBVTT\n\n${cues.map((c) => `${stamp(c.start, ".")} --> ${stamp(c.end, ".")}\n${linesOf(c, origFirst).map((l) => l.replace(/-->/g, "→")).join("\n")}\n`).join("\n")}`;
     case "ass": {
       const head = [
         "[Script Info]", `Title: ${assText(meta.title)}`, "ScriptType: v4.00+", "PlayResX: 1920", "PlayResY: 1080", "WrapStyle: 0", "ScaledBorderAndShadow: yes", "",
@@ -97,8 +97,11 @@ export function render(format: SubFormat, cues: Cue[], blocks: Cue[], meta: Expo
         "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
       ];
       const ev = cues.map((c) => {
-        const text = c.zh && c.orig ? `${assText(c.zh)}\\N{\\rOriginal}${assText(c.orig)}` : assText(c.zh ?? c.orig);
-        return `Dialogue: 0,${assTime(c.start)},${assTime(c.end)},${c.zh ? "Default" : "Original"},,0,0,0,,${text}`;
+        const text = c.zh && c.orig
+          ? (origFirst ? `${assText(c.orig)}\\N{\\rOriginal}${assText(c.zh)}` : `${assText(c.zh)}\\N{\\rOriginal}${assText(c.orig)}`)
+          : assText(c.zh ?? c.orig);
+        const style = origFirst ? (c.orig ? "Default" : "Original") : (c.zh ? "Default" : "Original");
+        return `Dialogue: 0,${assTime(c.start)},${assTime(c.end)},${style},,0,0,0,,${text}`;
       });
       return `${[...head, ...ev].join("\n")}\n`;
     }
@@ -106,13 +109,13 @@ export function render(format: SubFormat, cues: Cue[], blocks: Cue[], meta: Expo
       const head = [`[ti:${meta.title}]`, ...(meta.show ? [`[ar:${meta.show}]`] : []), "[by:SubCast]"];
       const t = (x: number) => { const cs = Math.max(0, Math.round(x * 100)); return `[${String(Math.floor(cs / 6000)).padStart(2, "0")}:${String(Math.floor(cs / 100) % 60).padStart(2, "0")}.${String(cs % 100).padStart(2, "0")}]`; };
       // Players that know bilingual LRC show lines sharing a time stamp together.
-      return `${[...head, ...cues.flatMap((c) => linesOf(c).map((l) => `${t(c.start)}${l}`))].join("\n")}\n`;
+      return `${[...head, ...cues.flatMap((c) => linesOf(c, origFirst).map((l) => `${t(c.start)}${l}`))].join("\n")}\n`;
     }
     case "txt":
-      return `${blocks.map((b) => `[${clockOf(b.start)}] ${[b.orig, b.zh].filter(Boolean).join("\n")}`).join("\n\n")}\n`;
+      return `${blocks.map((b) => `[${clockOf(b.start)}] ${linesOf(b, origFirst).join("\n")}`).join("\n\n")}\n`;
     case "md": {
       const head = [`# ${meta.title}`, "", ...(meta.show || meta.url ? [[meta.show, meta.url].filter(Boolean).join(" · "), ""] : [])];
-      const body = blocks.map((b) => `**${clockOf(b.start)}** ${[b.orig, b.zh].filter(Boolean).join("  \n")}`);
+      const body = blocks.map((b) => `**${clockOf(b.start)}** ${linesOf(b, origFirst).join("  \n")}`);
       return `${[...head, ...body.flatMap((x) => [x, ""])].join("\n")}`;
     }
   }

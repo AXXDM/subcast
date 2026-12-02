@@ -4,24 +4,35 @@ import { Splitter } from "./components/Splitter";
 import { SelectionTools } from "./components/SelectionTools";
 import { VideoClipDialog } from "./components/VideoClipDialog";
 import { SIDEBAR, useLayout } from "./lib/layout";
-import { lazy, memo, Suspense, useEffect } from "react";
+import { lazy, memo, Suspense, useEffect, useState } from "react";
 // Loaded when first opened, not with the app.
 const StatsView = lazy(() => import("./components/StatsView").then((m) => ({ default: m.StatsView })));
 const SettingsView = lazy(() => import("./components/SettingsDialog").then((m) => ({ default: m.SettingsView })));
 const AddDialog = lazy(() => import("./components/AddDialog").then((m) => ({ default: m.AddDialog })));
+const IntroTrailer = lazy(() => import("./components/intro/IntroTrailer").then((m) => ({ default: m.IntroTrailer })));
+const ChangelogModal = lazy(() => import("./components/ChangelogModal").then((m) => ({ default: m.ChangelogModal })));
 import type { View } from "./store";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./lib/api";
+import { startAutoSync } from "./lib/sync";
 import { detectAgents } from "./lib/agents";
 import { stepSubScale, useReadingSettings } from "./lib/reading";
+import { useThemeSetting } from "./lib/theme";
 import { useRevealOnExpand } from "./lib/reveal";
 import { startJobListeners, useJobs } from "./lib/jobs";
 import { useStore } from "./store";
+import { useClipMark } from "./lib/clipMark";
 import { MiniPlayer, Sidebar, Toast, TopBar } from "./components/Chrome";
 import { ManageSubs } from "./components/ManageSubs";
-import { DiscoverView, DownloadsView, LatestView, RecentView, ShowView, ChannelView, firstRunSetup } from "./components/Lists";
+import { DiscoverView, DownloadsView, LatestView, RecentView, ShowView, SinglesView, ChannelView, firstRunSetup } from "./components/Lists";
+import { NotesView } from "./components/NotesView";
+import { isLibraryView, LibraryShell } from "./components/LibraryShell";
+import { QueueDrawer } from "./components/QueueDrawer";
+import { ResearchView } from "./components/ResearchView";
 import { startOffline } from "./lib/offline";
-import { loadFavorites } from "./lib/library";
+import { loadFavorites, loadQueue, toggleQueueDrawer } from "./lib/library";
+import { loadNotes } from "./lib/notes";
+import { startMediaSession } from "./lib/mediaSession";
 import { startUpdateChecks } from "./lib/updater";
 import { AgentConnectOffer } from "./components/AgentConnect";
 import { UpdateBanner } from "./components/UpdateBanner";
@@ -36,26 +47,52 @@ import { stepVolume, toggleMute } from "./lib/volume";
 import { KeysHelp } from "./components/ShortcutSettings";
 import { IS_MAC, t, useLang } from "./lib/i18n";
 import { EqBars } from "./components/Illustrations";
+import { LaunchTips } from "./components/LaunchTips";
+import { EpisodeCompleteCard } from "./components/EpisodeCompleteCard";
+import { WhatsNewCard } from "./components/WhatsNewCard";
 
 export default function App() {
   useReadingSettings();
+  useThemeSetting();
   useRevealOnExpand();
-  const { ready, view, addOpen, manageOpen, init } = useStore(useShallow((s) => ({ ready: s.ready, view: s.view, addOpen: s.addOpen, manageOpen: s.manageOpen, init: s.init })));
+  const [whatsNewOpen, setWhatsNewOpen] = useState(false);
+  const { ready, view, addOpen, manageOpen, introOpen, changelogOpen, init } = useStore(
+    useShallow((s) => ({
+      ready: s.ready,
+      view: s.view,
+      addOpen: s.addOpen,
+      manageOpen: s.manageOpen,
+      introOpen: s.introOpen,
+      changelogOpen: s.changelogOpen,
+      init: s.init,
+    })),
+  );
 
   useEffect(() => {
     startJobListeners();
     void startOffline();
     void loadFavorites();
+    void loadNotes();
+    void loadQueue();
+    startMediaSession();
     startUpdateChecks();
     // Listening time is flushed when playback stops, not only every 20 s.
     const offPlaying = useStore.subscribe((s, prev) => { if (prev.playing && !s.playing && s.current) noteListening(s.current, false); });
     window.addEventListener("beforeunload", () => { const c = useStore.getState().current; if (c) noteListening(c, false); });
     // Local AI agents (Claude Code and the like): found once settings are loaded, put to work if nothing else is set up.
-    void init().then(() => { void firstRunSetup(); void detectAgents(); window.setTimeout(() => void remindReview(), 4000); });
+    void init().then(() => {
+      const st = useStore.getState();
+      if (!st.settings.introSeen && !st.settings.onboarded && st.shows.length === 0) st.openIntro();
+      startAutoSync();
+      void firstRunSetup();
+      void detectAgents();
+      window.setTimeout(() => void remindReview(), 4000);
+    });
     // Rendered: tells the app a hot-updated interface works (otherwise it falls back on its own; see ota.rs).
     void api.uiReady().then((info) => useStore.setState({ uiBuild: info.build })).catch(() => {});
     // Shortcuts come from one registry (lib/shortcuts.ts), so Settings › 快捷键 can change them.
     const onKey = (e: KeyboardEvent) => {
+      if (useStore.getState().introOpen) return;
       const typing = (e.target as HTMLElement).closest?.("input, textarea, select, [contenteditable], [role=separator], .shortcut-recorder");
       if (!typing) {
         const mod = IS_MAC ? e.metaKey : e.ctrlKey;
@@ -105,6 +142,19 @@ export default function App() {
         subtitleMode: () => cycleMode(),
         subBigger: () => stepSubScale(1),
         subSmaller: () => stepSubScale(-1),
+        snip: () => { window.dispatchEvent(new CustomEvent("subcast-snip")); },
+        clipIn: () => {
+          const st = useStore.getState();
+          if (!st.current?.videoId || st.settings.clipTools === false) return false;
+          useClipMark.getState().setIn(st.current.id, time, st.length || st.current.duration || 0);
+        },
+        clipOut: () => {
+          const st = useStore.getState();
+          if (!st.current?.videoId || st.settings.clipTools === false) return false;
+          useClipMark.getState().setOut(st.current.id, time, st.length || st.current.duration || 0);
+        },
+        toggleQueue: () => { toggleQueueDrawer(); },
+        research: () => { useStore.getState().go({ kind: "research" }); },
         toggleSidebar: () => { const l = useLayout.getState(); l.put({ sideOpen: !l.sideOpen }); },
         togglePanel: () => { const l = useLayout.getState(); l.put({ panelOpen: !l.panelOpen }); },
         search: () => { const box = document.querySelector<HTMLInputElement>(".top-search input"); if (!box) return false; box.focus(); box.select(); },
@@ -147,6 +197,7 @@ export default function App() {
       {sideOpen && <Splitter value={sidebar} min={SIDEBAR.min} max={SIDEBAR.max} def={SIDEBAR.def} snap={SIDEBAR.snap} edge="right" label={t("侧栏宽度")} onChange={(w) => putLayout({ sidebar: w, sideOpen: true })} onCollapse={() => putLayout({ sideOpen: false })} />}
       <Main view={view} lang={lang} />
       <MiniPlayer />
+      <QueueDrawer />
       <AudioEngine />
       <VideoDock />
       {keysHelp && <KeysHelp />}
@@ -155,9 +206,14 @@ export default function App() {
       <SelectionTools />
       <VideoClipDialog />
       <UpdateBanner />
+      <EpisodeCompleteCard />
+      <WhatsNewCard onVisibilityChange={setWhatsNewOpen} />
+      <LaunchTips yieldToOther={whatsNewOpen} />
       <AgentConnectOffer />
       <ConfirmHost />
       <Toast />
+      {changelogOpen && <Suspense fallback={null}><ChangelogModal /></Suspense>}
+      {introOpen && <Suspense fallback={null}><IntroTrailer /></Suspense>}
     </div>
   );
 }
@@ -165,19 +221,28 @@ export default function App() {
 /** The page itself, memoised: dragging the sidebar or opening a dialog re-renders App, not the page under it. */
 // `lang` is passed so a language change still reaches the page.
 const Main = memo(function Main({ view }: { view: View; lang: string }) {
+  const libraryPage = isLibraryView(view.kind) ? (
+    <LibraryShell active={view.kind}>
+      {view.kind === "singles" && <SinglesView />}
+      {view.kind === "stats" && <Suspense fallback={<div className="page stats" />}><StatsView /></Suspense>}
+      {view.kind === "downloads" && <DownloadsView />}
+      {view.kind === "notes" && <NotesView />}
+      {view.kind === "words" && <WordsView />}
+    </LibraryShell>
+  ) : null;
+
   return (
     <main className="main">
       {view.kind !== "episode" && <TopBar />}
       {view.kind === "latest" && <LatestView />}
-      {view.kind === "recent" && <RecentView />}
-      {view.kind === "stats" && <Suspense fallback={null}><StatsView /></Suspense>}
       {view.kind === "discover" && <DiscoverView />}
-      {view.kind === "downloads" && <DownloadsView />}
+      {view.kind === "recent" && <RecentView />}
+      {view.kind === "research" && <ResearchView />}
+      {libraryPage}
       {view.kind === "show" && <ShowView key={view.id} id={view.id} />}
       {view.kind === "channel" && <ChannelView key={view.input} input={view.input} />}
       {view.kind === "episode" && <EpisodeView key={view.id} id={view.id} />}
       {view.kind === "settings" && <Suspense fallback={null}><SettingsView /></Suspense>}
-      {view.kind === "words" && <WordsView />}
     </main>
   );
 });

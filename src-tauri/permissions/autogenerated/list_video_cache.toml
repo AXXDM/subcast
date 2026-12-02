@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-video-cache"
+description = "Enables the list_video_cache command without any pre-configured scope."
+commands.allow = ["list_video_cache"]
+
+[[permission]]
+identifier = "deny-list-video-cache"
+description = "Denies the list_video_cache command without any pre-configured scope."
+commands.deny = ["list_video_cache"]

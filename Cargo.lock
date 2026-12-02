@@ -2152,6 +2152,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -3999,6 +4000,7 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -4874,7 +4876,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "subcast"
-version = "0.3.10"
+version = "0.3.22"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4942,9 +4944,11 @@ dependencies = [
  "qrcode",
  "regex",
  "reqwest 0.12.28",
+ "ring",
  "roxmltree",
  "rusqlite",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "rusty-chromaprint",
  "serde",
@@ -4962,6 +4966,20 @@ dependencies = [
  "webpki-roots",
  "whisper-rs",
  "zip 2.6.1",
+]
+
+[[package]]
+name = "subcast-mobile"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "subcast-core",
+ "tauri",
+ "tauri-build",
+ "tokio",
 ]
 
 [[package]]

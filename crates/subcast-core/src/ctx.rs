@@ -1,4 +1,6 @@
-use crate::{asr, db, model::Segment, net, youtube};
+#[cfg(feature = "desktop")]
+use crate::asr;
+use crate::{db, model::Segment, net, youtube};
 use anyhow::{anyhow, Result};
 use rusqlite::Connection;
 use serde::Serialize;
@@ -55,10 +57,15 @@ pub enum ProgressEvent {
         received: u64,
         total: Option<u64>,
     },
+    #[cfg(feature = "desktop")]
     Align {
         #[serde(rename = "episodeId")]
         episode_id: String,
         progress: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stage: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        map: Option<crate::align::TimeMap>,
     },
     VideoClip {
         #[serde(rename = "jobId")]
@@ -117,17 +124,23 @@ pub struct CoreCtx {
 pub fn apply_remote_config(v: &Value) {
     youtube::set_clients(&v["youtubeClients"]);
     crate::curated_video::set_overrides(&v["curatedYoutube"]);
+    crate::qiaomu::set_upstream_overrides(&v["curatedUpstream"]);
 }
 
 pub fn apply_runtime_settings(v: &Value) {
     let _ = net::set_proxy(v["proxy"].as_str().unwrap_or(""));
-    *asr::YT_BROWSER.write() = v["ytCookiesBrowser"].as_str().unwrap_or("").to_string();
-    let cf = v["ytCookiesFile"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    *asr::YT_COOKIES_FILE.write() = cf;
+    #[cfg(feature = "desktop")]
+    {
+        *asr::YT_BROWSER.write() = v["ytCookiesBrowser"].as_str().unwrap_or("").to_string();
+        let cf = v["ytCookiesFile"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        *asr::YT_COOKIES_FILE.write() = cf;
+    }
+    #[cfg(not(feature = "desktop"))]
+    let _ = PathBuf::new();
 }
 
 impl CoreCtx {

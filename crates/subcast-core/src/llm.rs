@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "desktop")]
 const KEYRING_SERVICE: &str = "ai.qiaomu.subcast";
 static NO_KEYCHAIN: AtomicBool = AtomicBool::new(false);
 
@@ -35,14 +36,111 @@ pub struct Message {
     pub content: String,
 }
 
+fn is_keychain_duplicate_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("already exists") || lower.contains("-25299") || lower.contains("duplicate")
+}
+
+#[cfg(feature = "desktop")]
+fn is_keychain_duplicate(err: &keyring::Error) -> bool {
+    is_keychain_duplicate_msg(&err.to_string())
+}
+
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+fn macos_delete_keychain(provider: &str) {
+    let _ = std::process::Command::new("/usr/bin/security")
+        .args(["delete-generic-password", "-s", KEYRING_SERVICE, "-a", provider])
+        .output();
+}
+
 pub fn set_key(provider: &str, key: &str) -> Result<()> {
+    store_key(provider, if key.is_empty() { None } else { Some(key) })
+}
+
+/// The OS keychain on desktop. Android has no keyring backend, so the phone keeps the key in its private
+/// app data directory instead (mode 0600), which is the same place its library lives.
+#[cfg(feature = "desktop")]
+fn store_key(provider: &str, key: Option<&str>) -> Result<()> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, provider)?;
-    if key.is_empty() {
-        let _ = entry.delete_credential();
-    } else {
-        entry.set_password(key)?;
+    let Some(key) = key.filter(|k| !k.is_empty()) else {
+        if let Err(err) = entry.delete_credential() {
+            #[cfg(all(feature = "desktop", target_os = "macos"))]
+            if !matches!(err, keyring::Error::NoEntry) {
+                macos_delete_keychain(provider);
+            }
+            let _ = err;
+        }
+        return Ok(());
+    };
+    match entry.set_password(key) {
+        Ok(()) => Ok(()),
+        Err(e) if is_keychain_duplicate(&e) => {
+            let _ = entry.delete_credential();
+            match entry.set_password(key) {
+                Ok(()) => Ok(()),
+                #[cfg(all(feature = "desktop", target_os = "macos"))]
+                Err(e2) if is_keychain_duplicate(&e2) => {
+                    macos_delete_keychain(provider);
+                    entry.set_password(key).map_err(|e3| {
+                        let _ = e3;
+                        anyhow!("无法覆盖系统钥匙串中的旧密钥，请在「钥匙串访问」中删除 {KEYRING_SERVICE} 的 {provider} 条目后重试")
+                    })
+                }
+                Err(e2) => Err(e2.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn read_stored_key(provider: &str) -> Option<String> {
+    keyring::Entry::new(KEYRING_SERVICE, provider)
+        .ok()?
+        .get_password()
+        .ok()
+        .filter(|k| !k.trim().is_empty())
+}
+
+#[cfg(not(feature = "desktop"))]
+fn secret_path(provider: &str) -> Result<std::path::PathBuf> {
+    let safe: String = provider
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let dir = crate::ctx::default_data_dir()?.join("secrets");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(format!("{safe}.txt")))
+}
+
+#[cfg(not(feature = "desktop"))]
+fn store_key(provider: &str, key: Option<&str>) -> Result<()> {
+    let path = secret_path(provider)?;
+    match key {
+        None => {
+            if path.exists() {
+                std::fs::remove_file(&path)?;
+            }
+        }
+        Some(k) => {
+            std::fs::write(&path, k)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
     }
     Ok(())
+}
+
+#[cfg(not(feature = "desktop"))]
+fn read_stored_key(provider: &str) -> Option<String> {
+    let path = secret_path(provider).ok()?;
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn std_env_var(provider: &str) -> Option<&'static str> {
@@ -94,11 +192,7 @@ pub fn get_key(provider: &str) -> Option<String> {
     if skip_keychain() {
         return None;
     }
-    keyring::Entry::new(KEYRING_SERVICE, provider)
-        .ok()?
-        .get_password()
-        .ok()
-        .filter(|k| !k.trim().is_empty())
+    read_stored_key(provider)
 }
 
 pub fn key_source(provider: &str) -> Option<&'static str> {
@@ -108,11 +202,7 @@ pub fn key_source(provider: &str) -> Option<&'static str> {
     if skip_keychain() {
         return None;
     }
-    if keyring::Entry::new(KEYRING_SERVICE, provider)
-        .ok()
-        .and_then(|e| e.get_password().ok())
-        .is_some_and(|k| !k.trim().is_empty())
-    {
+    if read_stored_key(provider).is_some() {
         return Some("keyring");
     }
     None
@@ -122,10 +212,9 @@ pub fn key_source(provider: &str) -> Option<&'static str> {
 /// Any stable value passes; a per-install id from the keychain gives the best cache affinity.
 fn opencode_session() -> &'static str {
     static ID: once_cell::sync::Lazy<String> = once_cell::sync::Lazy::new(|| {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, "opencode-session").ok();
-        if let Some(v) = entry.as_ref().and_then(|e| e.get_password().ok()).filter(|v| !v.is_empty()) { return v; }
+        if let Some(v) = read_stored_key("opencode-session") { return v; }
         let v = uuid::Uuid::new_v4().to_string();
-        if let Some(e) = entry { let _ = e.set_password(&v); }
+        let _ = store_key("opencode-session", Some(&v));
         v
     });
     &ID
@@ -157,123 +246,368 @@ fn api_error(status: u16, body: &str) -> anyhow::Error {
     }
 }
 
-/// Streams one reply; `on_delta` gets each piece of text. Returns the whole text.
-/// Copes with what different providers and models do: newer reasoning models that refuse `max_tokens`
-/// (retried with `max_completion_tokens`), models without JSON mode (retried without it), replies sent as one
-/// JSON body instead of a stream, content given as an array of parts, and thinking that arrives separately or
-/// inline as <think>…</think> (never shown; reported if it was all that came).
-/// `quick`: a task that needs no deep thinking (extraction, formatting). Where a provider lets the caller turn
-/// thinking off or down, it is asked to, so the token budget goes to the answer; a provider that rejects the
-/// parameter gets the request again without it.
-pub async fn chat(p: &Provider, system: &str, messages: &[Message], max_tokens: u32, json_mode: bool, quick: bool, cancel: &AtomicBool, mut on_delta: impl FnMut(&str)) -> Result<String> {
-    let key = get_key(&p.id);
-    let anthropic = p.protocol == "anthropic";
-    if anthropic && key.is_none() { return Err(anyhow!("请先在设置里填写 API Key")); }
-    let (mut completion_tokens, mut json) = (false, json_mode);
-    let mut think_off = if quick { think_off_param(p) } else { None };
-    let mut tries = 0;
-    let res = loop {
-        tries += 1;
-        let req = if anthropic {
-            let msgs: Vec<Value> = messages.iter().map(|m| json!({"role": m.role, "content": m.content})).collect();
-            net::client()
-                .post(anthropic_url(&p.base_url))
-                .header("x-api-key", key.clone().unwrap_or_default())
-                .header("anthropic-version", "2023-06-01")
-                .json(&json!({ "model": p.model, "max_tokens": max_tokens, "system": system, "messages": msgs, "stream": true }))
-        } else {
-            let mut msgs = vec![json!({"role": "system", "content": system})];
-            msgs.extend(messages.iter().map(|m| json!({"role": m.role, "content": m.content})));
-            let mut body = json!({ "model": p.model, "messages": msgs, "stream": true });
-            body[if completion_tokens { "max_completion_tokens" } else { "max_tokens" }] = json!(max_tokens);
-            if json { body["response_format"] = json!({"type": "json_object"}); }
-            if let Some((k, v)) = &think_off { body[*k] = v.clone(); }
-            let mut r = net::client().post(openai_url(&p.base_url)).json(&body);
-            if needs_opencode_session(&p.base_url) { r = r.header("x-opencode-session", opencode_session()); }
-            if let Some(k) = key.as_ref().filter(|k| !k.is_empty()) { r = r.bearer_auth(k); }
-            r
-        };
-        let res = req.send().await.map_err(|e| anyhow!("连不上模型服务：{e}"))?;
-        let status = res.status();
-        if status.is_success() { break res; }
-        let body = res.text().await.unwrap_or_default();
-        let l = body.to_lowercase();
-        if !anthropic && matches!(status.as_u16(), 400 | 422) && tries < 4 {
-            if !completion_tokens && l.contains("max_completion_tokens") { completion_tokens = true; continue; }
-            if json && (l.contains("response_format") || l.contains("json_object") || l.contains("json mode")) { json = false; continue; }
-            if let Some((k, _)) = think_off { if l.contains(k) || l.contains("unrecognized") || l.contains("unknown") || l.contains("extra") { think_off = None; continue; } }
-        }
-        return Err(api_error(status.as_u16(), &body));
-    };
-    let mut stream = res.bytes_stream();
-    let mut lines = LineBuf::default();
-    let mut full = String::new();
-    let mut think = ThinkFilter::default();
-    let (mut thought, mut cut, mut streamed) = (false, false, false);
-    let mut raw = String::new();
-    while let Some(chunk) = stream.next().await {
-        if cancel.load(Ordering::Relaxed) { return Err(anyhow!("已停止")); }
-        lines.push(&chunk.map_err(|e| anyhow!("连接中断：{e}"))?);
-        while let Some(line) = lines.next_line() {
-            let line = line.trim().to_string();
-            let Some(data) = line.strip_prefix("data:") else { if !streamed && raw.len() < 4_000_000 { raw.push_str(&line); raw.push('\n'); } continue };
-            streamed = true;
-            let data = data.trim();
-            if data == "[DONE]" { return finish(full, thought || think.saw, cut); }
-            let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
-            let piece = if anthropic {
-                if v["delta"]["thinking"].is_string() { thought = true; }
-                if v["delta"]["stop_reason"].as_str() == Some("max_tokens") { cut = true; }
-                match v["type"].as_str() {
-                    Some("content_block_delta") => v["delta"]["text"].as_str().map(String::from),
-                    Some("error") => return Err(anyhow!("模型服务出错：{}", v["error"]["message"].as_str().unwrap_or("未知错误"))),
-                    _ => None,
-                }
-            } else {
-                if let Some(e) = v["error"]["message"].as_str() { return Err(anyhow!("模型服务出错：{e}")); }
-                let d = &v["choices"][0]["delta"];
-                if d["reasoning_content"].as_str().is_some_and(|x| !x.is_empty()) || d["reasoning"].as_str().is_some_and(|x| !x.is_empty()) { thought = true; }
-                if v["choices"][0]["finish_reason"].as_str() == Some("length") { cut = true; }
-                text_of(&d["content"])
-            };
-            if let Some(piece) = piece.map(|x| think.feed(&x)).filter(|p| !p.is_empty()) {
-                full.push_str(&piece);
-                on_delta(&piece);
-            }
-        }
-    }
-    // Not a stream after all: one JSON body (OpenAI-style message or Anthropic content blocks).
-    if !streamed {
-        let rest = lines.rest();
-        let v: Value = serde_json::from_str(format!("{raw}{rest}").trim()).unwrap_or(Value::Null);
-        if let Some(e) = v["error"]["message"].as_str() { return Err(anyhow!("模型服务出错：{e}")); }
-        let msg = &v["choices"][0]["message"];
-        if msg["reasoning_content"].is_string() || msg["reasoning"].is_string() { thought = true; }
-        if v["choices"][0]["finish_reason"].as_str() == Some("length") || v["stop_reason"].as_str() == Some("max_tokens") { cut = true; }
-        let text = text_of(&msg["content"]).or_else(|| text_of(&v["content"])).unwrap_or_default();
-        let text = think.feed(&text);
-        if !text.is_empty() { on_delta(&text); full.push_str(&text); }
-    }
-    finish(full, thought || think.saw, cut)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ThinkingCtrl {
+    None,
+    ThinkingDisabled,
+    EnableThinkingFalse,
+    EffortNone,
+    EffortLow,
 }
 
-/// The request field that turns thinking off (or as low as it goes) for this provider and model, if it has one.
-fn think_off_param(p: &Provider) -> Option<(&'static str, Value)> {
-    let base = p.base_url.to_lowercase();
-    let model = p.model.to_lowercase();
-    if base.contains("deepseek.com") || (model.contains("deepseek") && !base.contains("openrouter")) {
-        Some(("thinking", json!({"type": "disabled"})))
-    } else if base.contains("dashscope") || model.starts_with("qwen3") || model.starts_with("qwq") {
-        Some(("enable_thinking", json!(false)))
-    } else if base.contains("bigmodel.cn") || model.starts_with("glm-4.5") || model.starts_with("glm-4.6") || model.starts_with("glm-5") {
-        Some(("thinking", json!({"type": "disabled"})))
-    } else if base.contains("volces.com") || model.starts_with("doubao-seed") {
-        Some(("thinking", json!({"type": "disabled"})))
-    } else if base.contains("api.openai.com") && (model.starts_with('o') || model.starts_with("gpt-5")) {
-        Some(("reasoning_effort", json!("low")))
-    } else {
-        None
+fn initial_thinking_ctrl(base_url: &str, model: &str, mode: &str) -> ThinkingCtrl {
+    if mode != "off" {
+        return ThinkingCtrl::None;
     }
+    let b = base_url.to_lowercase();
+    let m = model.to_lowercase();
+    if b.contains("volces.com")
+        || b.contains("ark.")
+        || b.contains("bigmodel.cn")
+        || m.contains("doubao")
+        || m.contains("seed")
+        || m.contains("glm")
+    {
+        ThinkingCtrl::ThinkingDisabled
+    } else if b.contains("dashscope") || b.contains("siliconflow") || m.contains("qwen") || m.contains("hunyuan") || b.contains("hunyuan") {
+        ThinkingCtrl::EnableThinkingFalse
+    } else if b.contains("deepseek.com") && m == "deepseek-chat" {
+        ThinkingCtrl::None
+    } else {
+        ThinkingCtrl::EffortNone
+    }
+}
+
+fn is_reasoning_exhausted_error(msg: &str) -> bool {
+    let l = msg.to_lowercase();
+    msg.contains("思考") // i18n-ignore
+        || l.contains("spent on reasoning")
+        || l.contains("cut at its length")
+        || (l.contains("empty reply") && l.contains("reasoning"))
+}
+
+fn step_down_budget(budget: &mut u32, omit_max_tokens: &mut bool, anthropic: bool) -> bool {
+    if *budget > 32_768 { *budget = 32_768; return true; }
+    if *budget > 16_384 { *budget = 16_384; return true; }
+    if *budget > 8_192 { *budget = 8_192; return true; }
+    if *budget > 4_096 { *budget = 4_096; return true; }
+    if !anthropic && !*omit_max_tokens { *omit_max_tokens = true; return true; }
+    false
+}
+
+/// Streams one reply; `on_delta` gets each piece of text. Returns the whole text.
+/// Preserves the legacy `quick` signature while delegating to `chat_with_thinking`.
+pub async fn chat(
+    p: &Provider,
+    system: &str,
+    messages: &[Message],
+    max_tokens: u32,
+    json_mode: bool,
+    quick: bool,
+    cancel: &AtomicBool,
+    on_delta: impl FnMut(&str),
+) -> Result<String> {
+    let mode = if quick { "off" } else { "auto" };
+    chat_with_thinking(p, system, messages, max_tokens, json_mode, mode, cancel, on_delta).await
+}
+
+/// Streams one reply with reasoning/thinking control (`thinking_mode`: `"off" | "auto" | "high"`),
+/// raising output budgets for reasoning models, stepping down caps on HTTP 400/422, and retrying if hidden
+/// thinking still consumes all output tokens.
+pub async fn chat_with_thinking(
+    p: &Provider,
+    system: &str,
+    messages: &[Message],
+    max_tokens: u32,
+    json_mode: bool,
+    thinking_mode: &str,
+    cancel: &AtomicBool,
+    mut on_delta: impl FnMut(&str),
+) -> Result<String> {
+    let key = get_key(&p.id);
+    let anthropic = p.protocol == "anthropic";
+    if anthropic && key.is_none() {
+        return Err(anyhow!("请先在设置里填写 API Key"));
+    }
+    let mut completion_tokens = false;
+    let mut json = json_mode;
+    let mut thinking_ctrl = if anthropic {
+        ThinkingCtrl::None
+    } else {
+        initial_thinking_ctrl(&p.base_url, &p.model, thinking_mode)
+    };
+    let mut budget = if thinking_mode == "high" {
+        max_tokens.max(65_536)
+    } else {
+        max_tokens.max(32_768)
+    };
+    let mut omit_max_tokens = false;
+
+    for attempt in 0..3 {
+        let mut tries = 0;
+        let res = loop {
+            tries += 1;
+            let req = if anthropic {
+                let msgs: Vec<Value> = messages
+                    .iter()
+                    .map(|m| json!({"role": m.role, "content": m.content}))
+                    .collect();
+                let mut body = json!({
+                    "model": p.model,
+                    "max_tokens": budget,
+                    "system": system,
+                    "messages": msgs,
+                    "stream": true
+                });
+                if thinking_mode == "high" {
+                    body["thinking"] = json!({ "type": "enabled", "budget_tokens": 16_384 });
+                }
+                net::client()
+                    .post(anthropic_url(&p.base_url))
+                    .header("x-api-key", key.clone().unwrap_or_default())
+                    .header("anthropic-version", "2023-06-01")
+                    .json(&body)
+            } else {
+                let mut msgs = vec![json!({"role": "system", "content": system})];
+                msgs.extend(
+                    messages
+                        .iter()
+                        .map(|m| json!({"role": m.role, "content": m.content})),
+                );
+                let mut body = json!({ "model": p.model, "messages": msgs, "stream": true });
+                if !omit_max_tokens {
+                    body[if completion_tokens {
+                        "max_completion_tokens"
+                    } else {
+                        "max_tokens"
+                    }] = json!(budget);
+                }
+                if json {
+                    body["response_format"] = json!({"type": "json_object"});
+                }
+                match thinking_ctrl {
+                    ThinkingCtrl::None => {}
+                    ThinkingCtrl::ThinkingDisabled => {
+                        body["thinking"] = json!({"type": "disabled"});
+                    }
+                    ThinkingCtrl::EnableThinkingFalse => {
+                        body["enable_thinking"] = json!(false);
+                    }
+                    ThinkingCtrl::EffortNone => {
+                        body["reasoning_effort"] = json!("none");
+                    }
+                    ThinkingCtrl::EffortLow => {
+                        body["reasoning_effort"] = json!("low");
+                    }
+                }
+                let mut r = net::client().post(openai_url(&p.base_url)).json(&body);
+                if needs_opencode_session(&p.base_url) {
+                    r = r.header("x-opencode-session", opencode_session());
+                }
+                if let Some(k) = key.as_ref().filter(|k| !k.is_empty()) {
+                    r = r.bearer_auth(k);
+                }
+                r
+            };
+            let res = req.send().await.map_err(|e| anyhow!("连不上模型服务：{e}"))?;
+            let status = res.status();
+            if status.is_success() {
+                break res;
+            }
+            let body = res.text().await.unwrap_or_default();
+            let l = body.to_lowercase();
+            if matches!(status.as_u16(), 400 | 422) && tries < 6 {
+                if !anthropic && !completion_tokens && l.contains("max_completion_tokens") {
+                    completion_tokens = true;
+                    continue;
+                }
+                if !anthropic
+                    && json
+                    && (l.contains("response_format")
+                        || l.contains("json_object")
+                        || l.contains("json mode"))
+                {
+                    json = false;
+                    continue;
+                }
+                if !anthropic
+                    && thinking_ctrl != ThinkingCtrl::None
+                    && (l.contains("thinking")
+                        || l.contains("reasoning")
+                        || l.contains("unknown")
+                        || l.contains("unsupported")
+                        || l.contains("extra")
+                        || l.contains("invalid")
+                        || l.contains("unrecognized")
+                        || l.contains("supported values"))
+                {
+                    thinking_ctrl = if thinking_ctrl == ThinkingCtrl::EffortNone
+                        && (l.contains("none")
+                            || l.contains("reasoning_effort")
+                            || l.contains("supported values"))
+                    {
+                        ThinkingCtrl::EffortLow
+                    } else {
+                        ThinkingCtrl::None
+                    };
+                    continue;
+                }
+                if (l.contains("max_tokens")
+                    || l.contains("max_completion_tokens")
+                    || l.contains("max_output")
+                    || l.contains("range")
+                    || l.contains("exceed")
+                    || l.contains("must be")
+                    || l.contains("at most")
+                    || l.contains("less than")
+                    || l.contains("maximum"))
+                    && step_down_budget(&mut budget, &mut omit_max_tokens, anthropic)
+                {
+                    continue;
+                }
+            }
+            return Err(api_error(status.as_u16(), &body));
+        };
+
+        let mut stream = res.bytes_stream();
+        let mut lines = LineBuf::default();
+        let mut full = String::new();
+        let mut think = ThinkFilter::default();
+        let (mut thought, mut cut, mut streamed) = (false, false, false);
+        let mut raw = String::new();
+        let mut stream_err: Option<anyhow::Error> = None;
+        while let Some(chunk) = stream.next().await {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(anyhow!("已停止"));
+            }
+            lines.push(&chunk.map_err(|e| anyhow!("连接中断：{e}"))?);
+            while let Some(line) = lines.next_line() {
+                let line = line.trim().to_string();
+                let Some(data) = line.strip_prefix("data:") else {
+                    if !streamed && raw.len() < 4_000_000 {
+                        raw.push_str(&line);
+                        raw.push('\n');
+                    }
+                    continue;
+                };
+                streamed = true;
+                let data = data.trim();
+                if data == "[DONE]" {
+                    break;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                let piece = if anthropic {
+                    if v["delta"]["thinking"].is_string() {
+                        thought = true;
+                    }
+                    if v["delta"]["stop_reason"].as_str() == Some("max_tokens") {
+                        cut = true;
+                    }
+                    match v["type"].as_str() {
+                        Some("content_block_delta") => v["delta"]["text"].as_str().map(String::from),
+                        Some("error") => {
+                            let em = v["error"]["message"].as_str().unwrap_or("未知错误");
+                            if is_reasoning_exhausted_error(em) && attempt < 2 && !cancel.load(Ordering::Relaxed) {
+                                stream_err = Some(anyhow!("模型服务出错：{}", em));
+                                break;
+                            }
+                            return Err(anyhow!("模型服务出错：{}", em));
+                        }
+                        _ => None,
+                    }
+                } else {
+                    if let Some(e) = v["error"]["message"].as_str() {
+                        if is_reasoning_exhausted_error(e) && attempt < 2 && !cancel.load(Ordering::Relaxed) {
+                            stream_err = Some(anyhow!("模型服务出错：{e}"));
+                            break;
+                        }
+                        return Err(anyhow!("模型服务出错：{e}"));
+                    }
+                    let d = &v["choices"][0]["delta"];
+                    if d["reasoning_content"]
+                        .as_str()
+                        .is_some_and(|x| !x.is_empty())
+                        || d["reasoning"].as_str().is_some_and(|x| !x.is_empty())
+                    {
+                        thought = true;
+                    }
+                    if v["choices"][0]["finish_reason"].as_str() == Some("length") {
+                        cut = true;
+                    }
+                    text_of(&d["content"])
+                };
+                if let Some(piece) = piece.map(|x| think.feed(&x)).filter(|p| !p.is_empty()) {
+                    full.push_str(&piece);
+                    on_delta(&piece);
+                }
+            }
+            if stream_err.is_some() { break; }
+        }
+        // Not a stream after all: one JSON body (OpenAI-style message or Anthropic content blocks).
+        if stream_err.is_none() && !streamed {
+            let rest = lines.rest();
+            let v: Value = serde_json::from_str(format!("{raw}{rest}").trim()).unwrap_or(Value::Null);
+            if let Some(e) = v["error"]["message"].as_str() {
+                if is_reasoning_exhausted_error(e) && attempt < 2 && !cancel.load(Ordering::Relaxed) {
+                    stream_err = Some(anyhow!("模型服务出错：{e}"));
+                } else {
+                    return Err(anyhow!("模型服务出错：{e}"));
+                }
+            } else {
+                let msg = &v["choices"][0]["message"];
+                if msg["reasoning_content"].is_string() || msg["reasoning"].is_string() {
+                    thought = true;
+                }
+                if v["choices"][0]["finish_reason"].as_str() == Some("length")
+                    || v["stop_reason"].as_str() == Some("max_tokens")
+                {
+                    cut = true;
+                }
+                let text = text_of(&msg["content"])
+                    .or_else(|| text_of(&v["content"]))
+                    .unwrap_or_default();
+                let text = think.feed(&text);
+                if !text.is_empty() {
+                    on_delta(&text);
+                    full.push_str(&text);
+                }
+            }
+        }
+
+        let outcome = match stream_err {
+            Some(err) => Err(err),
+            None => finish(full, thought || think.saw, cut),
+        };
+        match outcome {
+            Ok(out) => return Ok(out),
+            Err(err)
+                if attempt < 2
+                    && !cancel.load(Ordering::Relaxed)
+                    && is_reasoning_exhausted_error(&err.to_string()) =>
+            {
+                if !omit_max_tokens && budget < 65_536 {
+                    budget = 65_536;
+                    continue;
+                }
+                if !anthropic && !omit_max_tokens {
+                    omit_max_tokens = true;
+                    if thinking_mode != "high" && thinking_ctrl == ThinkingCtrl::None {
+                        thinking_ctrl = ThinkingCtrl::EffortLow;
+                    }
+                    continue;
+                }
+                if !anthropic && thinking_mode != "high" && thinking_ctrl != ThinkingCtrl::EffortLow {
+                    thinking_ctrl = ThinkingCtrl::EffortLow;
+                    continue;
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
 }
 
 /// Message content as text: a string, or an array of parts ({type:"text", text}).
@@ -375,13 +709,29 @@ mod reply_tests {
 #[cfg(test)]
 mod think_off_tests {
     use super::*;
-    fn p(base: &str, model: &str) -> Provider { Provider { id: "x".into(), protocol: "openai".into(), base_url: base.into(), model: model.into() } }
     #[test]
-    fn picks_the_switch_per_provider() {
-        assert_eq!(think_off_param(&p("https://api.deepseek.com", "deepseek-v4-flash")).unwrap().0, "thinking");
-        assert_eq!(think_off_param(&p("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus")).unwrap().0, "enable_thinking");
-        assert_eq!(think_off_param(&p("https://api.openai.com/v1", "gpt-5-mini")).unwrap().1, json!("low"));
-        assert!(think_off_param(&p("https://api.openai.com/v1", "gpt-4.1")).is_none());
-        assert!(think_off_param(&p("https://openrouter.ai/api/v1", "anthropic/claude-sonnet")).is_none());
+    fn thinking_ctrl_and_budget_step_down() {
+        assert_eq!(initial_thinking_ctrl("https://ark.cn-beijing.volces.com/api/v3", "doubao-seed-1-6", "off"), ThinkingCtrl::ThinkingDisabled);
+        assert_eq!(initial_thinking_ctrl("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-max", "off"), ThinkingCtrl::EnableThinkingFalse);
+        assert_eq!(initial_thinking_ctrl("http://127.0.0.1:3425/v1", "hunyuan-4", "off"), ThinkingCtrl::EnableThinkingFalse);
+        assert_eq!(initial_thinking_ctrl("https://api.openai.com/v1", "gpt-5", "off"), ThinkingCtrl::EffortNone);
+        assert_eq!(initial_thinking_ctrl("https://api.openai.com/v1", "gpt-5", "high"), ThinkingCtrl::None);
+        assert!(is_reasoning_exhausted_error("混元: an empty reply (the model answered nothing; try again) — cut at its length, the whole output spent on reasoning (the request's limit was 8000 tokens)"));
+        assert!(!is_reasoning_exhausted_error("API Key invalid"));
+
+        let mut b = 65_536;
+        let mut omit = false;
+        assert!(step_down_budget(&mut b, &mut omit, false) && b == 32_768 && !omit);
+        assert!(step_down_budget(&mut b, &mut omit, false) && b == 16_384 && !omit);
+        assert!(step_down_budget(&mut b, &mut omit, false) && b == 8_192 && !omit);
+        assert!(step_down_budget(&mut b, &mut omit, false) && b == 4_096 && !omit);
+        assert!(step_down_budget(&mut b, &mut omit, false) && omit);
+        assert!(!step_down_budget(&mut b, &mut omit, false));
+    }
+    #[test]
+    fn keychain_duplicate_error_detection() {
+        assert!(is_keychain_duplicate_msg("Platform secure storage failure: The specified item already exists in the keychain."));
+        assert!(is_keychain_duplicate_msg("OSStatus error -25299"));
+        assert!(!is_keychain_duplicate_msg("User interaction is not allowed"));
     }
 }

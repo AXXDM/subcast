@@ -1,17 +1,31 @@
 import { agentProviderId, useAgents } from "../lib/agents";
-import { useEffect, useRef, useState } from "react";
-import { BookOpen, Check, ChevronsUpDown, Clock, Languages, Lightbulb, MessageCircleQuestion, MessageSquareText, Pencil, Plus, Scale, Search, Settings2, Share2, Trash2, TrendingUp, User, Wrench } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { BookOpen, Check, ChevronsUpDown, Clock, Cpu, LayoutGrid, Languages, Lightbulb, ListTree, MessageCircleQuestion, MessageSquareText, Pencil, Plus, Quote, Scale, Search, Settings2, Share2, Sparkles, Terminal, Trash2, TrendingUp, User, Wrench } from "lucide-react";
 import { api, type Provider } from "../lib/api";
 import { PROMPT_HINTS, quickPrompts, type QuickPrompt } from "../lib/settings";
 import { providerFor, useStore } from "../store";
 import { Modal } from "./Chrome";
+import { Tooltip } from "./Tooltip";
 import { t } from "../lib/i18n";
 
 const MAX_PROMPTS = 30;
 
 export const PROMPT_ICONS: Record<string, typeof Clock> = {
-  "builtin-brief": Clock, "builtin-insights": Lightbulb, "builtin-guest": User, "builtin-debate": Scale, "builtin-numbers": TrendingUp,
-  "builtin-resources": BookOpen, "builtin-action": Wrench, "builtin-terms": Languages, "builtin-followup": MessageCircleQuestion, "builtin-share": Share2,
+  "builtin-brief": Clock,
+  "builtin-oneline": Sparkles,
+  "builtin-insights": Lightbulb,
+  "builtin-timeline": ListTree,
+  "builtin-explain": BookOpen,
+  "builtin-quotes": Quote,
+  "builtin-guest": User,
+  "builtin-debate": Scale,
+  "builtin-numbers": TrendingUp,
+  "builtin-resources": BookOpen,
+  "builtin-action": Wrench,
+  "builtin-terms": Languages,
+  "builtin-followup": MessageCircleQuestion,
+  "builtin-share": Share2,
 };
 export const promptIcon = (id: string) => PROMPT_ICONS[id] ?? MessageSquareText;
 
@@ -49,7 +63,31 @@ export function useChatModels(): Group[] | null {
   return groups;
 }
 
-/** The model switcher in the chat box: a searchable list grouped by service. The choice applies from the next question. */
+const RECENT_MODELS_KEY = "subcast-recent-models";
+interface RecentModelItem { providerId: string; model: string }
+
+function readRecentModels(): RecentModelItem[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(RECENT_MODELS_KEY) ?? "[]");
+    return Array.isArray(raw) ? raw.filter((x) => x && typeof x.providerId === "string" && typeof x.model === "string").slice(0, 5) : [];
+  } catch { return []; }
+}
+
+function recordRecentModel(providerId: string, model: string) {
+  try {
+    const next = [{ providerId, model }, ...readRecentModels().filter((x) => !(x.providerId === providerId && x.model === model))].slice(0, 5);
+    localStorage.setItem(RECENT_MODELS_KEY, JSON.stringify(next));
+  } catch { /* ignore storage errors */ }
+}
+
+function providerShortLabel(p: Provider): string {
+  const name = t(p.name);
+  if (name === "Antigravity CLI") return "Antigravity";
+  if (name === "Claude Code") return "Claude";
+  return name.length > 14 ? name.slice(0, 13) + "…" : name;
+}
+
+/** The model & local-agent switcher: portaled smart positioning, source filter pills, recents, and keyboard nav. */
 export function ModelPicker({ disabled }: { disabled?: boolean }) {
   const groups = useChatModels();
   const settings = useStore((s) => s.settings);
@@ -57,31 +95,108 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
   const cur = providerFor(settings, "chat");
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
+  const [sourceFilter, setSourceFilter] = useState<string>("__all");
   const [active, setActive] = useState(0);
+  const [recent, setRecent] = useState<RecentModelItem[]>(() => readRecentModels());
+  const [popPos, setPopPos] = useState<{ left: number; top?: number; bottom?: number; width: number; maxHeight: number } | null>(null);
   const wrap = useRef<HTMLDivElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLDivElement>(null);
 
+  const validRecent = useMemo(() => {
+    if (!groups) return [];
+    const byId = new Map(groups.map((g) => [g.provider.id, g]));
+    return recent
+      .map((r) => {
+        const g = byId.get(r.providerId);
+        if (!g || !g.models.includes(r.model)) return null;
+        return { provider: g.provider, model: r.model };
+      })
+      .filter((x): x is { provider: Provider; model: string } => x !== null);
+  }, [groups, recent]);
+
+  useEffect(() => {
+    if (!groups) return;
+    if (sourceFilter !== "__all" && sourceFilter !== "__recent" && !groups.some((g) => g.provider.id === sourceFilter)) {
+      setSourceFilter("__all");
+    }
+  }, [groups, sourceFilter]);
+
   const words = q.toLowerCase().split(/\s+/).filter(Boolean);
-  const shown = (groups ?? []).map((g) => ({ ...g, models: g.models.filter((m) => words.every((w) => `${m} ${g.provider.name} ${t(g.provider.name)}`.toLowerCase().includes(w))) })).filter((g) => g.models.length);
-  const flat = shown.flatMap((g) => g.models.map((model) => ({ provider: g.provider, model })));
+  const matchOption = (p: Provider, m: string) =>
+    words.every((w) => `${m} ${p.name} ${t(p.name)} ${p.protocol === "cli" ? "agent" : ""}`.toLowerCase().includes(w));
+
+  const flat = useMemo(() => {
+    if (sourceFilter === "__recent") {
+      return validRecent.filter((o) => matchOption(o.provider, o.model || t("默认模型")));
+    }
+    const targetGroups = sourceFilter === "__all" ? (groups ?? []) : (groups ?? []).filter((g) => g.provider.id === sourceFilter);
+    return targetGroups.flatMap((g) =>
+      g.models
+        .filter((m) => matchOption(g.provider, m || t("默认模型")))
+        .map((model) => ({ provider: g.provider, model })),
+    );
+  }, [groups, sourceFilter, validRecent, words.join(" ")]);
+
   const isCur = (o: { provider: Provider; model: string }) => o.provider.id === cur?.id && o.model === cur?.model;
+
+  const measurePop = () => {
+    const btn = trigger.current;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
+    const width = Math.min(340, window.innerWidth - 24);
+    const spaceAbove = rect.top - 16;
+    const spaceBelow = window.innerHeight - rect.bottom - 16;
+    const openBelow = spaceAbove < 300 && spaceBelow > spaceAbove;
+    const maxHeight = Math.max(200, Math.min(430, openBelow ? spaceBelow : spaceAbove));
+    const preferRight = rect.left + rect.width / 2 > window.innerWidth / 2;
+    const rawLeft = preferRight ? rect.right - width : rect.left;
+    const left = Math.max(12, Math.min(rawLeft, window.innerWidth - width - 12));
+    setPopPos(openBelow ? { left, top: rect.bottom + 8, width, maxHeight } : { left, bottom: window.innerHeight - rect.top + 8, width, maxHeight });
+  };
+
+  useLayoutEffect(() => {
+    if (!open) { setPopPos(null); return; }
+    measurePop();
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
-    const h = (e: PointerEvent) => { if (!wrap.current?.contains(e.target as Node)) setOpen(false); };
-    document.addEventListener("pointerdown", h);
-    return () => document.removeEventListener("pointerdown", h);
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (!wrap.current?.contains(target) && !popRef.current?.contains(target)) setOpen(false);
+    };
+    const onResize = () => measurePop();
+    const onScroll = (e: Event) => {
+      if (!popRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll, true);
+    };
   }, [open]);
-  useEffect(() => { setActive(q ? 0 : Math.max(0, flat.findIndex(isCur))); }, [q, open]);
-  useEffect(() => { list.current?.querySelector(".mp-row.is-active")?.scrollIntoView({ block: "nearest" }); }, [active, open]);
+
+  useEffect(() => { setActive(q ? 0 : Math.max(0, flat.findIndex(isCur))); }, [q, sourceFilter, open]);
+  useEffect(() => { list.current?.querySelector(".mp-row.is-active")?.scrollIntoView({ block: "nearest" }); }, [active, open, !!popPos]);
 
   if (groups && !groups.length) {
-    return <button type="button" className="mp-trigger" onClick={() => openSettings("model")} disabled={disabled}><span className="mp-name">{t("连接模型")}</span></button>;
+    return (
+      <button type="button" className="mp-trigger" onClick={() => openSettings("model")} disabled={disabled}>
+        <Cpu size={13} />
+        <span className="mp-name">{t("连接模型")}</span>
+      </button>
+    );
   }
   const close = () => { setOpen(false); trigger.current?.focus(); };
   const choose = (o: { provider: Provider; model: string }) => {
+    recordRecentModel(o.provider.id, o.model);
+    setRecent(readRecentModels());
     void saveSettings({ chatProvider: o.provider.id, chatModel: o.model === o.provider.model ? "" : o.model, modelChosen: true });
     close();
   };
@@ -94,42 +209,132 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
     else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
   };
 
-  let n = -1;
+  const triggerText = cur
+    ? cur.protocol === "cli"
+      ? (cur.model ? `${providerShortLabel(cur)} · ${shortModel(cur.model)}` : t(cur.name))
+      : shortModel(cur.model)
+    : t("选择模型");
+  const totalModels = (groups ?? []).reduce((n, g) => n + g.models.length, 0);
+  const showSourceTabs = !!groups && (groups.length >= 2 || totalModels > 8);
+  const singleGroups = new Set(
+    sourceFilter === "__all"
+      ? (groups ?? []).filter((g) => g.models.length === 1 && g.models[0] === "").map((g) => g.provider.id)
+      : [],
+  );
+  const tipText = cur ? t("{name} · {model}（切换后从下一个问题开始生效）", { name: t(cur.name), model: cur.model || t("默认模型") }) : t("选择模型");
+
   return (
     <div className="mp" ref={wrap}>
-      <button ref={trigger} type="button" className="mp-trigger" aria-haspopup="listbox" aria-expanded={open} disabled={disabled || !groups}
-        title={cur ? t("{name} · {model}（切换后从下一个问题开始生效）", { name: t(cur.name), model: cur.model || t("默认模型") }) : ""}
-        onClick={() => { if (open) { setOpen(false); return; } setQ(""); setOpen(true); requestAnimationFrame(() => search.current?.focus()); }}>
-        <span className="mp-name">{cur ? (cur.model ? shortModel(cur.model) : t(cur.name)) : t("选择模型")}</span>
-        <ChevronsUpDown size={12} />
-      </button>
-      {open && (
-        <div className="mp-pop" onKeyDown={onKey}>
+      <Tooltip label={tipText} disabled={open}>
+        <button
+          ref={trigger}
+          type="button"
+          className="mp-trigger"
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          disabled={disabled || !groups}
+          onClick={() => {
+            if (open) { setOpen(false); return; }
+            setQ("");
+            setSourceFilter("__all");
+            setOpen(true);
+            requestAnimationFrame(() => search.current?.focus());
+          }}
+        >
+          {cur?.protocol === "cli" ? <Terminal size={12.5} className="mp-src-ic" /> : <Cpu size={12.5} className="mp-src-ic" />}
+          <span className="mp-name">{triggerText}</span>
+          <ChevronsUpDown size={12} />
+        </button>
+      </Tooltip>
+      {open && popPos && createPortal(
+        <div
+          ref={popRef}
+          className="mp-pop mp-portal"
+          style={{ left: popPos.left, top: popPos.top, bottom: popPos.bottom, width: popPos.width, maxHeight: popPos.maxHeight }}
+          onKeyDown={onKey}
+        >
           <div className="mp-search">
             <Search size={14} />
-            <input ref={search} value={q} onChange={(e) => setQ(e.target.value)} placeholder={t("搜索模型")} role="combobox" aria-expanded aria-controls="mp-list" aria-autocomplete="list" spellCheck={false} />
+            <input ref={search} value={q} onChange={(e) => setQ(e.target.value)} placeholder={t("搜索模型或 Agent")} role="combobox" aria-expanded aria-controls="mp-list" aria-autocomplete="list" spellCheck={false} />
           </div>
+          {showSourceTabs && (
+            <div className="mp-rails" role="tablist" aria-label={t("筛选来源")}>
+              <button type="button" role="tab" aria-selected={sourceFilter === "__all"} className={`mp-rail-pill ${sourceFilter === "__all" ? "on" : ""}`} onClick={() => { setSourceFilter("__all"); search.current?.focus(); }}>
+                <LayoutGrid size={11.5} /> {t("全部")}
+              </button>
+              {validRecent.length > 0 && (
+                <button type="button" role="tab" aria-selected={sourceFilter === "__recent"} className={`mp-rail-pill ${sourceFilter === "__recent" ? "on" : ""}`} onClick={() => { setSourceFilter("__recent"); search.current?.focus(); }}>
+                  <Clock size={11.5} /> {t("最近")}
+                </button>
+              )}
+              {(groups ?? []).map((g) => (
+                <button key={g.provider.id} type="button" role="tab" aria-selected={sourceFilter === g.provider.id} className={`mp-rail-pill ${sourceFilter === g.provider.id ? "on" : ""}`} onClick={() => { setSourceFilter(g.provider.id); search.current?.focus(); }}>
+                  {g.provider.protocol === "cli" ? <Terminal size={11} /> : <Cpu size={11} />}
+                  <span>{providerShortLabel(g.provider)}</span>
+                </button>
+              ))}
+            </div>
+          )}
           <div className="mp-list" id="mp-list" role="listbox" ref={list}>
             {!flat.length && <p className="mp-empty">{t("没有匹配的模型")}</p>}
-            {shown.map((g) => (
-              <div key={g.provider.id} role="group" aria-label={t(g.provider.name)}>
-                <p className="mp-group">{t(g.provider.name)}</p>
-                {g.models.map((m) => {
-                  const i = ++n;
-                  const o = { provider: g.provider, model: m };
-                  return (
-                    <div key={m || "default"} role="option" aria-selected={isCur(o)} title={m} className={`mp-row ${isCur(o) ? "is-current" : ""} ${i === active ? "is-active" : ""}`}
-                      onMouseEnter={() => setActive(i)} onMouseDown={(e) => e.preventDefault()} onClick={() => choose(o)}>
-                      <span className="mp-check">{isCur(o) && <Check size={14} />}</span>
-                      <span className="mp-model">{m ? shortModel(m) : t("默认模型")}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            ))}
+            {sourceFilter === "__recent" ? (
+              flat.map((o, i) => (
+                <div
+                  key={`rec:${o.provider.id}:${o.model}`}
+                  role="option"
+                  aria-selected={isCur(o)}
+                  className={`mp-row ${isCur(o) ? "is-current" : ""} ${i === active ? "is-active" : ""}`}
+                  onMouseEnter={() => setActive(i)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => choose(o)}
+                >
+                  <span className="mp-check">{isCur(o) && <Check size={14} />}</span>
+                  <span className="mp-model">{o.model ? shortModel(o.model) : t(o.provider.name)}</span>
+                  <span className="mp-row-meta">{o.model ? providerShortLabel(o.provider) : t("默认模型")}</span>
+                </div>
+              ))
+            ) : (() => {
+              let idx = -1;
+              const targetGroups = sourceFilter === "__all" ? (groups ?? []) : (groups ?? []).filter((g) => g.provider.id === sourceFilter);
+              return targetGroups.map((g) => {
+                const items = g.models.filter((m) => matchOption(g.provider, m || t("默认模型")));
+                if (!items.length) return null;
+                const collapseSingle = singleGroups.has(g.provider.id) && items.length === 1 && items[0] === "";
+                return (
+                  <div key={g.provider.id} role="group" aria-label={t(g.provider.name)}>
+                    {!collapseSingle && (
+                      <p className="mp-group">
+                        <span>{t(g.provider.name)}</span>
+                        {g.provider.protocol === "cli" && <span className="mp-kind-badge">Agent</span>}
+                      </p>
+                    )}
+                    {items.map((m) => {
+                      const i = ++idx;
+                      const o = { provider: g.provider, model: m };
+                      return (
+                        <div
+                          key={m || "default"}
+                          role="option"
+                          aria-selected={isCur(o)}
+                          className={`mp-row ${isCur(o) ? "is-current" : ""} ${i === active ? "is-active" : ""}`}
+                          onMouseEnter={() => setActive(i)}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => choose(o)}
+                        >
+                          <span className="mp-check">{isCur(o) && <Check size={14} />}</span>
+                          <span className="mp-model">{collapseSingle ? t(g.provider.name) : m ? shortModel(m) : t("默认模型")}</span>
+                          {collapseSingle && <span className="mp-row-meta">{t("默认模型")} · Agent</span>}
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              });
+            })()}
           </div>
           <button type="button" className="mp-foot" onClick={() => { setOpen(false); openSettings("model"); }}><Plus size={14} /> {t("添加或管理模型")}</button>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );
@@ -151,14 +356,16 @@ export function PromptMenu({ onPick, onManage, disabled }: { onPick: (body: stri
   }, [open]);
   return (
     <div className="mp" ref={wrap}>
-      <button type="button" className="icon-btn sm" title={t("快捷提示词")} aria-haspopup="menu" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)}><MessageSquareText size={16} /></button>
+      <Tooltip label={t("快捷提示词")} disabled={open}>
+        <button type="button" className="icon-btn sm" aria-label={t("快捷提示词")} aria-haspopup="menu" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)}><MessageSquareText size={16} /></button>
+      </Tooltip>
       {open && (
         <div className="mp-pop prompts" role="menu">
           <div className="mp-list">
             {!items.length && <p className="mp-empty">{t("还没有快捷提示词")}</p>}
             {items.map((p) => {
               const Icon = promptIcon(p.id);
-              return <button key={p.id} type="button" role="menuitem" className="pm-row" title={p.body} onClick={() => { setOpen(false); onPick(p.body); }}><Icon size={14} /><span>{p.title}</span></button>;
+              return <button key={p.id} type="button" role="menuitem" className="pm-row" onClick={() => { setOpen(false); onPick(p.body); }}><Icon size={14} /><span>{p.title}</span></button>;
             })}
           </div>
           <button type="button" className="mp-foot" onClick={() => { setOpen(false); onManage(); }}><Settings2 size={14} /> {t("管理提示词")}</button>

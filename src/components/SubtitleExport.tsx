@@ -31,6 +31,7 @@ function remembered(): { format: SubFormat; content?: SubContent } {
 export function SubtitleExport({ ep, segments, zh, onClose }: { ep: Episode; segments: Segment[]; zh: (string | null | undefined)[] | undefined; onClose: () => void }) {
   useLang((s) => s.lang);
   const mode = useStore((s) => subtitleModeFor(s.settings, ep));
+  const origFirst = useStore((s) => s.settings.subtitleOrder === "orig-first");
   const defaultContent: SubContent = mode === "off" ? (zh?.some((x) => !!x?.trim()) ? "bilingual" : "original") : mode;
   const notify = useStore((s) => s.notify);
   const translated = zh ? segments.filter((_, i) => !!zh[i]?.trim()).length : 0;
@@ -47,14 +48,14 @@ export function SubtitleExport({ ep, segments, zh, onClose }: { ep: Episode; seg
     const segs = limit ? segments.slice(0, limit) : segments;
     const cues = onClock(buildCues(segs, zh, content), clock);
     const blocks = onClock(buildBlocks(segs, zh, content), clock);
-    return render(format, cues, blocks, { title: ep.title, show: ep.showTitle, url: ep.link });
+    return render(format, cues, blocks, { title: ep.title, show: ep.showTitle, url: ep.link }, origFirst);
   };
   const preview = useMemo(() => {
     const full = text(4);
     // A few cues are enough to see the format; the ASS header alone is long, so show its events.
     const lines = (format === "ass" ? full.slice(full.indexOf("[Events]")) : full).split("\n");
     return lines.slice(0, 14).join("\n") + (lines.length > 14 ? "\n…" : "");
-  }, [format, content, clock, segments, zh]);
+  }, [format, content, clock, segments, zh, origFirst]);
   const missing = content !== "original" ? segments.length - translated : 0;
 
   const save = async () => {

@@ -200,7 +200,7 @@ pub async fn run_align(
     out: Out,
 ) -> Result<(), CliError> {
     let ep = resolve_or_ingest_episode(ctx, &args.reference).await?;
-    let aligned = ops::align_audio(ctx, &ep.id, args.force, args.model.as_deref(), sink).await?;
+    let aligned = ops::align_audio(ctx, &ep.id, args.force, args.model.as_deref(), None, sink).await?;
     out.ok(&aligned, || {
         println!(
             "Align status for {}: {} (bytes: {})",
@@ -215,7 +215,7 @@ pub async fn run_shared(ctx: &CoreCtx, args: SharedArgs, out: Out) -> Result<(),
         SharedAction::Check { reference } => {
             let ep = resolve_or_ingest_episode(ctx, &reference).await?;
             let keys = shared::keys(&ep);
-            let hits = ops::shared_exists(ctx, std::slice::from_ref(&ep.id)).await?;
+            let hits = ops::shared_exists(ctx, std::slice::from_ref(&ep.id), None).await?;
             let available = !hits.is_empty();
             out.ok(&json!({ "episodeId": ep.id, "keys": keys, "available": available }), || {
                 println!(
@@ -228,7 +228,7 @@ pub async fn run_shared(ctx: &CoreCtx, args: SharedArgs, out: Out) -> Result<(),
         }
         SharedAction::Fetch { reference } => {
             let ep = resolve_or_ingest_episode(ctx, &reference).await?;
-            let tr = ops::shared_transcript(ctx, &ep.id).await?;
+            let tr = ops::shared_transcript(ctx, &ep.id, None).await?;
             match tr {
                 Some(t) => out.ok(&t, || {
                     println!("Fetched shared transcript ({} segments) for {}", t.segments.len(), ep.id);
@@ -238,7 +238,7 @@ pub async fn run_shared(ctx: &CoreCtx, args: SharedArgs, out: Out) -> Result<(),
         }
         SharedAction::Publish { reference, engine, model } => {
             let ep = resolve_or_ingest_episode(ctx, &reference).await?;
-            let res = ops::share_translation(ctx, &ep.id, &engine, &model).await?;
+            let res = ops::share_translation(ctx, &ep.id, &engine, &model, None).await?;
             out.ok(&json!({ "episodeId": ep.id, "result": res }), || {
                 println!("Share result for {}: {res}", ep.id);
             });

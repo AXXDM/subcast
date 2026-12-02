@@ -2,6 +2,28 @@ import { api, type CloudAsr, type Provider, type TtsRequest } from "./api";
 import { t, tk, type LangSetting } from "./i18n";
 
 export type TtsProtocol = TtsRequest["protocol"];
+export type ThemeSetting = "auto" | "light" | "dark";
+export type SubtitleOrder = "zh-first" | "orig-first";
+export type LaunchTipFeature = "searchSubscribe" | "bilingualSub" | "aiQa" | "saveWord" | "exportClip";
+export interface LaunchTipsState {
+  index: number;
+  used: LaunchTipFeature[];
+  dismissed: number;
+  lastIntroDay?: string;
+}
+export interface SyncSettings {
+  cloudEnabled: boolean;
+  cloudUrl: string;
+  icloudEnabled: boolean;
+  icloudDir: string;
+  webdavEnabled: boolean;
+  webdavUrl: string;
+  webdavPath: string;
+  webdavUsername: string;
+  autoSync: boolean;
+  syncProgress: boolean;
+  syncContent: boolean;
+}
 export interface TtsVoice { id: string; name: string }
 export interface TtsService {
   id: string;
@@ -24,6 +46,7 @@ export interface TtsService {
 export interface Settings {
   providers: Record<string, Provider>;
   chatProvider: string;
+  guideProvider?: string;
   translateProvider: string;
   /** auto: the user's model when it is set up, else Google; google: always Google; llm: always the model. */
   translateMode: "auto" | "google" | "llm";
@@ -43,6 +66,8 @@ export interface Settings {
   ytCookiesBrowser?: string;
   /** Shortcuts the listener changed (Settings › 快捷键); the rest use the defaults in lib/shortcuts.ts. */
   /** Reading: subtitle size step, font, video subtitle look, Q&A text size, the next line on audio, skips, auto-next. */
+  theme?: ThemeSetting;
+  subtitleOrder?: SubtitleOrder;
   subtitleSize?: "s" | "m" | "l" | "xl";
   subtitleFont?: "system" | "serif" | "kai" | "sans";
   subtitleLook?: "box" | "outline";
@@ -60,6 +85,28 @@ export interface Settings {
   skipBack?: number;
   skipForward?: number;
   autoNext?: boolean;
+  /** Thinking/reasoning mode passed to LLM providers ("auto" | "off" | "high"). */
+  thinkingMode?: "off" | "auto" | "high";
+  /** Long-form reading typography preferences. */
+  readFont?: "sans" | "serif" | "kai";
+  readSize?: "sm" | "md" | "lg";
+  readLeading?: "tight" | "normal" | "loose";
+  readPaper?: "default" | "paper";
+  /** Per-show playback rate memory (showId -> rate). */
+  showRates?: Record<string, number>;
+  /** Per-show intro/outro skip seconds (showId -> { intro?, outro? }). */
+  showSkips?: Record<string, { intro?: number; outro?: number }>;
+  /** Playback audio enhancements. */
+  trimSilence?: boolean;
+  voiceBoost?: boolean;
+  /** Remove non-pinned cached audio after an episode finishes playing. */
+  autoCacheClean?: boolean;
+  /** Automatically cache YouTube videos locally (played > 10 min, or when viewing highlights / clipping). */
+  autoVideoCache?: boolean;
+  /** Maximum local video cache pool size in GB (0 = unlimited, default 20). */
+  videoCacheLimitGb?: number;
+  /** Video cache resolution target ("1080" | "720"). */
+  videoCacheQuality?: 720 | 1080;
   /** Show highlights and clip-making (unset: shown). */
   clipTools?: boolean;
   /** The one-time offer to connect AI agents to SubCast was answered (or done from settings). */
@@ -86,6 +133,10 @@ export interface Settings {
   ttsResource: string;
   /** The chat model picked in the chat box; "" means the chat provider's own model. */
   chatModel: string;
+  /** Optional model override for guides / deep articles ("" follows chat/provider). */
+  guideModel?: string;
+  /** Optional model override for subtitle translation ("" uses the translate provider's model). */
+  translateModel?: string;
   /** A standing instruction added to every question. */
   chatPrompt: string;
   chatPromptOn: boolean;
@@ -105,6 +156,8 @@ export interface Settings {
   homeBannerHidden: boolean;
   /** Where highlight clips are exported (empty: Downloads). */
   clipExportDir?: string;
+  /** Folder for AI notes saved from answers and guides (empty: not set yet). */
+  libraryPath?: string;
   /** List the 乔木精读 shows not yet followed under the sidebar's subscriptions. */
   sideCurated: boolean;
   /** English learning mode (设置 › 学英语). Off by default; everything below only applies when it is on. */
@@ -125,10 +178,20 @@ export interface Settings {
   learnPauseCard: boolean;
   /** 跟读: hear the listener with the microphone and move on once the sentence was said (else timed pauses). */
   shadowScore?: boolean;
+  /** Timed shadowing pause duration in seconds: 0 or undefined = smart (scales with sentence length), 2–60 = fixed seconds. */
+  shadowPauseSec?: number;
   /** The one-time "想顺便学英语吗？" tip was answered. */
   learnAsked: boolean;
   /** Upload transcripts we make to the shared library (anonymous; reading shared ones is always on). */
   shareTranscripts: boolean;
+  /** Cross-device sync via iCloud Drive and/or WebDAV. */
+  sync: SyncSettings;
+  /** First-install intro trailer viewed or skipped (existing onboarded users default to true). */
+  introSeen?: boolean;
+  /** Last opened app version, used to trigger one-time post-upgrade changelog card. */
+  lastSeenVersion?: string;
+  /** Rotation and usage state for per-launch micro-tips. */
+  launchTips?: LaunchTipsState;
 }
 
 export type LearnLevel = "cet4" | "cet6" | "ky" | "ielts";
@@ -137,8 +200,11 @@ export interface QuickPrompt { id: string; title: string; body: string; enabled:
 
 export const BUILTIN_PROMPTS: QuickPrompt[] = ([
   ["brief", tk("三分钟看懂这期"), tk("用三分钟能读完的篇幅讲清这期节目：主要聊了什么、得出了什么结论、为什么值得关注。最后推荐 3 个最值得听的片段，附时间戳。")],
+  ["oneline", tk("一句话总结"), tk("用 100 字以内的三句话说清：这期在解决什么核心问题、嘉宾给出了什么非共识答案、谁最该听这期。")],
   ["insights", tk("最有价值的观点"), tk("列出这期最有信息量的 5–8 个观点，按重要性排序。每条写：一句加粗的观点、嘉宾给出的理由、原话时间戳。")],
-  ["guest", tk("嘉宾是谁"), tk("嘉宾是谁？结合节目内容介绍他的身份、经历和代表作，说明他为什么有资格谈这个话题。节目里没提到、属于常识补充的内容请标出来。")],
+  ["timeline", tk("按时间线梳理脉络"), tk("把这期按话题推进拆成 4–7 个阶段，每段标出起止时间戳、讨论的核心问题、嘉宾观点和转折点。")],
+  ["explain", tk("白话讲透难懂段落"), tk("挑出这期最抽象或信息密度最高的 3 个段落，标出时间戳，用通俗例子和第一性原理重新讲一遍。")],
+  ["quotes", tk("摘出值得分享的金句"), tk("精选 6–10 句最有洞察或画面感的原话（附上中文精译与时间戳），说明每句话在原对话里的语境。")],
   ["debate", tk("反直觉和有争议的地方"), tk("这期有哪些反直觉或有争议的观点？逐条说明：通常大家怎么看、嘉宾怎么说、他的理由站不站得住、可能漏掉了什么。")],
   ["numbers", tk("数据和预测"), tk("把节目里出现的具体数字、时间表和对未来的预测整理成表格，列：内容、谁说的、时间戳、可信度和理由。")],
   ["resources", tk("提到的书和资源"), tk("整理节目里提到的书、论文、公司、产品、工具和人物，按类别列出，每项一句话说明，并附时间戳。")],
@@ -147,6 +213,8 @@ export const BUILTIN_PROMPTS: QuickPrompt[] = ([
   ["followup", tk("值得追问的问题"), tk("如果我能采访这位嘉宾，最值得追问的 3 个问题是什么？说明为什么要问，以及节目里哪里没讲透。")],
   ["share", tk("写一段分享"), tk("把这期的精华写成一段适合发朋友圈的分享，200 字以内，口语化，突出一个最有冲击力的观点。")],
 ]).map(([id, title, body]) => ({ id: `builtin-${id}`, title, body, enabled: true }));
+
+const RETIRED_PROMPTS = new Set(["builtin-guest"]);
 
 export const PROMPT_HINTS = [tk("先给结论，再展开"), tk("简洁，不说套话"), tk("多用列表和表格"), tk("术语保留英文原文"), tk("讲给外行听，多打比方")];
 
@@ -199,11 +267,11 @@ export const GROUPS: { id: NonNullable<G>; name: string; note: string }[] = [
 ];
 
 /** The cloud services shown up front (Settings and the episode's pickers); the rest sit behind 「更多」. */
-export const CLOUD_ASR_MAIN = ["doubao", "siliconflow", "groq"];
+export const CLOUD_ASR_MAIN = ["doubao", "deepseek", "groq"];
 
 /** Cloud transcription services, ported from Capwise. */
 export const ASR_SERVICES: CloudAsr[] = [
-  { id: "doubao", name: tk("豆包语音（极速版）"), note: tk("中文最准，5 分钟一段，速度快"), protocol: "doubao", baseUrl: "https://openspeech.bytedance.com/api/v3", model: "bigmodel", models: ["bigmodel"], keyUrl: "https://console.volcengine.com/speech/new/experience/asr", needsKey: true, chunkSecs: 300 },
+  { id: "doubao", name: tk("豆包语音（极速版）"), note: tk("中文最准，5 分钟一段，老账号正常可用（火山引擎已对新用户下线极速版，新用户可用 DeepSeek）"), protocol: "doubao", baseUrl: "https://openspeech.bytedance.com/api/v3", model: "bigmodel", models: ["bigmodel"], keyUrl: "https://console.volcengine.com/speech/new/experience/asr", needsKey: true, chunkSecs: 300 },
   // DeepSeek's ASR takes ≤120 s per request and returns text only; 60 s pieces keep the timing close.
   { id: "deepseek", name: "DeepSeek", note: tk("和问答共用同一个 DeepSeek Key"), protocol: "deepseek", baseUrl: "https://api.deepseek.com", model: "asr", models: ["asr"], keyUrl: "https://platform.deepseek.com/api_keys", needsKey: true, chunkSecs: 60 },
   { id: "siliconflow", name: tk("硅基流动"), note: tk("Qwen3-ASR、SenseVoice 等，便宜"), protocol: "openai", baseUrl: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen3-ASR-1.7B", models: ["Qwen/Qwen3-ASR-1.7B", "FunAudioLLM/SenseVoiceSmall", "XingChenAGI/XingChenASR-V3.2"], keyUrl: "https://cloud.siliconflow.cn/account/ak", needsKey: true, chunkSecs: 20 },
@@ -401,9 +469,24 @@ export const TTS_SERVICES: TtsService[] = [
   },
 ];
 
+export const DEFAULT_SYNC: SyncSettings = {
+  cloudEnabled: false,
+  cloudUrl: "",
+  icloudEnabled: false,
+  icloudDir: "",
+  webdavEnabled: false,
+  webdavUrl: "",
+  webdavPath: "/SubCast",
+  webdavUsername: "",
+  autoSync: true,
+  syncProgress: true,
+  syncContent: true,
+};
+
 export const DEFAULTS: Settings = {
   providers: Object.fromEntries(PRESETS.map((p) => [p.id, p])),
   chatProvider: "deepseek",
+  guideProvider: "",
   translateProvider: "deepseek",
   translateMode: "auto",
   onboarded: false,
@@ -414,6 +497,8 @@ export const DEFAULTS: Settings = {
   autoTranslate: true,
   translateQuality: "fast",
   useShowNotes: true,
+  theme: "auto",
+  subtitleOrder: "zh-first",
   subtitleMode: "bilingual",
   playbackRate: 1,
   asrEngine: "local",
@@ -424,9 +509,24 @@ export const DEFAULTS: Settings = {
   ttsVoice: "zh_female_vv_uranus_bigtts",
   ttsResource: "seed-tts-2.0",
   chatModel: "",
+  guideModel: "",
+  translateModel: "",
   chatPrompt: "",
   chatPromptOn: true,
   quickPrompts: null,
+  thinkingMode: "auto",
+  readFont: "sans",
+  readSize: "md",
+  readLeading: "normal",
+  readPaper: "default",
+  showRates: {},
+  showSkips: {},
+  trimSilence: false,
+  voiceBoost: false,
+  autoCacheClean: false,
+  autoVideoCache: true,
+  videoCacheLimitGb: 20,
+  videoCacheQuality: 1080,
   uiLang: "auto",
   youtubePromo: true,
   translateShowNames: false,
@@ -445,6 +545,9 @@ export const DEFAULTS: Settings = {
   learnPauseCard: false,
   learnAsked: false,
   shareTranscripts: true,
+  sync: { ...DEFAULT_SYNC },
+  introSeen: false,
+  launchTips: { index: 0, used: [], dismissed: 0 },
 };
 
 export async function loadSettings(): Promise<Settings> {
@@ -478,7 +581,15 @@ export async function loadSettings(): Promise<Settings> {
     ttsEngine = "system";
   }
   if (!ttsServices[ttsEngine]) ttsEngine = "system";
-  return migrate({ ...DEFAULTS, ...raw, providers, cloudAsr, ttsEngine, ttsServices });
+  const sync: SyncSettings = { ...DEFAULT_SYNC, ...(raw.sync ?? {}) };
+  const launchTips: LaunchTipsState = {
+    index: raw.launchTips?.index ?? 0,
+    used: Array.isArray(raw.launchTips?.used) ? raw.launchTips.used : [],
+    dismissed: raw.launchTips?.dismissed ?? 0,
+    ...(raw.launchTips?.lastIntroDay ? { lastIntroDay: raw.launchTips.lastIntroDay } : {}),
+  };
+  const introSeen = raw.introSeen ?? (raw.onboarded === true);
+  return migrate({ ...DEFAULTS, ...raw, providers, cloudAsr, ttsEngine, ttsServices, sync, launchTips, introSeen });
 }
 
 export type SubtitleMode = "bilingual" | "original" | "translation" | "off";
@@ -518,6 +629,10 @@ export function migrate(s: Settings): Settings {
   // Translation is always on; someone who turned it off wanted the original only.
   if (out.autoTranslate === false) { out.subtitleMode = "original"; out.autoTranslate = true; }
   out.useShowNotes = true;
-  out.asrLanguage = "auto";
+  if (!out.asrLanguage) out.asrLanguage = "auto";
+  if (out.quickPrompts) {
+    const filtered = out.quickPrompts.filter((p) => !RETIRED_PROMPTS.has(p.id));
+    out.quickPrompts = filtered.length ? filtered : null;
+  }
   return out;
 }

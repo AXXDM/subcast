@@ -1,6 +1,6 @@
 //! Cloud speech services ported from Capwise: transcription (Doubao 极速版 and OpenAI-compatible
 //! `/audio/transcriptions` services) and Doubao text-to-speech. Keys live in the keychain as `asr.<id>` / `tts.doubao`.
-use crate::model::Segment;
+use crate::model::{Segment, WordTiming};
 use crate::net;
 use anyhow::{anyhow, Result};
 use base64::Engine;
@@ -46,7 +46,7 @@ pub fn wav_bytes(samples: &[f32], rate: u32) -> Vec<u8> {
 
 fn client() -> reqwest::Client { net::client() }
 
-async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, offset: f64, len: f64, language: &str, ctx: &crate::asr::AsrContext) -> Result<Vec<Segment>> {
+async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, samples_slice: Option<&[f32]>, offset: f64, len: f64, language: &str, ctx: &crate::asr::AsrContext) -> Result<Vec<Segment>> {
     let base = cfg.base_url.trim().trim_end_matches('/');
     let mut last = String::new();
     for attempt in 0..3 {
@@ -70,17 +70,41 @@ async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, offset: f64, l
                 })
                 .timeout(std::time::Duration::from_secs(180)).send().await
         } else {
-            let part = reqwest::multipart::Part::bytes(wav.clone()).file_name("chunk.wav").mime_str("audio/wav")?;
-            let mut form = reqwest::multipart::Form::new().text("model", cfg.model.clone());
-            // SiliconFlow documents only model and file for this endpoint, returning text without timestamps.
-            if cfg.id != "siliconflow" {
-                form = form.text("response_format", "verbose_json").text("timestamp_granularities[]", "segment");
-                if language != "auto" { form = form.text("language", language.to_string()); }
+            let is_gpt4o = cfg.model.to_ascii_lowercase().contains("gpt-4o");
+            let mut omit_verbose = is_gpt4o;
+            // Inner attempt if an OpenAI-compatible relay rejects verbose_json / timestamp_granularities.
+            loop {
+                let part = reqwest::multipart::Part::bytes(wav.clone()).file_name("chunk.wav").mime_str("audio/wav")?;
+                let mut form = reqwest::multipart::Form::new().text("model", cfg.model.clone());
+                // SiliconFlow documents only model and file for this endpoint, returning text without timestamps.
+                if cfg.id != "siliconflow" {
+                    if omit_verbose {
+                        form = form.text("response_format", "json");
+                    } else {
+                        form = form.text("response_format", "verbose_json").text("timestamp_granularities[]", "segment");
+                        if base.contains("openai.com") || base.contains("groq.com") || cfg.id == "openai" || cfg.id == "groq" {
+                            form = form.text("timestamp_granularities[]", "word");
+                        }
+                    }
+                    if language != "auto" { form = form.text("language", language.to_string()); }
+                }
+                if !ctx.prompt.is_empty() && cfg.id != "siliconflow" { form = form.text("prompt", ctx.prompt.clone()); }
+                let b = client().post(format!("{base}/audio/transcriptions")).multipart(form.part("file", part)).timeout(std::time::Duration::from_secs(180));
+                let r = (if key.is_empty() { b } else { b.bearer_auth(key) }).send().await;
+                match r {
+                    Ok(resp) if !omit_verbose && resp.status().as_u16() == 400 => {
+                        let status = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        if body.contains("verbose_json") || body.contains("timestamp_granularities") || body.contains("response_format") {
+                            omit_verbose = true;
+                            continue;
+                        }
+                        let detail: String = body.chars().take(200).collect();
+                        return Err(anyhow!("识别服务出错（{status}）：{detail}"));
+                    }
+                    other => break other,
+                }
             }
-            // Only services seen to use it (OpenAI, Groq); others ignore it or reject extra text.
-            if !ctx.prompt.is_empty() && (base.contains("openai.com") || base.contains("groq.com")) { form = form.text("prompt", ctx.prompt.clone()); }
-            let b = client().post(format!("{base}/audio/transcriptions")).multipart(form.part("file", part)).timeout(std::time::Duration::from_secs(180));
-            (if key.is_empty() { b } else { b.bearer_auth(key) }).send().await
         };
         match res {
             Err(err) => { last = err.to_string(); }
@@ -91,6 +115,11 @@ async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, offset: f64, l
                 let body = r.text().await.unwrap_or_default();
                 if !status.is_success() {
                     let detail: String = body.chars().take(200).collect();
+                    // Volcengine 45000030: the key is real but this app was never granted the 极速版 ASR resource.
+                    // "Key 无效或没有权限" sent people looking for a typo in a key that worked everywhere else.
+                    if body.contains("45000030") || body.contains("requested resource not") {
+                        return Err(anyhow!("这个 Key 没有开通「录音文件识别（极速版）」。到火山引擎控制台给它开通该服务（volc.bigasr.auc_turbo），或改用本地 Qwen3-ASR"));
+                    }
                     if status.as_u16() == 401 || status.as_u16() == 403 { return Err(anyhow!("识别服务拒绝了请求：Key 无效或没有权限（{detail}）")); }
                     if status.is_client_error() && status.as_u16() != 429 { return Err(anyhow!("识别服务出错（{status}）：{detail}")); }
                     last = format!("{status} {detail}");
@@ -98,8 +127,11 @@ async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, offset: f64, l
                     let v: Value = serde_json::from_str(&body).map_err(|_| anyhow!("DeepSeek 返回了无法解析的结果"))?;
                     if let Some(err) = v.get("error") { return Err(anyhow!("DeepSeek 识别失败：{}", err["message"].as_str().unwrap_or(&err.to_string()))); }
                     let text = v["text"].as_str().unwrap_or("").trim().to_string();
-                    // Text only: spread over the piece, sentence by sentence.
-                    return Ok(if text.is_empty() { vec![] } else { crate::transcript::split_timed(&text, offset, offset + len) });
+                    if text.is_empty() { return Ok(vec![]); }
+                    return Ok(match samples_slice {
+                        Some(pcm) => crate::vad::align_sentences_to_audio(&text, offset, offset + len, pcm, RATE),
+                        None => crate::transcript::split_timed(&text, offset, offset + len),
+                    });
                 } else if cfg.protocol == "doubao" {
                     if code == "20000003" { return Ok(vec![]); }
                     if !code.is_empty() && code != "20000000" {
@@ -109,21 +141,51 @@ async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, offset: f64, l
                         let utts = v["result"]["utterances"].as_array().cloned().unwrap_or_default();
                         return Ok(utts.iter().filter_map(|u| {
                             let text = u["text"].as_str()?.trim().to_string();
-                            (!text.is_empty()).then(|| Segment { start: offset + u["start_time"].as_f64().unwrap_or(0.0) / 1000.0, end: offset + u["end_time"].as_f64().unwrap_or(0.0) / 1000.0, text })
+                            if text.is_empty() { return None; }
+                            let words: Vec<WordTiming> = u["words"].as_array().into_iter().flatten().filter_map(|w| {
+                                let wt = w["text"].as_str().unwrap_or("").trim().to_string();
+                                if wt.is_empty() { return None; }
+                                let ws = offset + w["start_time"].as_f64()? / 1000.0;
+                                let we = offset + w["end_time"].as_f64().unwrap_or(0.0) / 1000.0;
+                                Some(WordTiming { s: ws, e: we.max(ws + 0.02), w: wt })
+                            }).collect();
+                            Some(Segment { speaker: None,
+                                start: offset + u["start_time"].as_f64().unwrap_or(0.0) / 1000.0,
+                                end: offset + u["end_time"].as_f64().unwrap_or(0.0) / 1000.0,
+                                text,
+                                words: (!words.is_empty()).then_some(words),
+                            })
                         }).collect());
                     }
                 } else {
                     let v: Value = serde_json::from_str(&body).map_err(|_| anyhow!("识别服务返回了无法解析的结果"))?;
+                    let top_words: Vec<WordTiming> = v["words"].as_array().into_iter().flatten().filter_map(|w| {
+                        let wt = w["word"].as_str().or_else(|| w["text"].as_str())?.trim().to_string();
+                        if wt.is_empty() { return None; }
+                        let ws = offset + w["start"].as_f64()?;
+                        let we = offset + w["end"].as_f64().unwrap_or(ws);
+                        Some(WordTiming { s: ws, e: we.max(ws + 0.02), w: wt })
+                    }).collect();
                     let segs = v["segments"].as_array().cloned().unwrap_or_default();
                     if !segs.is_empty() {
                         return Ok(segs.iter().filter_map(|s| {
                             let text = s["text"].as_str()?.trim().to_string();
-                            let st = s["start"].as_f64().unwrap_or(0.0);
-                            (!text.is_empty()).then(|| Segment { start: offset + st, end: offset + s["end"].as_f64().unwrap_or(st).max(st), text })
+                            if text.is_empty() { return None; }
+                            let st = offset + s["start"].as_f64().unwrap_or(0.0);
+                            let en = offset + s["end"].as_f64().unwrap_or(st - offset).max(st - offset);
+                            let words: Vec<WordTiming> = top_words.iter()
+                                .filter(|w| w.e > st + 0.01 && w.s < en - 0.01)
+                                .cloned()
+                                .collect();
+                            Some(Segment { speaker: None, start: st, end: en, text, words: (!words.is_empty()).then_some(words) })
                         }).collect());
                     }
                     let text = v["text"].as_str().unwrap_or("").trim().to_string();
-                    return Ok(if text.is_empty() { vec![] } else { crate::transcript::split_timed(&text, offset, offset + len) });
+                    if text.is_empty() { return Ok(vec![]); }
+                    return Ok(match samples_slice {
+                        Some(pcm) => crate::vad::align_sentences_to_audio(&text, offset, offset + len, pcm, RATE),
+                        None => crate::transcript::split_timed(&text, offset, offset + len),
+                    });
                 }
             }
         }
@@ -132,33 +194,45 @@ async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, offset: f64, l
     Err(anyhow!("连接识别服务失败：{last}"))
 }
 
-/// Recognises 16 kHz mono samples in chunks, a few at a time, reporting progress 0–1.
-pub async fn transcribe(cfg: &CloudAsr, samples: Vec<f32>, language: &str, ctx: &crate::asr::AsrContext, cancel: Arc<AtomicBool>, on_progress: impl Fn(f64)) -> Result<Vec<Segment>> {
+/// Recognises 16 kHz mono samples in silence-aligned chunks, a few at a time, reporting progress 0–1
+/// and streaming finished chunks via `on_chunk`.
+pub async fn transcribe_stream(
+    cfg: &CloudAsr,
+    samples: Vec<f32>,
+    language: &str,
+    ctx: &crate::asr::AsrContext,
+    cancel: Arc<AtomicBool>,
+    on_progress: impl Fn(f64),
+    on_chunk: impl Fn(&[Segment]),
+) -> Result<Vec<Segment>> {
     // DeepSeek recognition uses the same key as DeepSeek for Q&A when it has none of its own.
     let key = crate::llm::get_key(&format!("asr.{}", cfg.id)).filter(|k| !k.is_empty())
         .or_else(|| (cfg.protocol == "deepseek").then(|| crate::llm::get_key("deepseek")).flatten()).unwrap_or_default();
     if cfg.needs_key.unwrap_or(true) && key.is_empty() { return Err(anyhow!("请先在设置里填写这个识别服务的 API Key")); }
-    let chunk = (cfg.chunk_secs.unwrap_or(if cfg.protocol == "doubao" { 300.0 } else { 20.0 }) * RATE as f64) as usize;
-    // Borrowed slices, not copies: a long episode's samples are already hundreds of MB.
-    let chunks: Vec<(usize, &[f32])> = samples.chunks(chunk.max(RATE as usize)).enumerate().collect();
+    let target_secs = cfg.chunk_secs.unwrap_or(if cfg.protocol == "doubao" { 300.0 } else { 20.0 }).max(4.0);
+    let max_secs = (target_secs * 1.35).min(if cfg.protocol == "deepseek" { 118.0 } else { 360.0 }).max(target_secs);
+    let chunks = crate::vad::split_audio_chunks(&samples, RATE, target_secs, max_secs);
     let total = chunks.len().max(1);
     let done = std::sync::atomic::AtomicUsize::new(0);
     let parallel = match cfg.protocol.as_str() { "doubao" => 2, "deepseek" => 4, _ => 4 };
     let slots = tokio::sync::Semaphore::new(parallel);
-    let parts: Vec<Vec<Segment>> = futures_util::future::try_join_all(chunks.into_iter().map(|(i, c)| {
-        let (key, cfg, cancel, done, on_progress, slots) = (key.clone(), cfg.clone(), cancel.clone(), &done, &on_progress, &slots);
+    let parts: Vec<Vec<Segment>> = futures_util::future::try_join_all(chunks.into_iter().map(|(offset, end_sec, s_idx, e_idx)| {
+        let (key, cfg, cancel, done, on_progress, on_chunk, slots) = (key.clone(), cfg.clone(), cancel.clone(), &done, &on_progress, &on_chunk, &slots);
         let (language, ctx) = (language.to_string(), ctx.clone());
+        let c = &samples[s_idx..e_idx];
         async move {
             let _slot = slots.acquire().await;
             if cancel.load(Ordering::Relaxed) { return Err(anyhow!("已取消")); }
-            let offset = (i * chunk) as f64 / RATE as f64;
-            let len = c.len() as f64 / RATE as f64;
+            let len = (end_sec - offset).max(0.05);
             // A cancel stops the request in flight too, instead of waiting out its timeout and retries.
             let watch = async { while !cancel.load(Ordering::Relaxed) { tokio::time::sleep(std::time::Duration::from_millis(300)).await; } };
             let r = tokio::select! {
-                r = recognize_chunk(&cfg, &key, wav_bytes(c, RATE), offset, len, &language, &ctx) => r,
+                r = recognize_chunk(&cfg, &key, wav_bytes(c, RATE), Some(c), offset, len, &language, &ctx) => r,
                 _ = watch => Err(anyhow!("已取消")),
             };
+            if let Ok(ref segs) = r {
+                if !segs.is_empty() { on_chunk(segs); }
+            }
             let n = done.fetch_add(1, Ordering::Relaxed) + 1;
             on_progress(n as f64 / total as f64);
             r
@@ -166,6 +240,11 @@ pub async fn transcribe(cfg: &CloudAsr, samples: Vec<f32>, language: &str, ctx: 
     // The first error (a wrong key, say) stops the rest instead of sending every remaining chunk.
     })).await?;
     Ok(parts.into_iter().flatten().collect())
+}
+
+/// Recognises 16 kHz mono samples in silence-aligned chunks, a few at a time, reporting progress 0–1.
+pub async fn transcribe(cfg: &CloudAsr, samples: Vec<f32>, language: &str, ctx: &crate::asr::AsrContext, cancel: Arc<AtomicBool>, on_progress: impl Fn(f64)) -> Result<Vec<Segment>> {
+    transcribe_stream(cfg, samples, language, ctx, cancel, on_progress, |_| {}).await
 }
 
 // ---- Doubao TTS (seed-tts-2.0) ------------------------------------------------------------------
@@ -260,7 +339,7 @@ mod asr_request_tests {
             model: if provider == "siliconflow" { "Qwen/Qwen3-ASR-1.7B" } else { "whisper-1" }.to_string(),
             chunk_secs: None, needs_key: Some(false),
         };
-        let result = recognize_chunk(&cfg, "", wav_bytes(&[0.0; 160], RATE), 5.0, 2.0, "en", &crate::asr::AsrContext::default()).await;
+        let result = recognize_chunk(&cfg, "", wav_bytes(&[0.0; 160], RATE), None, 5.0, 2.0, "en", &crate::asr::AsrContext::default()).await;
         let body = rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap();
         worker.join().unwrap();
         (result, body)

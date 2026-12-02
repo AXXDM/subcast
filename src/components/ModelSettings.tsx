@@ -41,14 +41,14 @@ export function ModelSettings({ ProviderEditor }: { ProviderEditor: (props: { p:
 
   const used = (id: string) => {
     const isChat = settings.chatProvider === id;
+    const isGuide = (settings.guideProvider || settings.chatProvider) === id;
     const isTrans = settings.translateProvider === id && settings.translateMode !== "google";
-    if (isChat && isTrans) return t("默认");
-    if (isChat) return t("问答");
-    if (isTrans) return t("翻译");
-    return "";
+    if (isChat && isGuide && isTrans) return t("默认");
+    const tags = [isChat && t("问答"), settings.guideProvider && isGuide && t("导读"), isTrans && t("翻译")].filter(Boolean) as string[];
+    return tags.join("·");
   };
   const ready = (p: Provider) => !p.needsKey || keys[p.id];
-  const inUse = (id: string) => settings.chatProvider === id || settings.translateProvider === id;
+  const inUse = (id: string) => settings.chatProvider === id || settings.guideProvider === id || settings.translateProvider === id;
   // Up front: what's in use, then what has a key, then the recommended ones; three at most (plus the open one).
   const rank = (p: Provider) => (inUse(p.id) ? 0 : p.needsKey && keys[p.id] ? 1 : RECOMMENDED.includes(p.id) ? 2 + RECOMMENDED.indexOf(p.id) : 9);
   const ranked = apiProviders.filter((p) => p.id !== "custom" && rank(p) < 9).sort((a, b) => rank(a) - rank(b));
@@ -62,11 +62,24 @@ export function ModelSettings({ ProviderEditor }: { ProviderEditor: (props: { p:
   const p = settings.providers[editing];
   const agent = agentOf(p);
   // Lazy: the address and model fields call this on every keystroke.
-  const update = (np: Provider) => void saveSettings({ providers: { ...settings.providers, [np.id]: np }, ...(np.id === settings.chatProvider && np.model !== p?.model ? { chatModel: "" } : {}) }, true);
+  const update = (np: Provider) => void saveSettings({
+    providers: { ...settings.providers, [np.id]: np },
+    ...(np.id === settings.chatProvider && np.model !== p?.model ? { chatModel: "" } : {}),
+    ...(np.id === settings.guideProvider && np.model !== p?.model ? { guideModel: "" } : {}),
+    ...(np.id === settings.translateProvider && np.model !== p?.model ? { translateModel: "" } : {}),
+  }, true);
   const nameOf = (id: string) => { const x = settings.providers[id]; return x ? tr(x.name) : ""; };
+  const labelWithModel = (pid: string, override?: string) => {
+    const base = nameOf(pid) || t("没有设置");
+    const m = override || settings.providers[pid]?.model;
+    return m ? `${base} (${m.split("/").pop()})` : base;
+  };
   const google = settings.translateMode === "google";
-  const translateName = google ? t("谷歌翻译（免费）") : nameOf(settings.translateProvider) || t("没有设置");
-  const split = google || settings.chatProvider !== settings.translateProvider;
+  const guideProviderId = settings.guideProvider || settings.chatProvider;
+  const split = google
+    || settings.chatProvider !== settings.translateProvider
+    || Boolean(settings.guideProvider || settings.guideModel || settings.translateModel);
+  const translateName = google ? t("谷歌翻译（免费）") : (split ? labelWithModel(settings.translateProvider, settings.translateModel) : nameOf(settings.translateProvider) || t("没有设置"));
   const [advanced, setAdvanced] = useState(split);
   // Every model the listener can actually pick: detected agents plus API services that are ready.
   const choices = [
@@ -74,13 +87,21 @@ export function ModelSettings({ ProviderEditor }: { ProviderEditor: (props: { p:
     ...apiProviders.filter(ready).map((x) => ({ id: x.id, name: tr(x.name) })),
   ];
   const withCurrent = (id: string) => (choices.some((c) => c.id === id) || !settings.providers[id] ? choices : [...choices, { id, name: nameOf(id) }]);
+  const modelOptions = (providerId: string, selectedModel?: string) => {
+    const prov = settings.providers[providerId];
+    if (!prov) return [];
+    return [...new Set([prov.model, selectedModel ?? "", ...(prov.models ?? [])])].filter(Boolean);
+  };
+  const chatModels = modelOptions(settings.chatProvider, settings.chatModel);
+  const guideModels = modelOptions(guideProviderId, settings.guideModel);
+  const translateModels = google ? [] : modelOptions(settings.translateProvider, settings.translateModel);
 
   return (
     <div className="ms">
       <div className="ms-uses">
         <div className="ms-use">
           {split
-            ? <b>{t("问答：{a} · 字幕翻译：{b}", { a: nameOf(settings.chatProvider) || t("没有设置"), b: translateName })}</b>
+            ? <b>{t("问答：{a} · 字幕翻译：{b}", { a: labelWithModel(settings.chatProvider, settings.chatModel), b: translateName })}</b>
             : <b>{t("当前：{name}", { name: nameOf(settings.chatProvider) || t("没有设置") })}<span className="muted small"> · {t("管问答、导读和翻译")}</span></b>}
         </div>
         {settings.autoPicked && settings.chatProvider === settings.autoPicked && !settings.modelChosen && (
@@ -151,17 +172,47 @@ export function ModelSettings({ ProviderEditor }: { ProviderEditor: (props: { p:
       {advanced && (
         <div className="setup-block ms-adv-body">
           <div className="reading-row">
-            <span>{t("问答和导读")}</span>
-            <select value={settings.chatProvider} onChange={(e) => void saveSettings({ chatProvider: e.target.value, chatModel: "", modelChosen: true })}>
-              {withCurrent(settings.chatProvider).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-            </select>
+            <span>{t("问答")}</span>
+            <div className="ms-task-ctrls">
+              <select aria-label={t("问答服务商")} value={settings.chatProvider} onChange={(e) => void saveSettings({ chatProvider: e.target.value, chatModel: "", modelChosen: true })}>
+                {withCurrent(settings.chatProvider).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+              {chatModels.length > 0 && (
+                <select aria-label={t("问答模型")} value={settings.chatModel || settings.providers[settings.chatProvider]?.model || ""} onChange={(e) => void saveSettings({ chatModel: e.target.value === settings.providers[settings.chatProvider]?.model ? "" : e.target.value, modelChosen: true })}>
+                  {chatModels.map((m) => <option key={m} value={m}>{m}</option>)}
+                </select>
+              )}
+            </div>
+          </div>
+          <div className="reading-row">
+            <span>{t("导读")}</span>
+            <div className="ms-task-ctrls">
+              <select aria-label={t("导读服务商")} value={settings.guideProvider ?? ""} onChange={(e) => void saveSettings({ guideProvider: e.target.value, guideModel: "", modelChosen: true })}>
+                <option value="">{t("跟随问答")}</option>
+                {withCurrent(guideProviderId).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+              {guideModels.length > 0 && (
+                <select aria-label={t("导读模型")} value={settings.guideModel ?? ""} onChange={(e) => void saveSettings({ guideModel: e.target.value, modelChosen: true })}>
+                  <option value="">{settings.guideProvider ? (settings.providers[guideProviderId]?.model || t("默认模型")) : t("跟随问答")}</option>
+                  {guideModels.map((m) => <option key={m} value={m}>{m}</option>)}
+                </select>
+              )}
+            </div>
           </div>
           <div className="reading-row">
             <span>{t("字幕翻译")}</span>
-            <select value={google ? "google" : settings.translateProvider} onChange={(e) => void saveSettings(e.target.value === "google" ? { translateMode: "google" } : { translateMode: "auto", translateProvider: e.target.value, modelChosen: true })}>
-              <option value="google">{t("谷歌翻译（免费）")}</option>
-              {withCurrent(settings.translateProvider).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-            </select>
+            <div className="ms-task-ctrls">
+              <select aria-label={t("字幕翻译服务商")} value={google ? "google" : settings.translateProvider} onChange={(e) => void saveSettings(e.target.value === "google" ? { translateMode: "google" } : { translateMode: "auto", translateProvider: e.target.value, translateModel: "", modelChosen: true })}>
+                <option value="google">{t("谷歌翻译（免费）")}</option>
+                {withCurrent(settings.translateProvider).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+              {!google && translateModels.length > 0 && (
+                <select aria-label={t("字幕翻译模型")} value={settings.translateModel ?? ""} onChange={(e) => void saveSettings({ translateModel: e.target.value, modelChosen: true })}>
+                  <option value="">{settings.providers[settings.translateProvider]?.model || t("默认模型")}</option>
+                  {translateModels.map((m) => <option key={m} value={m}>{m}</option>)}
+                </select>
+              )}
+            </div>
           </div>
           {!google && (
             <>
@@ -172,6 +223,11 @@ export function ModelSettings({ ProviderEditor }: { ProviderEditor: (props: { p:
               <p className="muted small">{settings.translateQuality === "best" ? t("翻完再通读润色一遍，更准，时间和费用约多一倍。") : t("一遍翻完，最快。")}</p>
             </>
           )}
+          <div className="reading-row">
+            <span>{t("思考模式")}</span>
+            <Seg value={settings.thinkingMode ?? "auto"} options={[["auto", t("自动")], ["off", t("关闭")], ["high", t("深度")]]} onChange={(m) => void saveSettings({ thinkingMode: m })} />
+          </div>
+          <p className="muted small">{t("对支持推理的 DeepSeek / Claude / OpenAI / Gemini 模型生效：导读、金句和跨播客研究可按需调节思考深度。")}</p>
         </div>
       )}
     </div>

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-share-polished"
+description = "Enables the share_polished command without any pre-configured scope."
+commands.allow = ["share_polished"]
+
+[[permission]]
+identifier = "deny-share-polished"
+description = "Denies the share_polished command without any pre-configured scope."
+commands.deny = ["share_polished"]

@@ -20,11 +20,13 @@ export interface HighlightClip {
   end: number;
   score: number;
   tags: string[];
+  /** Preserve the exact timeline timestamps instead of snapping to whole sentences. */
+  exact?: boolean;
   /** A montage: several stretches cut together in this order (start/end above span them all). */
   parts?: ClipPart[];
 }
 
-export interface ClipPart { startIdx: number; endIdx: number; start: number; end: number }
+export interface ClipPart { startIdx: number; endIdx: number; start: number; end: number; exact?: boolean }
 
 /** Several highlights as one montage, in time order, led by the best one's title and cover lines. */
 export function montageClip(clips: HighlightClip[]): HighlightClip {
@@ -143,6 +145,68 @@ export function rangeFromClock(
   while (endIdx + 1 < segments.length && segments[endIdx + 1].start < targetEnd) endIdx++;
   const snapped = snapClipBounds(segments, startIdx, endIdx);
   return { startIdx: snapped.startIdx, endIdx: snapped.endIdx };
+}
+
+/** Maps exact `[startSec, endSec]` clock bounds to the overlapping segment index span without moving the bounds. */
+export function segmentSpanForClock(segments: Segment[], startSec: number, endSec: number): { startIdx: number; endIdx: number } {
+  if (!segments.length) return { startIdx: 0, endIdx: -1 };
+  let startIdx = -1;
+  let endIdx = -1;
+  for (let i = 0; i < segments.length; i++) {
+    if (segments[i].end > startSec + 0.05 && segments[i].start < endSec - 0.05) {
+      if (startIdx < 0) startIdx = i;
+      endIdx = i;
+    }
+  }
+  if (startIdx < 0) return { startIdx: 0, endIdx: -1 };
+  return { startIdx, endIdx };
+}
+
+/** Builds a HighlightClip (single stretch or montage) with exact timeline clock bounds. */
+export function createTimelineClip(
+  segments: Segment[],
+  zh: (string | null | undefined)[] | undefined,
+  ranges: { start: number; end: number }[],
+  ep: Pick<Episode, "title" | "showTitle" | "link" | "videoId">,
+): HighlightClip {
+  const cleanRanges = ranges.length ? ranges : [{ start: 0, end: 30 }];
+  const parts: ClipPart[] = cleanRanges.map((r) => {
+    const start = Math.max(0, r.start);
+    const end = Math.max(start + 0.5, r.end);
+    const span = segmentSpanForClock(segments, start, end);
+    return { startIdx: span.startIdx, endIdx: span.endIdx, start, end, exact: true };
+  });
+  const first = parts[0];
+  const last = parts[parts.length - 1];
+  const hasLines = parts.some((p) => p.endIdx >= p.startIdx);
+  const firstLineIdx = parts.find((p) => p.endIdx >= p.startIdx)?.startIdx ?? 0;
+  const snippet = hasLines
+    ? (zh?.[firstLineIdx]?.trim() || segments[firstLineIdx]?.text || ep.title).replace(/\s+/g, " ").trim()
+    : ep.title.replace(/\s+/g, " ").trim();
+  const title = snippet.slice(0, 26);
+  const body = parts
+    .flatMap((p) => (p.endIdx >= p.startIdx ? segments.slice(p.startIdx, p.endIdx + 1).map((s, k) => zh?.[p.startIdx + k]?.trim() || s.text.trim()) : []))
+    .filter(Boolean)
+    .slice(0, 3)
+    .join(" ");
+  const link = ep.videoId ? `https://www.youtube.com/watch?v=${ep.videoId}&t=${Math.floor(first.start)}s` : ep.link;
+  const shareCopy = [`「${title}」`, body.slice(0, 140), ep.showTitle ? `— ${ep.showTitle}` : "", link || ""]
+    .filter(Boolean)
+    .join("\n");
+  return {
+    id: parts.length > 1 ? `tl-montage-${Math.round(first.start)}-${parts.length}` : `tl-${Math.round(first.start)}-${Math.round(last.end)}`,
+    title,
+    reason: t("手动选取片段"),
+    shareCopy,
+    startIdx: first.startIdx,
+    endIdx: last.endIdx,
+    start: first.start,
+    end: last.end,
+    score: 90,
+    tags: [],
+    exact: true,
+    parts: parts.length > 1 ? parts : undefined,
+  };
 }
 
 /** Builds a HighlightClip from a manual segment selection or AI timestamp citation. */
@@ -349,8 +413,9 @@ export async function extractHighlights(opts: {
   provider: Provider;
   intent?: string;
   signal?: AbortSignal;
+  onProgress?: (clips: HighlightClip[]) => void;
 }): Promise<HighlightBundle> {
-  const { ep, segments, zh, provider, intent, signal } = opts;
+  const { ep, segments, zh, provider, intent, signal, onProgress } = opts;
   const totalSec = segments[segments.length - 1]?.end ?? ep.duration ?? 0;
   const profile = durationProfile(totalSec);
   const isLocal = provider.group === "local" || provider.protocol === "cli";
@@ -411,8 +476,11 @@ export async function extractHighlights(opts: {
         tags,
       });
     }
+    if (onProgress && candidates.length && !signal?.aborted) {
+      onProgress(deduplicateHighlights(candidates, profile.countHi));
+    }
   };
-  // A few windows at a time: long episodes finish in about the time of one or two requests.
+  // Stream windows in parallel: cloud models run 6-way so long episodes populate progressively within seconds.
   const errors: unknown[] = [];
   let next = 0;
   const worker = async () => {
@@ -422,7 +490,7 @@ export async function extractHighlights(opts: {
       catch (e) { if (signal?.aborted) throw e; errors.push(e); }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(isLocal ? 1 : 3, windows.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(isLocal ? 1 : 6, windows.length) }, worker));
   if (!candidates.length && errors.length) throw errors[0];
 
   const clips = deduplicateHighlights(candidates, profile.countHi);
@@ -491,7 +559,9 @@ export async function runHighlights(
   if (useHighlights.getState().loading[ep.id]) return null;
   const settings = useStore.getState().settings;
   const provider = providerFor(settings, "chat");
+  const prevBundle = useHighlights.getState().bundles[ep.id] ?? null;
   useHighlights.setState((s) => ({
+    bundles: { ...s.bundles, [ep.id]: null },
     loading: { ...s.loading, [ep.id]: true },
     error: { ...s.error, [ep.id]: null },
     needsSetup: { ...s.needsSetup, [ep.id]: false },
@@ -499,6 +569,7 @@ export async function runHighlights(
 
   const ctl = new AbortController();
   aborts.set(ep.id, ctl);
+  const modelLabel = `${provider?.name ?? ""} · ${provider?.model ?? ""}`;
   try {
     if (!segments.length) throw new Error(t("需要先有字幕才能提取高光"));
     const ready = await llmReady("chat");
@@ -506,15 +577,40 @@ export async function runHighlights(
       const err = Object.assign(new Error(t("请先在设置里连接 AI 模型")), { setup: true });
       throw err;
     }
-    const bundle = await extractHighlights({ ep, segments, zh, provider, intent, signal: ctl.signal });
+    const bundle = await extractHighlights({
+      ep,
+      segments,
+      zh,
+      provider,
+      intent,
+      signal: ctl.signal,
+      onProgress: (clips) => {
+        useHighlights.setState((s) => ({
+          bundles: {
+            ...s.bundles,
+            [ep.id]: {
+              clips,
+              intent: intent?.trim() || undefined,
+              model: modelLabel,
+              createdAt: Date.now(),
+            },
+          },
+        }));
+      },
+    });
     useHighlights.setState((s) => ({ bundles: { ...s.bundles, [ep.id]: bundle } }));
     return bundle;
   } catch (e) {
     if (!ctl.signal.aborted) {
       const setup = Boolean((e as { setup?: boolean })?.setup) || /设置|API Key|模型/.test(String((e as Error)?.message ?? e));
       useHighlights.setState((s) => ({
+        bundles: s.bundles[ep.id]?.clips.length ? s.bundles : { ...s.bundles, [ep.id]: prevBundle },
         error: { ...s.error, [ep.id]: errorText(e) },
         needsSetup: { ...s.needsSetup, [ep.id]: setup },
+      }));
+    } else {
+      useHighlights.setState((s) => ({
+        bundles: s.bundles[ep.id]?.clips.length ? s.bundles : { ...s.bundles, [ep.id]: prevBundle },
       }));
     }
     return null;

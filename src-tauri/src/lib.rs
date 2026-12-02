@@ -1,10 +1,13 @@
 mod appupdate;
 #[cfg_attr(debug_assertions, allow(dead_code))] // interface updates are release-only
 mod ota;
+#[cfg_attr(debug_assertions, allow(dead_code))]
+mod uiserver;
 mod ytlogin;
 mod clipath;
 mod guard;
 mod panic_log;
+mod getnote;
 
 pub use subcast_core::net;
 use serde::Serialize;
@@ -13,15 +16,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use subcast_core::{
     agents, align, anki, asr, cloud, db, fastclip, feeds, import, llm, local_tts, offline, ops,
-    qiaomu, shadow, speech, videoclip, CoreCtx, Episode, ProgressEvent, ProgressSink, Show,
+    qiaomu, shadow, speech, sync, videoclip, CoreCtx, Episode, ProgressEvent, ProgressSink, Show,
     Transcript,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
-
-#[cfg_attr(debug_assertions, allow(dead_code))]
-const LOCAL_PORT: u16 = 14327;
-#[cfg_attr(debug_assertions, allow(dead_code))]
-const UI_PORTS: u16 = 20;
 
 pub struct AppState {
     ctx: Arc<CoreCtx>,
@@ -62,8 +60,8 @@ impl ProgressSink for TauriSink {
             ProgressEvent::LocalTtsDownload { id, received, total } => {
                 let _ = self.0.emit("local-tts-download", json!({ "id": id, "received": received, "total": total }));
             }
-            ProgressEvent::Align { episode_id, progress } => {
-                let _ = self.0.emit("align", json!({ "episodeId": episode_id, "progress": progress }));
+            ProgressEvent::Align { episode_id, progress, stage, map } => {
+                let _ = self.0.emit("align", json!({ "episodeId": episode_id, "progress": progress, "stage": stage, "map": map }));
             }
             ProgressEvent::VideoClip { job_id, stage, progress, message } => {
                 let _ = self.0.emit(
@@ -98,9 +96,21 @@ async fn youtube_channel_feed(state: State<'_, AppState>, video_id: String) -> R
 }
 
 #[tauri::command]
-async fn add_subscription(state: State<'_, AppState>, input: String) -> Res<ops::Added> {
+async fn add_subscription(
+    state: State<'_, AppState>,
+    input: String,
+    html_url: Option<String>,
+    title: Option<String>,
+) -> Res<ops::Added> {
     guard::guarded(async move {
-        ops::add_subscription(&state.ctx, &input).await.map_err(e)
+        ops::add_subscription_with_fallback(
+            &state.ctx,
+            &input,
+            html_url.as_deref(),
+            title.as_deref(),
+        )
+        .await
+        .map_err(e)
     }).await
 }
 
@@ -120,6 +130,13 @@ async fn preview_show(state: State<'_, AppState>, input: String) -> Res<ops::Pre
 async fn refresh_show(state: State<'_, AppState>, id: String) -> Res<Show> {
     guard::guarded(async move {
         ops::refresh_show(&state.ctx, &id).await.map_err(e)
+    }).await
+}
+
+#[tauri::command]
+async fn load_more_episodes(state: State<'_, AppState>, show_id: String, count: Option<usize>) -> Res<ops::LoadMoreResult> {
+    guard::guarded(async move {
+        ops::load_more_episodes(&state.ctx, &show_id, count.unwrap_or(50)).await.map_err(e)
     }).await
 }
 
@@ -163,18 +180,55 @@ fn remove_show(state: State<'_, AppState>, id: String, keep_episode_id: Option<S
 }
 
 #[tauri::command(async)]
+fn remove_episode(state: State<'_, AppState>, id: String) -> Res<bool> {
+    db::delete_episode(&state.ctx.db.lock(), &id).map_err(e)
+}
+
+#[tauri::command(async)]
 fn set_progress(state: State<'_, AppState>, id: String, seconds: f64) -> Res<()> {
     db::set_progress(&state.ctx.db.lock(), &id, seconds).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_watched(state: State<'_, AppState>, id: String, watched: Option<String>) -> Res<()> {
     db::set_watched(&state.ctx.db.lock(), &id, watched.as_deref()).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn mark_show_watched(state: State<'_, AppState>, show_id: String) -> Res<usize> {
     db::mark_show_watched(&state.ctx.db.lock(), &show_id).map_err(e)
+}
+
+#[tauri::command(async)]
+fn mark_show_seen(state: State<'_, AppState>, show_id: String) -> Res<()> {
+    db::mark_show_seen(&state.ctx.db.lock(), &show_id).map_err(e)
+}
+
+#[tauri::command(async)]
+fn library_stats(state: State<'_, AppState>) -> Res<ops::LibraryStats> {
+    ops::library_stats(&state.ctx.db.lock()).map_err(e)
+}
+
+#[tauri::command(async)]
+fn search_library(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+    show_ids: Option<Vec<String>>,
+    since_ms: Option<i64>,
+    mode: Option<String>,
+    extra_terms: Option<Vec<String>>,
+) -> Res<Vec<ops::LibraryHit>> {
+    ops::search_library(
+        &state.ctx.db.lock(),
+        &query,
+        limit.unwrap_or(16),
+        show_ids.as_deref(),
+        since_ms,
+        mode.as_deref(),
+        extra_terms.as_deref(),
+    )
+    .map_err(e)
 }
 
 #[tauri::command]
@@ -199,16 +253,51 @@ async fn youtube_tracks(state: State<'_, AppState>, episode_id: String) -> Res<V
 }
 
 #[tauri::command]
-async fn use_youtube_track(state: State<'_, AppState>, episode_id: String, language: String, auto: bool) -> Res<Transcript> {
+async fn use_youtube_track(
+    state: State<'_, AppState>,
+    episode_id: String,
+    language: String,
+    auto: bool,
+    lang: Option<String>,
+) -> Res<Transcript> {
     guard::guarded(async move {
-        ops::use_youtube_track(&state.ctx, &episode_id, &language, auto).await.map_err(e)
+        ops::use_youtube_track(&state.ctx, &episode_id, &language, auto, lang.as_deref()).await.map_err(e)
     }).await
 }
 
 #[tauri::command]
-async fn fetch_official_transcript(state: State<'_, AppState>, episode_id: String) -> Res<Option<Transcript>> {
+async fn fetch_official_transcript(state: State<'_, AppState>, episode_id: String, lang: Option<String>) -> Res<Option<Transcript>> {
     guard::guarded(async move {
-        ops::fetch_official_transcript(&state.ctx, &episode_id).await.map_err(e)
+        ops::fetch_official_transcript(&state.ctx, &episode_id, lang.as_deref()).await.map_err(e)
+    }).await
+}
+
+/// Get笔记 transcribes the episode's link on its servers; the verbatim text comes back as segments.
+#[tauri::command]
+async fn getnote_transcribe(state: State<'_, AppState>, episode_id: String, force: bool) -> Res<Transcript> {
+    guard::guarded(async move {
+        let (link, title, have, remembered) = {
+            let conn = state.ctx.db.lock();
+            let ep = db::get_episode(&conn, &episode_id).map_err(e)?.ok_or("这一集不在库里")?;
+            let have: Option<String> = conn
+                .query_row("SELECT source FROM transcripts WHERE episode_id=?1", [&episode_id], |r| r.get(0))
+                .ok();
+            (ep.link.unwrap_or_default(), ep.title, have, db::get_blob(&conn, &episode_id, "getnote-note").map_err(e)?)
+        };
+        if let Some(source) = have {
+            if !force {
+                return Err(format!("这一集已有字幕（{source}），不需要再用 Get笔记 转写"));
+            }
+        }
+        if !link.starts_with("http") {
+            return Err("这一集没有可公开访问的链接，Get笔记 无从转写".into());
+        }
+        let (note, segments) = getnote::transcribe(&link, &title, &episode_id, remembered).await?;
+        let transcript = Transcript { episode_id: episode_id.clone(), source: "getnote".into(), language: "zh".into(), segments };
+        let conn = state.ctx.db.lock();
+        db::save_transcript(&conn, &transcript).map_err(e)?;
+        db::set_blob(&conn, &episode_id, "getnote-note", &note).map_err(e)?;
+        Ok(transcript)
     }).await
 }
 
@@ -219,9 +308,16 @@ async fn qiaomu_detail(state: State<'_, AppState>, episode_id: String) -> Res<qi
     }).await
 }
 
+#[tauri::command]
+async fn official_transcript_doc(state: State<'_, AppState>, episode_id: String) -> Res<Option<String>> {
+    guard::guarded(async move {
+        ops::official_transcript_doc(&state.ctx, &episode_id).await.map_err(e)
+    }).await
+}
+
 // ---- media, clips & export -------------------------------------------------------------------------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_image(name: String, base64: String) -> Res<String> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
@@ -256,9 +352,48 @@ async fn export_anki(path: String, deck: String, model: String, notes: Vec<anki:
     }).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_text(path: String, text: String) -> Res<()> {
     std::fs::write(path, text).map_err(e)
+}
+
+/// Writes an AI note into the listener's own Markdown library (Obsidian, Logseq, any folder).
+/// Never overwrites: a second note with the same name gets " 2", " 3"… and the saved path is returned.
+#[tauri::command]
+fn save_to_library(folder: String, name: String, markdown: String) -> Res<String> {
+    let dir = std::path::PathBuf::from(folder.trim());
+    if folder.trim().is_empty() {
+        return Err("还没有选择资料库文件夹".into());
+    }
+    if !dir.is_absolute() {
+        return Err("资料库文件夹要是一个绝对路径".into());
+    }
+    std::fs::create_dir_all(&dir).map_err(e)?;
+    let path = write_library_note(&dir, &name, &markdown).map_err(e)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// `<folder>/<name>.md`, or `<name> 2.md` when that exists — a second save never replaces the first.
+fn write_library_note(dir: &std::path::Path, name: &str, markdown: &str) -> std::io::Result<std::path::PathBuf> {
+    let stem: String = name
+        .chars()
+        .filter(|c| !"/\\:*?\"<>|".contains(*c))
+        .collect::<String>()
+        .trim()
+        .trim_end_matches(".md")
+        .chars()
+        .take(80)
+        .collect();
+    let stem = if stem.trim().is_empty() { "SubCast 笔记".to_string() } else { stem };
+    let mut path = dir.join(format!("{stem}.md"));
+    for n in 2..1000 {
+        if !path.exists() {
+            break;
+        }
+        path = dir.join(format!("{stem} {n}.md"));
+    }
+    std::fs::write(&path, markdown)?;
+    Ok(path)
 }
 
 #[tauri::command(async)]
@@ -268,17 +403,31 @@ fn video_clip_env(state: State<'_, AppState>) -> videoclip::FfmpegStatus {
 
 #[tauri::command]
 fn video_clip_warm(state: State<'_, AppState>, video_id: String, ranges: Option<Vec<(f64, f64)>>) {
-    let data = state.ctx.data.clone();
+    let ctx = state.ctx.clone();
     tauri::async_runtime::spawn(async move {
+        let data = ctx.data.clone();
         let d2 = data.clone();
         let never = Arc::new(AtomicBool::new(false));
+        let local = ops::find_local_video_for(&ctx, &video_id);
         let (warmed, ff) = tokio::join!(fastclip::warm(&data, &video_id), videoclip::ensure_ffmpeg(&d2, &never, |_, _| {}));
-        if warmed.is_ok() && ff.is_ok() {
+        if (warmed.is_ok() || local.is_some()) && ff.is_ok() {
             for (a, b) in ranges.unwrap_or_default().into_iter().take(3) {
-                let _ = videoclip::prepare_segment(&data, &video_id, a, b, never.clone(), |_, _, _| {}).await;
+                let _ = videoclip::prepare_segment(&data, &video_id, a, b, local.as_deref(), never.clone(), |_, _, _| {}).await;
             }
         }
     });
+}
+
+#[tauri::command]
+async fn video_clip_analyze(
+    state: State<'_, AppState>,
+    path: String,
+    lead: f64,
+    duration: f64,
+) -> Res<videoclip::ClipAnalysis> {
+    guard::guarded(async move {
+        ops::video_clip_analyze(&state.ctx, &path, lead, duration).await.map_err(e)
+    }).await
 }
 
 #[tauri::command]
@@ -290,10 +439,11 @@ async fn video_clip_prepare(
     start: f64,
     end: f64,
     ranges: Option<Vec<(f64, f64)>>,
+    transition: Option<String>,
 ) -> Res<videoclip::PreparedClip> {
     guard::guarded(async move {
         let sink = TauriSink(app);
-        ops::video_clip_prepare(&state.ctx, &job_id, &video_id, start, end, ranges, &sink)
+        ops::video_clip_prepare(&state.ctx, &job_id, &video_id, start, end, ranges, transition.as_deref(), &sink)
             .await
             .map_err(e)
     }).await
@@ -310,6 +460,41 @@ async fn video_clip_render(
         let sink = TauriSink(app);
         ops::video_clip_render(&state.ctx, &job_id, req, &sink).await.map_err(e)
     }).await
+}
+
+#[tauri::command]
+async fn retranscribe_clip(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job_id: String,
+    media_path: String,
+    start_offset: f64,
+    duration: f64,
+    base_time: f64,
+    model: String,
+    language: String,
+    episode_id: Option<String>,
+    cloud: Option<cloud::CloudAsr>,
+) -> Res<Vec<subcast_core::Segment>> {
+    guard::guarded(async move {
+        let sink = TauriSink(app);
+        ops::retranscribe_clip(
+            &state.ctx,
+            &job_id,
+            &media_path,
+            start_offset,
+            duration,
+            base_time,
+            &model,
+            &language,
+            episode_id.as_deref(),
+            cloud,
+            &sink,
+        )
+        .await
+        .map_err(e)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -374,19 +559,6 @@ fn clear_tts_cache(state: State<'_, AppState>) -> Res<()> {
 
 // ---- localhost UI server & hot updates -------------------------------------------------------------
 
-fn bind_ui_port(preferred: u16) -> Option<(u16, Vec<std::net::TcpListener>)> {
-    use std::net::TcpListener;
-    for port in preferred..preferred.saturating_add(UI_PORTS) {
-        let Ok(v4) = TcpListener::bind(("127.0.0.1", port)) else { continue };
-        match TcpListener::bind(("::1", port)) {
-            Ok(v6) => return Some((port, vec![v4, v6])),
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
-            Err(_) => return Some((port, vec![v4])),
-        }
-    }
-    None
-}
-
 /// The proxy set in SubCast, for the windows' web views too. Without it YouTube's embedded player (and the
 /// sign-in page) only follow the system proxy, so a proxy set in SubCast alone left the player unable to load.
 /// Every window gets the same one (WebView2 refuses a second window with other browser arguments). Taken at
@@ -403,7 +575,14 @@ static WEBVIEW_PROXY: std::sync::OnceLock<Option<tauri::Url>> = std::sync::OnceL
 fn parse_webview_proxy(raw: &str) -> Result<tauri::Url, &'static str> {
     let raw = raw.trim();
     if raw.is_empty() { return Err("none"); }
-    let url: tauri::Url = (if raw.contains("://") { raw.to_string() } else { format!("http://{raw}") }).parse().map_err(|_| "unsupported-proxy")?;
+    let normalized = if let Some(rest) = raw.strip_prefix("socks5h://") {
+        format!("socks5://{rest}")
+    } else if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("http://{raw}")
+    };
+    let url: tauri::Url = normalized.parse().map_err(|_| "unsupported-proxy")?;
     if !matches!(url.scheme(), "http" | "socks5") || url.host().is_none() || url.port().is_none() { return Err("unsupported-proxy"); }
     #[cfg(target_os = "macos")]
     if macos_major() < 14 { return Err("unsupported-os"); }
@@ -442,49 +621,6 @@ fn macos_major() -> u32 {
         .unwrap_or(0)
 }
 
-/// Serves the interface on http://localhost (YouTube's embedded player refuses tauri://). A local debug build
-/// (`scripts/dev-app.sh`) does it too, so the embed can be tried before a release; it starts 10 ports up, to leave
-/// the installed app its usual port (and with it its page storage), and never uses interface updates.
-fn serve_ui(app: &AppHandle, active: ota::Active) -> u16 {
-    let first = if cfg!(debug_assertions) { LOCAL_PORT + 10 } else { LOCAL_PORT };
-    let Some((port, listeners)) = bind_ui_port(first) else {
-        eprintln!("SubCast: no free port for the interface near {LOCAL_PORT}");
-        return LOCAL_PORT;
-    };
-    if port != LOCAL_PORT {
-        eprintln!("SubCast: port {LOCAL_PORT} is taken by another program; using {port}");
-    }
-    for listener in listeners {
-        let Ok(server) = tiny_http::Server::from_listener(listener, None) else { continue };
-        let (resolver, active) = (app.asset_resolver(), active.clone());
-        std::thread::spawn(move || {
-            for req in server.incoming_requests() {
-                let path = req.url().split(['?', '#']).next().unwrap_or("/").to_string();
-                let found = match ota::read(&active, &path) {
-                    Some(file) => file.map(|(bytes, mime)| (bytes, mime.to_string(), None)),
-                    None => resolver.get(path).map(|a| (a.bytes, a.mime_type, a.csp_header)),
-                };
-                let Some((bytes, mime, csp)) = found else {
-                    let _ = req.respond(tiny_http::Response::empty(404));
-                    continue;
-                };
-                let mut resp = tiny_http::Response::from_data(bytes);
-                for (k, v) in [
-                    ("Content-Type", Some(mime)),
-                    ("Cache-Control", Some("no-cache".to_string())),
-                    ("Content-Security-Policy", csp),
-                ] {
-                    if let Some(h) = v.and_then(|v| tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).ok()) {
-                        resp.add_header(h);
-                    }
-                }
-                let _ = req.respond(resp);
-            }
-        });
-    }
-    port
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UiInfo {
@@ -494,6 +630,7 @@ struct UiInfo {
 
 #[tauri::command]
 fn ui_ready(state: State<'_, AppState>) -> UiInfo {
+    uiserver::mark_ready();
     UiInfo { shell: ota::SHELL, build: if cfg!(debug_assertions) { None } else { ota::ready(&state.ctx.data) } }
 }
 
@@ -555,7 +692,7 @@ async fn youtube_stream(
 #[tauri::command]
 async fn youtube_sign_in(app: AppHandle) -> Res<()> {
     guard::guarded(async move {
-        ytlogin::open(&app).map_err(e)
+        tokio::task::spawn_blocking(move || ytlogin::open(&app)).await.map_err(|err| e(anyhow::Error::from(err)))?.map_err(e)
     }).await
 }
 
@@ -622,6 +759,7 @@ fn open_data_folder(app: AppHandle, state: State<'_, AppState>, kind: String) ->
     use tauri_plugin_opener::OpenerExt;
     let dir = match kind.as_str() {
         "downloads" => offline::dir(&state.ctx.data),
+        "video-cache" => offline::video_cache_dir(&state.ctx.data),
         "models" => asr::models_dir(&state.ctx.data),
         "tts-cache" => speech::cache_dir(&state.ctx.data),
         "tts-models" => local_tts::models_dir(&state.ctx.data),
@@ -629,6 +767,29 @@ fn open_data_folder(app: AppHandle, state: State<'_, AppState>, kind: String) ->
     };
     std::fs::create_dir_all(&dir).map_err(e)?;
     app.opener().open_path(dir.to_string_lossy(), None::<&str>).map_err(e)
+}
+
+#[tauri::command(async)]
+fn list_video_cache(state: State<'_, AppState>) -> Vec<offline::Saved> {
+    offline::list_video_cache(&state.ctx.data)
+}
+
+#[tauri::command]
+async fn cache_video(app: AppHandle, state: State<'_, AppState>, video_id: String, force: Option<bool>) -> Res<Option<offline::Saved>> {
+    guard::guarded(async move {
+        let sink = TauriSink(app);
+        ops::cache_video(&state.ctx, &video_id, force.unwrap_or(false), &sink).await.map_err(e)
+    }).await
+}
+
+#[tauri::command(async)]
+fn clear_video_cache(state: State<'_, AppState>) -> Res<()> {
+    offline::clear_video_cache(&state.ctx.data).map_err(e)
+}
+
+#[tauri::command(async)]
+fn trim_video_cache(state: State<'_, AppState>, keep_video_id: Option<String>) {
+    ops::trim_video_cache(&state.ctx, keep_video_id.as_deref());
 }
 
 #[tauri::command]
@@ -652,10 +813,11 @@ async fn align_audio(
     episode_id: String,
     force: bool,
     model: Option<String>,
+    playhead: Option<f64>,
 ) -> Res<ops::Aligned> {
     guard::guarded(async move {
         let sink = TauriSink(app);
-        ops::align_audio(&state.ctx, &episode_id, force, model.as_deref(), &sink)
+        ops::align_audio(&state.ctx, &episode_id, force, model.as_deref(), playhead, &sink)
             .await
             .map_err(e)
     }).await
@@ -696,13 +858,51 @@ fn open_mic_settings() {
     shadow::open_mic_settings();
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_time_map(state: State<'_, AppState>, episode_id: String, map: align::TimeMap) -> Res<()> {
     db::set_blob(&state.ctx.db.lock(), &episode_id, "tmap", &serde_json::to_string(&map).map_err(e)?)
         .map_err(e)
 }
 
 /// A loopback address for an episode's audio, for when the web view can't load the original (see hlsproxy).
+/// Lines subtitles made from the podcast audio up with the episode's YouTube video (see ops::align_video).
+#[tauri::command]
+async fn align_video(state: State<'_, AppState>, episode_id: String, force: bool) -> Res<ops::Aligned> {
+    guard::guarded(async move {
+        ops::align_video(&state.ctx, &episode_id, force).await.map_err(e)
+    }).await
+}
+
+/// Shares polished YouTube captions with the shared library (see ops::share_polished).
+#[tauri::command]
+async fn share_polished(state: State<'_, AppState>, episode_id: String, model: String) -> Res<String> {
+    guard::guarded(async move {
+        ops::share_polished(&state.ctx, &episode_id, &model).await.map_err(e)
+    }).await
+}
+
+/// An audio-only loopback address for a YouTube video (see ops::youtube_audio_stream).
+#[tauri::command]
+async fn youtube_audio_stream(state: State<'_, AppState>, video_id: String) -> Res<String> {
+    guard::guarded(async move {
+        ops::youtube_audio_stream(&state.ctx, &video_id).await.map_err(e)
+    }).await
+}
+
+/// A loopback HTTP address for a local media file (a cached video): WKWebView plays it with sound, unlike
+/// `asset://` (see hlsproxy::local_file). Only files under the app's playable folders are served.
+#[tauri::command]
+async fn local_media_url(state: State<'_, AppState>, path: String) -> Res<String> {
+    guard::guarded(async move {
+        let roots = subcast_core::offline::playable_roots(&state.ctx.data);
+        let p = std::path::PathBuf::from(&path);
+        let real = p.canonicalize().map_err(|_| "文件不存在".to_string())?;
+        let inside = roots.iter().any(|r| r.canonicalize().is_ok_and(|r| real.starts_with(r)));
+        if !inside { return Err("不允许播放这个位置的文件".to_string()); }
+        subcast_core::hlsproxy::local_file(&real).await.map_err(e)
+    }).await
+}
+
 #[tauri::command]
 async fn audio_stream(url: String) -> Res<String> {
     guard::guarded(async move {
@@ -710,27 +910,72 @@ async fn audio_stream(url: String) -> Res<String> {
     }).await
 }
 
-#[tauri::command]
+/// Whether Quark is authorised, and why not when it isn't. Never fails: the panel shows the reason.
+#[tauri::command(async)]
+async fn quark_status() -> subcast_core::quark::Status {
+    use subcast_core::quark;
+    match quark::creds() {
+        Err(err) => quark::Status { connected: false, detail: err.to_string(), entries: 0 },
+        Ok(creds) => match quark::list(&creds, "0").await {
+            Ok(list) => quark::Status { connected: true, detail: String::new(), entries: list.len() },
+            Err(err) => quark::Status { connected: false, detail: err.to_string(), entries: 0 },
+        },
+    }
+}
+
+#[tauri::command(async)]
+async fn quark_list(fid: Option<String>) -> Res<Vec<subcast_core::quark::Entry>> {
+    guard::guarded(async move {
+        let creds = subcast_core::quark::creds().map_err(e)?;
+        subcast_core::quark::list(&creds, fid.as_deref().unwrap_or("0")).await.map_err(e)
+    }).await
+}
+
+/// The loopback address that plays a drive video, with the signed Cookie and Range handling it needs.
+#[tauri::command(async)]
+async fn quark_stream(fid: String) -> Res<String> {
+    guard::guarded(async move { subcast_core::quark::stream_url(&fid).await.map_err(e) }).await
+}
+
+#[tauri::command(async)]
+async fn quark_import(
+    state: State<'_, AppState>,
+    fid: String,
+    name: String,
+    size: Option<i64>,
+    cover: Option<String>,
+    duration: Option<f64>,
+) -> Res<subcast_core::Episode> {
+    let ctx = state.ctx.clone();
+    guard::guarded(async move {
+        subcast_core::quark::import(&ctx, &fid, &name, size.unwrap_or(0), cover.as_deref(), duration).await.map_err(e)
+    }).await
+}
+
+#[tauri::command(async)]
 fn list_audio_cache(state: State<'_, AppState>) -> Vec<offline::Saved> {
     offline::list_cached(&state.ctx.data)
 }
 
-#[tauri::command]
-fn clear_audio_cache(state: State<'_, AppState>) -> Res<()> {
-    offline::clear_cache(&state.ctx.data).map_err(e)
+#[tauri::command(async)]
+fn clear_audio_cache(state: State<'_, AppState>, episode_id: Option<String>) -> Res<()> {
+    match episode_id {
+        Some(id) => offline::remove_cached(&state.ctx.data, &id).map_err(e),
+        None => offline::clear_cache(&state.ctx.data).map_err(e),
+    }
 }
 
 #[tauri::command]
-async fn shared_transcript(state: State<'_, AppState>, episode_id: String) -> Res<Option<Transcript>> {
+async fn shared_transcript(state: State<'_, AppState>, episode_id: String, lang: Option<String>) -> Res<Option<Transcript>> {
     guard::guarded(async move {
-        ops::shared_transcript(&state.ctx, &episode_id).await.map_err(e)
+        ops::shared_transcript(&state.ctx, &episode_id, lang.as_deref()).await.map_err(e)
     }).await
 }
 
 #[tauri::command]
-async fn shared_exists(state: State<'_, AppState>, episode_ids: Vec<String>) -> Res<Vec<String>> {
+async fn shared_exists(state: State<'_, AppState>, episode_ids: Vec<String>, lang: Option<String>) -> Res<Vec<String>> {
     guard::guarded(async move {
-        ops::shared_exists(&state.ctx, &episode_ids).await.map_err(e)
+        ops::shared_exists(&state.ctx, &episode_ids, lang.as_deref()).await.map_err(e)
     }).await
 }
 
@@ -742,33 +987,57 @@ async fn transcribe(
     model: String,
     language: String,
     cloud: Option<cloud::CloudAsr>,
+    skip_shared: Option<bool>,
 ) -> Res<Transcript> {
     guard::guarded(async move {
         let sink: Arc<dyn ProgressSink> = Arc::new(TauriSink(app));
-        ops::transcribe(&state.ctx, &episode_id, &model, &language, cloud, false, false, sink)
+        ops::transcribe(&state.ctx, &episode_id, &model, &language, cloud, skip_shared.unwrap_or(false), false, sink)
             .await
             .map_err(e)
     }).await
 }
 
+#[tauri::command(async)]
+fn save_transcript(
+    state: State<'_, AppState>,
+    episode_id: String,
+    source: String,
+    language: String,
+    segments: Vec<subcast_core::Segment>,
+) -> Res<Transcript> {
+    ops::save_transcript_direct(&state.ctx, &episode_id, &source, &language, segments).map_err(e)
+}
+
 #[tauri::command]
-async fn share_translation(state: State<'_, AppState>, episode_id: String, engine: String, model: String) -> Res<String> {
+async fn share_translation(
+    state: State<'_, AppState>,
+    episode_id: String,
+    engine: String,
+    model: String,
+    lang: Option<String>,
+) -> Res<String> {
     guard::guarded(async move {
-        ops::share_translation(&state.ctx, &episode_id, &engine, &model).await.map_err(e)
+        ops::share_translation(&state.ctx, &episode_id, &engine, &model, lang.as_deref()).await.map_err(e)
     }).await
 }
 
 #[tauri::command]
-async fn shared_guide(state: State<'_, AppState>, episode_id: String) -> Res<Option<String>> {
+async fn shared_guide(state: State<'_, AppState>, episode_id: String, lang: Option<String>) -> Res<Option<String>> {
     guard::guarded(async move {
-        ops::shared_guide(&state.ctx, &episode_id).await.map_err(e)
+        ops::shared_guide(&state.ctx, &episode_id, lang.as_deref()).await.map_err(e)
     }).await
 }
 
 #[tauri::command]
-async fn share_guide(state: State<'_, AppState>, episode_id: String, text: String, model: String) -> Res<String> {
+async fn share_guide(
+    state: State<'_, AppState>,
+    episode_id: String,
+    text: String,
+    model: String,
+    lang: Option<String>,
+) -> Res<String> {
     guard::guarded(async move {
-        ops::share_guide(&state.ctx, &episode_id, &text, &model).await.map_err(e)
+        ops::share_guide(&state.ctx, &episode_id, &text, &model, lang.as_deref()).await.map_err(e)
     }).await
 }
 
@@ -803,7 +1072,7 @@ fn listening_stats(state: State<'_, AppState>, since: String) -> Res<Vec<Value>>
     db::listens_since(&state.ctx.db.lock(), &since).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn asr_elsewhere() -> Vec<asr::Elsewhere> {
     asr::elsewhere()
 }
@@ -813,7 +1082,7 @@ fn rescan_models() {
     asr::rescan();
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_model(state: State<'_, AppState>, id: String) -> Res<()> {
     ops::delete_model(&state.ctx, &id).map_err(e)
 }
@@ -840,7 +1109,7 @@ fn set_settings(state: State<'_, AppState>, settings: Value) -> Res<()> {
     ops::set_settings(&state.ctx, &settings).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_api_key(provider: String, key: String) -> Res<()> {
     llm::set_key(&provider, key.trim()).map_err(e)
 }
@@ -861,18 +1130,37 @@ async fn llm_chat(
     max_tokens: Option<u32>,
     json_mode: Option<bool>,
     quick: Option<bool>,
+    thinking_mode: Option<String>,
 ) -> Res<String> {
     guard::guarded(async move {
         let sink = TauriSink(app);
-        ops::llm_chat(&state.ctx, &request_id, &provider, &system, &messages, max_tokens, json_mode, quick, &sink)
-            .await
-            .map_err(e)
+        ops::llm_chat_with_thinking(
+            &state.ctx,
+            &request_id,
+            &provider,
+            &system,
+            &messages,
+            max_tokens,
+            json_mode,
+            quick,
+            thinking_mode.as_deref(),
+            &sink,
+        )
+        .await
+        .map_err(e)
     }).await
 }
 
 #[tauri::command]
 async fn youtube_subscriptions(state: State<'_, AppState>, browser: String) -> Res<Vec<import::Channel>> {
     guard::guarded(async move {
+        if browser == "subcast" {
+            let jar = ytlogin::cookie_file().await
+                .ok_or_else(|| "还没有在 SubCast 里登录 YouTube，请先登录".to_string())?;
+            let res = import::youtube_subscriptions_from_cookie_file(&jar).await.map_err(e);
+            let _ = std::fs::remove_file(&jar);
+            return res;
+        }
         if !matches!(browser.as_str(), "chrome" | "safari" | "firefox" | "edge" | "brave" | "chromium" | "opera" | "vivaldi") {
             return Err("不支持这个浏览器".into());
         }
@@ -882,13 +1170,83 @@ async fn youtube_subscriptions(state: State<'_, AppState>, browser: String) -> R
 }
 
 #[tauri::command]
+async fn youtube_subscriptions_from_cookies(cookies_text: String) -> Res<Vec<import::Channel>> {
+    guard::guarded(async move {
+        import::youtube_subscriptions_from_cookies_text(&cookies_text).await.map_err(e)
+    }).await
+}
+
+#[tauri::command]
+async fn extract_takeout_zip(base64_zip: String) -> Res<String> {
+    guard::guarded(async move {
+        tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(base64_zip.trim())
+                .map_err(|err| anyhow::anyhow!("无法解码 ZIP 文件：{err}"))?;
+            import::extract_takeout_zip(&bytes)
+        })
+        .await
+        .map_err(e)?
+        .map_err(e)
+    }).await
+}
+
+#[tauri::command]
 fn open_privacy_settings() -> Res<()> {
     import::open_privacy_settings().map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_opml(state: State<'_, AppState>) -> Res<String> {
     ops::export_opml(&state.ctx, None).map_err(e)
+}
+
+#[tauri::command(async)]
+fn sync_status(state: State<'_, AppState>, custom_dir: Option<String>) -> Res<sync::SyncStatus> {
+    sync::sync_status(&state.ctx, custom_dir.as_deref()).map_err(e)
+}
+
+#[tauri::command]
+async fn sync_webdav_test(url: String, path: String, username: String, password: Option<String>) -> Res<String> {
+    guard::guarded(async move {
+        sync::test_webdav(&url, &path, &username, password.as_deref()).await.map_err(e)
+    }).await
+}
+
+#[tauri::command]
+async fn sync_run(state: State<'_, AppState>, target: Option<String>) -> Res<sync::SyncReport> {
+    guard::guarded(async move {
+        sync::sync_run(&state.ctx, target.as_deref()).await.map_err(e)
+    }).await
+}
+
+#[tauri::command]
+async fn sync_cloud_create(cloud_url: Option<String>) -> Res<sync::CloudPairingInfo> {
+    guard::guarded(async move {
+        sync::cloud_create_space(cloud_url.as_deref().unwrap_or("")).map_err(e)
+    }).await
+}
+
+#[tauri::command]
+async fn sync_cloud_join(code: String, cloud_url: Option<String>) -> Res<sync::CloudPairingInfo> {
+    guard::guarded(async move {
+        sync::cloud_join_space(&code, cloud_url.as_deref().unwrap_or("")).map_err(e)
+    }).await
+}
+
+#[tauri::command]
+async fn sync_cloud_info(cloud_url: Option<String>) -> Res<Option<sync::CloudPairingInfo>> {
+    guard::guarded(async move {
+        sync::cloud_pairing_info(cloud_url.as_deref().unwrap_or("")).map_err(e)
+    }).await
+}
+
+#[tauri::command]
+async fn sync_cloud_leave(delete_remote: bool, cloud_url: Option<String>) -> Res<()> {
+    guard::guarded(async move {
+        sync::cloud_leave_space(delete_remote, cloud_url.as_deref().unwrap_or("")).await.map_err(e)
+    }).await
 }
 
 #[tauri::command]
@@ -954,7 +1312,7 @@ async fn translate_texts(state: State<'_, AppState>, texts: Vec<String>, target:
     }).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn db_data_version(state: State<'_, AppState>) -> Res<i64> {
     db::data_version(&state.ctx.db.lock()).map_err(e)
 }
@@ -1223,7 +1581,8 @@ pub fn run() {
                 (Arc::new(parking_lot::RwLock::new(None)), 0)
             } else {
                 let active = Arc::new(parking_lot::RwLock::new(if cfg!(debug_assertions) { None } else { ota::boot(&data) }));
-                let port = serve_ui(app.handle(), active.clone());
+                let port = uiserver::start(app.handle(), active.clone());
+                uiserver::watch_launch();
                 (active, port)
             };
             #[cfg(debug_assertions)]
@@ -1279,17 +1638,38 @@ pub fn run() {
             }
         })
         .invoke_handler(guard::catch_sync(tauri::generate_handler![
-            add_subscription, refresh_show, refresh_all, list_shows, list_episodes, recent_episodes, get_episode, remove_show,
-            set_progress, set_watched, mark_show_watched, search_podcasts, search_show, load_transcript, fetch_official_transcript, transcribe, cancel_job, asr_models,
-            download_model, delete_model, get_blob, set_blob, get_settings, set_settings, set_api_key, has_api_key, llm_chat, translate_texts, shared_transcript, shared_exists, shared_guide, share_guide, asr_elsewhere, log_listen, listening_stats, rescan_models, youtube_subscriptions, open_privacy_settings, export_opml, local_agents, probe_agent, agent_models, warm_agent, share_translation, ui_ready, ui_check, refresh_config, youtube_stream, prepare_youtube, youtube_sign_in, youtube_signed_in, youtube_sign_out, network_check, youtube_tracks, use_youtube_track, youtube_channel_feed, qiaomu_detail, preview_show, list_models, tts_speak, cached_show, save_image, learn_clip, save_text, export_anki, set_menu_labels,
+            add_subscription, refresh_show, load_more_episodes, refresh_all, list_shows, list_episodes, recent_episodes, get_episode, remove_show, remove_episode,
+            set_progress, set_watched, mark_show_watched, mark_show_seen, library_stats, search_library, search_podcasts, search_show, load_transcript, fetch_official_transcript, getnote_transcribe, transcribe, save_transcript, cancel_job, asr_models,
+            download_model, delete_model, get_blob, set_blob, get_settings, set_settings, set_api_key, has_api_key, llm_chat, translate_texts, shared_transcript, shared_exists, shared_guide, share_guide, asr_elsewhere, log_listen, listening_stats, rescan_models, youtube_subscriptions, youtube_subscriptions_from_cookies, extract_takeout_zip, open_privacy_settings, export_opml, local_agents, probe_agent, agent_models, warm_agent, share_translation, ui_ready, ui_check, refresh_config, youtube_stream, prepare_youtube, youtube_sign_in, youtube_signed_in, youtube_sign_out, network_check, youtube_tracks, use_youtube_track, youtube_channel_feed, qiaomu_detail, official_transcript_doc, preview_show, list_models, tts_speak, cached_show, save_image, learn_clip, save_text, save_to_library, export_anki, set_menu_labels,
             app_update_check, app_update_download, app_update_install,
             shadow_start, shadow_stop, shadow_clear, shadow_ready, shadow_hear, open_mic_settings,
-            download_episode, list_downloads, delete_download, clear_downloads, align_audio, save_time_map, list_audio_cache, audio_stream, clear_audio_cache, storage_info, open_data_folder, reveal_download, clear_temp, full_notes, tts_synthesize, tts_system_voices, clear_tts_cache, local_tts_status, local_tts_install, local_tts_delete,
-            video_clip_env, video_clip_warm, video_clip_prepare, video_clip_render, reveal_file,
-            db_data_version, cli_status, cli_install, mcp_targets, mcp_connect, mcp_disconnect
+            download_episode, list_downloads, delete_download, clear_downloads, list_video_cache, cache_video, clear_video_cache, trim_video_cache, align_audio, save_time_map, list_audio_cache, audio_stream, local_media_url, youtube_audio_stream, share_polished, align_video, clear_audio_cache, quark_status, quark_list, quark_stream, quark_import, storage_info, open_data_folder, reveal_download, clear_temp, full_notes, tts_synthesize, tts_system_voices, clear_tts_cache, local_tts_status, local_tts_install, local_tts_delete,
+            video_clip_env, video_clip_warm, video_clip_prepare, video_clip_analyze, video_clip_render, retranscribe_clip, reveal_file,
+            db_data_version, cli_status, cli_install, mcp_targets, mcp_connect, mcp_disconnect,
+            sync_status, sync_webdav_test, sync_run,
+            sync_cloud_create, sync_cloud_join, sync_cloud_info, sync_cloud_leave
         ]))
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod library_notes {
+    use super::*;
+
+    #[test]
+    fn writes_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("subcast-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = write_library_note(&dir, "2026-11-29 测试", "one").unwrap();
+        let second = write_library_note(&dir, "2026-11-29 测试", "two").unwrap();
+        assert_eq!(first.file_name().unwrap(), "2026-11-29 测试.md");
+        assert_eq!(second.file_name().unwrap(), "2026-11-29 测试 2.md");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "two");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -1415,23 +1795,6 @@ mod live {
         println!("stream: {}", &url[..url.len().min(80)]);
         let _ = std::fs::remove_dir_all(&data);
     }
-    #[test]
-    fn ui_port_skips_a_port_taken_on_ipv6() {
-        let base = 45_000 + (std::process::id() % 1000) as u16 * 10;
-        let Ok(_other) = std::net::TcpListener::bind(("::1", base)) else { return };
-        let (port, listeners) = super::bind_ui_port(base).expect("a free port");
-        assert_eq!(port, base + 1);
-        assert_eq!(listeners.len(), 2);
-        let (port2, _) = super::bind_ui_port(base + 5).expect("a free port");
-        assert_eq!(port2, base + 5);
-    }
-    #[test]
-    fn every_ui_port_is_allowed() {
-        let caps = include_str!("../capabilities/default.json");
-        for p in super::LOCAL_PORT..super::LOCAL_PORT + super::UI_PORTS {
-            assert!(caps.contains(&format!("\"http://localhost:{p}\"")), "port {p} missing from capabilities");
-        }
-    }
     #[tokio::test]
     #[ignore]
     async fn shared_library_hits() {
@@ -1440,7 +1803,7 @@ mod live {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
         for (id, source) in ids {
             let Some(ep) = db::get_episode(&conn, &id).unwrap() else { continue };
-            let hit = shared::lookup(&shared::keys(&ep)).await;
+            let hit = shared::lookup(&shared::keys(&ep), "zh-CN").await;
             println!("{source:>14} {:<40} shared: {}", ep.title.chars().take(40).collect::<String>(),
                 hit.map(|h| format!("{} lines, zh {}", h.segments.len(), h.translation.map(|t| t.items.len()).unwrap_or(0))).unwrap_or("none".into()));
         }
@@ -1466,12 +1829,12 @@ mod live {
         let extra = std::env::var("YT_IDS").unwrap_or_default();
         for id in ["tBMlXQIrYK4", "1NHPDzpfR6Y", "2hJkprFnzhY"].into_iter().chain(extra.split_whitespace()) {
             let info = youtube::video_info(id).await.unwrap();
-            let Some(t) = youtube::choose(&info.tracks, info.original_language.as_deref(), youtube::script_hint(&info.title)) else { println!("{id}: no captions"); continue };
-            let zh = youtube::official_chinese(&info.tracks, &t.language).map(|z| z.language.clone());
+            let Some(t) = youtube::choose(&info.tracks, info.original_language.as_deref(), youtube::script_hint(&info.title), "zh-CN") else { println!("{id}: no captions"); continue };
+            let zh = youtube::official_chinese(&info.tracks, &t.language, "zh-CN").map(|z| z.language.clone());
             let langs: Vec<String> = info.tracks.iter().map(|t| format!("{}{}", t.language, if t.auto { "*" } else { "" })).collect();
             println!("{id} {} → {} official_zh={zh:?} tracks={langs:?}", info.title, t.language);
             if id == "tBMlXQIrYK4" { assert!(t.language.starts_with("zh")); }
-            if let Some(z) = youtube::official_chinese(&info.tracks, &t.language) {
+            if let Some(z) = youtube::official_chinese(&info.tracks, &t.language, "zh-CN") {
                 let orig = transcript::resegment(transcript::clean(youtube::fetch_track(t).await.unwrap()));
                 let items = youtube::align(&orig, &transcript::clean(youtube::fetch_track(z).await.unwrap()));
                 println!("  coverage {}/{}; {:?} / {:?}", items.iter().filter(|x| x.is_some()).count(), items.len(), orig[3].text, items[3]);
@@ -1482,7 +1845,7 @@ mod live {
     #[ignore]
     async fn captions() {
         let info = youtube::video_info("dQw4w9WgXcQ").await.unwrap();
-        let t = youtube::choose(&info.tracks, info.original_language.as_deref(), youtube::script_hint(&info.title)).unwrap();
+        let t = youtube::choose(&info.tracks, info.original_language.as_deref(), youtube::script_hint(&info.title), "zh-CN").unwrap();
         let segs = transcript::resegment(transcript::clean(youtube::fetch_track(t).await.unwrap()));
         println!("{} lang={} auto={} {} blocks; {:?}", info.title, t.language, t.auto, segs.len(), &segs[..2]);
         assert!(segs.len() > 5);
@@ -1500,5 +1863,26 @@ mod live {
         let segs = asr::run_crispasr(&bin, &dir.join("qwen3-asr-0.6b-q8_0.gguf"), &wav, &std::env::var("SUBCAST_TEST_LANG").unwrap_or("auto".into()), &ctx, flag, |p| println!("progress {p}")).await.unwrap();
         for s in &segs { println!("[{:.1}-{:.1}] {}", s.start, s.end, s.text); }
         assert!(segs.len() >= 2);
+    }
+}
+
+#[cfg(test)]
+mod asset_scope {
+    //! Every folder the WebView plays from must be readable through the asset protocol. A folder left out fails
+    //! only at playback, in WebKit, with "format not supported" (audio-cache, 0.3.0–0.3.7).
+    use std::path::Path;
+
+    #[test]
+    fn scope_covers_every_playable_folder() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let scope: Vec<String> = conf["app"]["security"]["assetProtocol"]["scope"]
+            .as_array().expect("assetProtocol.scope").iter()
+            .filter_map(|v| v.as_str().map(String::from)).collect();
+        let data = Path::new("/DATA");
+        for root in subcast_core::offline::playable_roots(data) {
+            let rel = root.strip_prefix(data).unwrap().to_string_lossy().replace('\\', "/");
+            let covered = scope.iter().any(|s| s == &format!("$APPDATA/{rel}/*") || s == &format!("$APPDATA/{rel}/**"));
+            assert!(covered, "assetProtocol.scope lacks $APPDATA/{rel}/* (src-tauri/tauri.conf.json)");
+        }
     }
 }

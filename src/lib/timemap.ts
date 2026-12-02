@@ -1,12 +1,14 @@
 // Subtitle time ↔ the playing file's time, for episodes whose audio was re-cut or got other ads than the file the
 // subtitles were made from (src-tauri/src/align.rs builds the map). Everything outside the player works in subtitle
 // time; only the audio element's clock is in the playing file's time.
+import { listen } from "@tauri-apps/api/event";
 import { api, errorText } from "./api";
 import { t } from "./i18n";
 import { useStore } from "../store";
 
 export interface Piece { refStart: number; refEnd: number; playStart: number }
-export interface TimeMap { playBytes: number; method: "same" | "fingerprint" | "probe" | "manual"; pieces: Piece[] }
+/** "window": provisional, from 30 s around the playhead while the whole file loads (align.rs locate_window). */
+export interface TimeMap { playBytes: number; method: "same" | "fingerprint" | "probe" | "manual" | "window"; pieces: Piece[] }
 export type AlignStatus = "same" | "aligned" | "unknown" | "failed";
 export interface Aligned { status: AlignStatus; map: TimeMap | null; path: string | null; localBytes: number }
 
@@ -89,14 +91,23 @@ export function anchorAt(m: TimeMap | null | undefined, ref: number, play: numbe
 export async function alignCurrent(force = false) {
   const s = useStore.getState();
   const ep = s.current;
-  if (!ep || ep.videoId || !ep.audioUrl) return;
+  if (!ep) return;
+  if (ep.videoId) { await alignVideo(force); return; }
+  if (!ep.audioUrl) return;
   // Already on it: a second call would only report "busy" over the first one's progress.
   if (s.align?.id === ep.id && s.align.status === "working") return;
   const was = s.align?.id === ep.id ? s.align : null;
   s.set({ align: { id: ep.id, status: "working", map: was?.map ?? null, path: was?.path ?? null, localBytes: was?.localBytes ?? 0 } });
+  const unlisten = await listen<{ episodeId: string; map?: TimeMap | null }>("align", (e) => {
+    if (e.payload.episodeId !== ep.id || !e.payload.map) return;
+    const st = useStore.getState();
+    if (st.current?.id !== ep.id) return;
+    const cur = st.align?.id === ep.id ? st.align : null;
+    st.set({ align: { id: ep.id, status: "working", map: e.payload.map, path: cur?.path ?? null, localBytes: e.payload.map.playBytes || cur?.localBytes || 0 } });
+  }).catch(() => null);
   try {
-    // Subtitles that never said which file they fit are compared by listening, with the local speech model.
-    const r = await api.alignAudio(ep.id, force, force ? s.settings.asrModel : undefined);
+    // Subtitles without audio fingerprints use sparse playhead-first local ASR probes + VAD refinement silently when ready.
+    const r = await api.alignAudio(ep.id, force, s.settings.asrModel, s.rawTime ?? s.time ?? 0);
     if (useStore.getState().current?.id !== ep.id) return;
     useStore.getState().set({ align: { id: ep.id, ...r } });
     if (force && r.status === "aligned") useStore.getState().notify(t("字幕已按你听到的音频重新对齐"));
@@ -104,6 +115,26 @@ export async function alignCurrent(force = false) {
     else if (force && r.status !== "aligned") useStore.getState().notify(t("没能自动对齐，可以手动点一下正在听到的那句"));
   } catch (e) {
     if (useStore.getState().current?.id === ep.id) useStore.getState().set({ align: { id: ep.id, status: "failed", map: was?.map ?? null, path: was?.path ?? null, localBytes: was?.localBytes ?? 0 } });
+    if (force) useStore.getState().notify(t("没能自动对齐：{error}", { error: errorText(e) }));
+  } finally {
+    unlisten?.();
+  }
+}
+
+/** The YouTube video of an episode whose subtitles came from its podcast audio: another cut, often. */
+async function alignVideo(force: boolean) {
+  const s = useStore.getState();
+  const ep = s.current;
+  if (!ep?.videoId) return;
+  if (s.align?.id === ep.id && s.align.status === "working") return;
+  s.set({ align: { id: ep.id, status: "working", map: s.align?.id === ep.id ? s.align.map : null, path: null, localBytes: 0 } });
+  try {
+    const r = await api.alignVideo(ep.id, force);
+    if (useStore.getState().current?.id !== ep.id) return;
+    useStore.getState().set({ align: { id: ep.id, ...r } });
+    if (force && r.status === "aligned") useStore.getState().notify(t("字幕已按视频重新对齐"));
+  } catch (e) {
+    if (useStore.getState().current?.id === ep.id) useStore.getState().set({ align: { id: ep.id, status: "failed", map: null, path: null, localBytes: 0 } });
     if (force) useStore.getState().notify(t("没能自动对齐：{error}", { error: errorText(e) }));
   }
 }

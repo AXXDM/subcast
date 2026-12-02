@@ -1,16 +1,20 @@
 import { create } from "zustand";
-import { api, type Episode, type Show } from "./lib/api";
-import { invalidateEpisodes } from "./lib/cache";
+import { api, setThinkingModeGetter, type Episode, type Show } from "./lib/api";
+import { invalidateEpisodes, setShowEpisodes } from "./lib/cache";
 import { DEFAULTS, loadSettings, type Settings } from "./lib/settings";
 import { setLang, setTranslateNames, t } from "./lib/i18n";
+import { resetYouTubeEmbedState } from "./lib/youtube";
 import type { Aligned, AlignStatus } from "./lib/timemap";
 
 export type View =
   | { kind: "latest" }
   | { kind: "recent" }
+  | { kind: "singles" }
   | { kind: "stats" }
   | { kind: "discover" }
   | { kind: "downloads" }
+  | { kind: "notes" }
+  | { kind: "research" }
   | { kind: "show"; id: string }
   | { kind: "channel"; input: string }
   | { kind: "episode"; id: string }
@@ -24,6 +28,7 @@ export interface PlayerHandle {
   seekRaw?(seconds: number): void;
   toggle(): void;
   play(): void;
+  pause?(): void;
   setRate(rate: number): void;
   /** Fastest speed this player can do, when below the list's top. */
   maxRate?: number;
@@ -31,7 +36,16 @@ export interface PlayerHandle {
   episodeId?: string;
 }
 
-export type SettingsSection = "subtitles" | "ai" | "general" | "learn" | "about" | "model" | "asr" | "reading" | "tts" | "shortcuts" | "storage" | "agents" | "network";
+const CHECKPOINT_KEY = "subcast-checkpoint";
+
+export function saveLocalCheckpoint(episodeId: string, time: number) {
+  try {
+    if (!episodeId || !Number.isFinite(time)) return;
+    localStorage.setItem(CHECKPOINT_KEY, JSON.stringify({ episodeId, time: Math.max(0, Math.round(time)), at: Date.now() }));
+  } catch { /* ignore storage quota */ }
+}
+
+export type SettingsSection = "subtitles" | "ai" | "general" | "sync" | "advanced" | "learn" | "about" | "model" | "asr" | "reading" | "tts" | "shortcuts" | "storage" | "agents" | "network";
 
 interface State {
   speaking: boolean;
@@ -40,6 +54,7 @@ interface State {
   uiBuild?: number | null;
   settings: Settings;
   shows: Show[];
+  singleCount: number;
   view: View;
   history: View[];
   future: View[];
@@ -79,11 +94,20 @@ interface State {
   addOpen: boolean;
   /** The bulk "manage subscriptions" dialog is open. */
   manageOpen: boolean;
+  /** Full-screen first-install / About replay intro trailer overlay. */
+  introOpen: boolean;
+  /** In-app Changelog modal open state. */
+  changelogOpen: boolean;
+  /** Recently subscribed show ID for sidebar entry motion. */
+  justSubscribedId: string | null;
+  /** One-time celebratory completion toast for natural episode end. */
+  finishedCard: { id: string; title: string; prevCount: number; count: number; nonce: number } | null;
   init(): Promise<void>;
   go(view: View): void;
   back(): void;
   forward(): void;
   reloadShows(): Promise<void>;
+  reloadSingles(): Promise<void>;
   /** `lazy`: for text being typed. The change shows at once; the disk write waits until typing pauses. */
   saveSettings(patch: Partial<Settings>, lazy?: boolean): Promise<void>;
   openEpisode(ep: Episode): void;
@@ -92,6 +116,11 @@ interface State {
   /** A short message at the bottom; `action` adds a button (kept on screen longer). */
   notify(text: string, action?: { label: string; run: () => void }): void;
   openSettings(section?: SettingsSection): void;
+  openIntro(): void;
+  closeIntro(markSeen?: boolean): void;
+  openChangelog(): void;
+  closeChangelog(): void;
+  markJustSubscribed(showId: string): void;
   /** Checks every subscription for new episodes; tells the user when there are some. */
   checkUpdates(): Promise<void>;
   lastChecked: number;
@@ -101,6 +130,7 @@ interface State {
 const CHECK_EVERY = 30 * 60_000;
 
 let toastTimer: number | undefined;
+let subMotionTimer: number | undefined;
 let lastDbVersion = 0;
 
 function sameView(a: View, b: View): boolean {
@@ -116,6 +146,7 @@ export const useStore = create<State>((set, get) => ({
   speaking: false,
   settings: DEFAULTS,
   shows: [],
+  singleCount: 0,
   view: { kind: "latest" },
   history: [],
   future: [],
@@ -129,14 +160,41 @@ export const useStore = create<State>((set, get) => ({
   settingsOpen: false,
   addOpen: false,
   manageOpen: false,
+  introOpen: false,
+  changelogOpen: false,
+  justSubscribedId: null,
+  finishedCard: null,
   async init() {
-    const [settings, shows] = await Promise.all([loadSettings(), api.listShows()]);
+    const [settings, shows, singles] = await Promise.all([
+      loadSettings(),
+      api.listShows(),
+      api.listEpisodes("single", 300).catch(() => [] as Episode[]),
+    ]);
     setLang(settings.uiLang);
     setTranslateNames(settings.translateShowNames);
     void api.setMenuLabels([t("设置…")]).catch(() => {});
-    set({ settings, shows, ready: true });
+    setShowEpisodes("single", singles);
+    set({ settings, shows, singleCount: singles.length, ready: true });
+    // Restore the last active audio/video episode paused at its saved checkpoint.
+    if (!get().current) {
+      try {
+        const raw = localStorage.getItem(CHECKPOINT_KEY);
+        const cp = raw ? (JSON.parse(raw) as { episodeId?: string; time?: number }) : null;
+        if (cp?.episodeId) {
+          void api.getEpisode(cp.episodeId).then((ep) => {
+            if (!ep || get().current) return;
+            const time = Math.max(ep.progress || 0, cp.time || 0);
+            const rate = settings.showRates?.[ep.showId];
+            if (rate && rate !== settings.playbackRate) {
+              set((s) => ({ settings: { ...s.settings, playbackRate: rate } }));
+            }
+            set({ current: ep, time, length: ep.duration || 0, playing: false });
+          }).catch(() => {});
+        }
+      } catch { /* ignore invalid checkpoint */ }
+    }
     void api.dbDataVersion().then((v) => { lastDbVersion = v; }).catch(() => {});
-    void get().checkUpdates();
+    window.setTimeout(() => void get().checkUpdates(), 3500);
     // Periodically, and when the window comes back after a while (the app may sit in the background for hours).
     window.setInterval(() => void get().checkUpdates(), CHECK_EVERY);
     window.addEventListener("focus", () => {
@@ -190,11 +248,19 @@ export const useStore = create<State>((set, get) => ({
       invalidateEpisodes();
       set({ shows });
     }
+    void get().reloadSingles();
+  },
+  async reloadSingles() {
+    const singles = await api.listEpisodes("single", 300).catch(() => null);
+    if (!singles) return;
+    setShowEpisodes("single", singles);
+    if (singles.length !== get().singleCount) set({ singleCount: singles.length });
   },
   async saveSettings(patch, lazy) {
     const settings = { ...get().settings, ...patch };
     if (patch.uiLang) { setLang(patch.uiLang); void api.setMenuLabels([t("设置…")]).catch(() => {}); }
     if (patch.translateShowNames !== undefined) setTranslateNames(patch.translateShowNames);
+    if (patch.proxy !== undefined) resetYouTubeEmbedState();
     set({ settings });
     window.clearTimeout(settingsTimer);
     settingsTimer = 0;
@@ -208,7 +274,23 @@ export const useStore = create<State>((set, get) => ({
   },
   load(ep) {
     // Keep a player that already belongs to this episode (a video ready before "play" was pressed).
-    if (get().current?.id !== ep.id) { const p = get().player; set({ current: ep, time: ep.progress || 0, rawTime: undefined, align: null, gapEnd: null, length: ep.duration || 0, playing: false, player: p?.episodeId === ep.id ? p : standby.get(ep.id) ?? null }); }
+    if (get().current?.id !== ep.id) {
+      const p = get().player;
+      const s = get().settings;
+      const showRate = ep.showId ? s.showRates?.[ep.showId] : undefined;
+      set({
+        current: ep,
+        time: ep.progress || 0,
+        rawTime: undefined,
+        align: null,
+        gapEnd: null,
+        length: ep.duration || 0,
+        playing: false,
+        player: p?.episodeId === ep.id ? p : standby.get(ep.id) ?? null,
+        ...(showRate && showRate !== s.playbackRate ? { settings: { ...s, playbackRate: showRate } } : {}),
+      });
+      saveLocalCheckpoint(ep.id, ep.progress || 0);
+    }
   },
   notify(text, action) {
     set({ toast: text, toastAction: action ?? null });
@@ -218,6 +300,29 @@ export const useStore = create<State>((set, get) => ({
   openSettings(section) {
     set((s) => ({ settingsSection: section, settingsNonce: (s.settingsNonce ?? 0) + 1 }));
     get().go({ kind: "settings" });
+  },
+  openIntro() {
+    set({ introOpen: true });
+  },
+  closeIntro(markSeen = true) {
+    set({ introOpen: false });
+    if (!markSeen) return;
+    const prev = get().settings.launchTips ?? { index: 0, used: [], dismissed: 0 };
+    const today = new Date().toLocaleDateString("sv");
+    void get().saveSettings({ introSeen: true, launchTips: { ...prev, lastIntroDay: today } });
+  },
+  openChangelog() {
+    set({ changelogOpen: true });
+  },
+  closeChangelog() {
+    set({ changelogOpen: false });
+  },
+  markJustSubscribed(showId) {
+    set({ justSubscribedId: showId });
+    window.clearTimeout(subMotionTimer);
+    subMotionTimer = window.setTimeout(() => {
+      if (get().justSubscribedId === showId) set({ justSubscribedId: null });
+    }, 1800);
   },
   set: (patch) => set(patch),
 }));
@@ -255,8 +360,19 @@ window.addEventListener("blur", flushSettings);
 document.addEventListener("visibilitychange", flushSettings);
 window.addEventListener("beforeunload", flushSettings);
 
-export function providerFor(settings: Settings, use: "chat" | "translate") {
-  if (use === "translate") return settings.providers[settings.translateProvider];
+export function providerFor(settings: Settings, use: "chat" | "guide" | "translate") {
+  if (use === "translate") {
+    const p = settings.providers[settings.translateProvider];
+    return p && settings.translateModel ? { ...p, model: settings.translateModel } : p;
+  }
+  if (use === "guide") {
+    const gid = settings.guideProvider || settings.chatProvider;
+    const p = settings.providers[gid];
+    const m = settings.guideModel || (!settings.guideProvider ? settings.chatModel : "");
+    return p && m ? { ...p, model: m } : p;
+  }
   const p = settings.providers[settings.chatProvider];
   return p && settings.chatModel ? { ...p, model: settings.chatModel } : p;
 }
+
+setThinkingModeGetter(() => useStore.getState().settings.thinkingMode ?? "auto");

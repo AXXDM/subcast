@@ -55,13 +55,15 @@ export function loadDict(): Promise<Data | null> {
   return pending;
 }
 
+const hasOwn = Object.prototype.hasOwnProperty;
+
 /** The headword for a token as written: lowercase, curly quotes and possessives dropped, inflections folded. */
 export function lemmaOf(data: Data, token: string): string | null {
   let w = token.toLowerCase().replace(/[’‘]/g, "'").replace(/^'+|'+$/g, "");
   if (w.endsWith("'s")) w = w.slice(0, -2);
-  if (data.words[w]) return w;
-  const f = data.forms[w];
-  if (f && data.words[f]) return f;
+  if (hasOwn.call(data.words, w)) return w;
+  const f = hasOwn.call(data.forms, w) ? data.forms[w] : undefined;
+  if (f && hasOwn.call(data.words, f)) return f;
   return null;
 }
 

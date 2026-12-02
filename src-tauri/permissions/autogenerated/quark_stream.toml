@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-quark-stream"
+description = "Enables the quark_stream command without any pre-configured scope."
+commands.allow = ["quark_stream"]
+
+[[permission]]
+identifier = "deny-quark-stream"
+description = "Denies the quark_stream command without any pre-configured scope."
+commands.deny = ["quark_stream"]

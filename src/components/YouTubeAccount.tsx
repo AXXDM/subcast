@@ -1,5 +1,5 @@
 // Signing in to YouTube inside SubCast (ytlogin.rs), for videos YouTube only plays after its "not a bot" check.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, errorText } from "../lib/api";
 import { useStore } from "../store";
@@ -8,10 +8,16 @@ import { t } from "../lib/i18n";
 /** Opens the sign-in window and calls `onDone` once the listener is signed in. */
 export function useYouTubeSignIn(onDone: () => void) {
   const [waiting, setWaiting] = useState(false);
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
   useEffect(() => {
     if (!waiting) return;
-    const off = listen("youtube-signed-in", () => { setWaiting(false); onDone(); });
-    return () => { void off.then((f) => f()); };
+    const offDone = listen("youtube-signed-in", () => { setWaiting(false); onDoneRef.current(); });
+    const offClosed = listen("youtube-sign-in-closed", () => {
+      setWaiting(false);
+      void api.youtubeSignedIn().then((ok) => { if (ok) onDoneRef.current(); }).catch(() => {});
+    });
+    return () => { void offDone.then((f) => f()); void offClosed.then((f) => f()); };
   }, [waiting]);
   const start = async () => {
     try { await api.youtubeSignIn(); setWaiting(true); }

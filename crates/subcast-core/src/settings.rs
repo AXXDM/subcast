@@ -1,5 +1,7 @@
 //! Settings defaults, dot-path inspection/mutation, and provider/ASR/TTS resolution aligned with `src/lib/settings.ts`.
-use crate::{agents, cloud, ctx::CoreCtx, llm, ops, speech};
+#[cfg(feature = "desktop")]
+use crate::{agents, cloud, speech};
+use crate::{ctx::CoreCtx, llm, ops};
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -132,8 +134,9 @@ pub fn defaults_json() -> Value {
     m.insert("providers".into(), Value::Object(providers));
     m.insert("cloudAsr".into(), Value::Object(cloud_asr));
     m.insert("ttsServices".into(), Value::Object(tts_services));
-    let kvs: [(&str, Value); 39] = [
+    let kvs: [(&str, Value); 42] = [
         ("chatProvider", "deepseek".into()),
+        ("guideProvider", "".into()),
         ("translateProvider", "deepseek".into()),
         ("translateMode", "auto".into()),
         ("onboarded", false.into()),
@@ -152,6 +155,8 @@ pub fn defaults_json() -> Value {
         ("ttsVoice", "zh_female_vv_uranus_bigtts".into()),
         ("ttsResource", "seed-tts-2.0".into()),
         ("chatModel", "".into()),
+        ("guideModel", "".into()),
+        ("translateModel", "".into()),
         ("chatPrompt", "".into()),
         ("chatPromptOn", true.into()),
         ("quickPrompts", Value::Null),
@@ -177,6 +182,17 @@ pub fn defaults_json() -> Value {
         m.insert(k.into(), v);
     }
     m.insert("shareTranscripts".into(), true.into());
+    m.insert("sync".into(), json!({
+        "icloudEnabled": false,
+        "icloudDir": "",
+        "webdavEnabled": false,
+        "webdavUrl": "",
+        "webdavPath": "/SubCast",
+        "webdavUsername": "",
+        "autoSync": true,
+        "syncProgress": true,
+        "syncContent": true
+    }));
     Value::Object(m)
 }
 
@@ -267,6 +283,7 @@ pub struct ResolvedProvider {
 }
 
 fn resolve_id_from_settings(s: &Value, id: &str, model_override: Option<&str>) -> Option<ResolvedProvider> {
+    #[cfg(feature = "desktop")]
     if let Some(kind_name) = id.strip_prefix("cli-") {
         if agents::Kind::parse(kind_name).is_some() {
             let p = &s["providers"][id];
@@ -323,8 +340,13 @@ fn resolve_id_from_settings(s: &Value, id: &str, model_override: Option<&str>) -
 
 pub fn provider_ready(r: &ResolvedProvider) -> bool {
     if r.provider.protocol == "cli" {
+        #[cfg(feature = "desktop")]
+        {
         let kind = agents::Kind::parse(r.provider.id.trim_start_matches("cli-"));
         return kind.and_then(agents::path_of).is_some();
+        }
+        #[cfg(not(feature = "desktop"))]
+        return false;
     }
     !r.provider.model.is_empty()
         && !r.provider.base_url.is_empty()
@@ -346,15 +368,41 @@ pub fn resolve_chat_provider(ctx: &CoreCtx, id_override: Option<&str>, model_ove
         .ok_or_else(|| anyhow!("请先在设置里连接 AI 模型"))
 }
 
+pub fn resolve_guide_provider(ctx: &CoreCtx, id_override: Option<&str>, model_override: Option<&str>) -> Result<ResolvedProvider> {
+    let s = load_effective(ctx)?;
+    let guide_p = s["guideProvider"].as_str().filter(|x| !x.is_empty());
+    let id = id_override
+        .filter(|x| !x.is_empty())
+        .or(guide_p)
+        .or_else(|| s["chatProvider"].as_str())
+        .unwrap_or("deepseek");
+    let guide_model = if id_override.is_none() {
+        model_override
+            .filter(|x| !x.is_empty())
+            .or_else(|| s["guideModel"].as_str().filter(|x| !x.is_empty()))
+            .or_else(|| if guide_p.is_none() { s["chatModel"].as_str().filter(|x| !x.is_empty()) } else { None })
+    } else {
+        model_override
+    };
+    resolve_id_from_settings(&s, id, guide_model)
+        .ok_or_else(|| anyhow!("请先在设置里连接 AI 模型"))
+}
+
 pub fn resolve_translate_provider(ctx: &CoreCtx, id_override: Option<&str>, model_override: Option<&str>) -> Option<ResolvedProvider> {
     let s = load_effective(ctx).ok()?;
     let id = id_override
         .filter(|x| !x.is_empty())
         .or_else(|| s["translateProvider"].as_str())
         .unwrap_or("deepseek");
-    resolve_id_from_settings(&s, id, model_override)
+    let tr_model = if id_override.is_none() {
+        model_override.filter(|x| !x.is_empty()).or_else(|| s["translateModel"].as_str().filter(|x| !x.is_empty()))
+    } else {
+        model_override
+    };
+    resolve_id_from_settings(&s, id, tr_model)
 }
 
+#[cfg(feature = "desktop")]
 pub fn resolve_cloud_asr(ctx: &CoreCtx, engine_id: Option<&str>, model_override: Option<&str>) -> Result<Option<cloud::CloudAsr>> {
     let s = load_effective(ctx)?;
     let engine = engine_id
@@ -375,6 +423,7 @@ pub fn resolve_cloud_asr(ctx: &CoreCtx, engine_id: Option<&str>, model_override:
     Ok(Some(cfg))
 }
 
+#[cfg(feature = "desktop")]
 pub fn resolve_tts_request(
     ctx: &CoreCtx,
     text: &str,

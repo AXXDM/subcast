@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-quark-status"
+description = "Enables the quark_status command without any pre-configured scope."
+commands.allow = ["quark_status"]
+
+[[permission]]
+identifier = "deny-quark-status"
+description = "Denies the quark_status command without any pre-configured scope."
+commands.deny = ["quark_status"]

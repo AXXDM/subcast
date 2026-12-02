@@ -35,6 +35,12 @@ fn build(proxy: &str) -> Result<reqwest::Client> {
 pub fn set_proxy(proxy: &str) -> Result<()> {
     let client = build(proxy)?;
     *CLIENT.write() = (proxy.trim().to_string(), client);
+    #[cfg(feature = "desktop")]
+    crate::hlsproxy::clear_caches();
+    #[cfg(feature = "desktop")]
+    crate::asr::streams::clear();
+    #[cfg(feature = "desktop")]
+    crate::asr::reset_cookie_hint();
     Ok(())
 }
 
