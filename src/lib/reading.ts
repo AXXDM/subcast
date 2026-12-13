@@ -6,6 +6,7 @@ import { useStore } from "../store";
 import { POSTER_FONTS, loadCss } from "./poster";
 import { t } from "./i18n";
 import type { Settings } from "./settings";
+import { normalizeSubColor } from "./subtitleColors";
 
 export const SUB_SCALE = { s: 0.86, m: 1, l: 1.18, xl: 1.38 } as const;
 /** Subtitle fonts: the system's, or the poster's open-source ones (loaded from a CDN when picked). */
@@ -36,6 +37,16 @@ const clampScale = (v: number) => Math.round(Math.min(SCALE_MAX, Math.max(SCALE_
 export function setSubScale(v: number) {
   const scale = clampScale(v);
   void useStore.getState().saveSettings({ subtitleScale: scale }, true);
+  return scale;
+}
+
+/** Chinese line size set independently (pins original line scale if not yet split, for direct-manipulation editing). */
+export function setZhOnlyScale(v: number) {
+  const s = useStore.getState().settings;
+  const scale = clampScale(v);
+  const patch: Partial<Settings> = { subtitleScale: scale };
+  if (s.subtitleOrigScale == null) patch.subtitleOrigScale = origScale(s);
+  void useStore.getState().saveSettings(patch, true);
   return scale;
 }
 
@@ -74,6 +85,8 @@ export function useReadingSettings() {
     subtitleFont: x.settings.subtitleFont,
     subtitleLook: x.settings.subtitleLook,
     subtitleOrder: x.settings.subtitleOrder,
+    subtitleZhColor: x.settings.subtitleZhColor,
+    subtitleOrigColor: x.settings.subtitleOrigColor,
     chatSize: x.settings.chatSize,
     chatScale: x.settings.chatScale,
     audioNextLine: x.settings.audioNextLine,
@@ -95,6 +108,12 @@ export function useReadingSettings() {
     document.documentElement.dataset.subLook = s.subtitleLook ?? "outline";
     document.documentElement.dataset.subOrder = s.subtitleOrder ?? "zh-first";
     document.documentElement.dataset.nextLine = s.audioNextLine ? "on" : "off";
+    const zhColor = normalizeSubColor(s.subtitleZhColor);
+    const origColor = normalizeSubColor(s.subtitleOrigColor);
+    if (zhColor) root.setProperty("--sub-zh-color", zhColor);
+    else root.removeProperty("--sub-zh-color");
+    if (origColor) root.setProperty("--sub-orig-color", origColor);
+    else root.removeProperty("--sub-orig-color");
 
     const rf = s.readFont && s.readFont !== "sans" ? POSTER_FONTS.find((x) => x.id === s.readFont) : null;
     if (rf?.css) void loadCss(rf.css).catch(() => {});
@@ -103,7 +122,7 @@ export function useReadingSettings() {
     root.setProperty("--read-leading", READ_LEADING[s.readLeading ?? "normal"]);
     document.documentElement.dataset.readPaper = s.readPaper ?? "default";
     document.documentElement.dataset.readStamps = s.readStamps ?? "show";
-  }, [s.subtitleSize, s.subtitleScale, s.subtitleOrigScale, s.subtitleLift, s.subtitleFont, s.subtitleLook, s.subtitleOrder, s.chatSize, s.chatScale, s.audioNextLine, s.readFont, s.readSize, s.readLeading, s.readPaper, s.readStamps]);
+  }, [s.subtitleSize, s.subtitleScale, s.subtitleOrigScale, s.subtitleLift, s.subtitleFont, s.subtitleLook, s.subtitleOrder, s.subtitleZhColor, s.subtitleOrigColor, s.chatSize, s.chatScale, s.audioNextLine, s.readFont, s.readSize, s.readLeading, s.readPaper, s.readStamps]);
 
   useEffect(() => {
     if (s.readStamps !== "hide") {

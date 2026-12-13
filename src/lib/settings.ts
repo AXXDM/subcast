@@ -141,6 +141,10 @@ export interface Settings {
   subtitleSize?: "s" | "m" | "l" | "xl";
   subtitleFont?: "system" | "serif" | "kai" | "sans";
   subtitleLook?: "box" | "outline";
+  /** Video subtitle color for the Chinese / translation line (hex, e.g. "#ffd54f"); unset = default white. */
+  subtitleZhColor?: string;
+  /** Video subtitle color for the original-language line (hex, e.g. "#7dd3fc"); unset = default white. */
+  subtitleOrigColor?: string;
   /** Subtitle size as a multiplier, set from the video's "Aa" (0.7–2); wins over `subtitleSize` when set. */
   subtitleScale?: number;
   /** The original-language line's size multiplier (0.7–2); unset = follows `subtitleScale`. */
