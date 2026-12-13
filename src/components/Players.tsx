@@ -4,13 +4,14 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Check, ExternalLink, HardDriveDownload, ListMusic, Loader2, Maximize2, Minimize2, Pause, Play, RotateCcw, RotateCw, Scissors, SlidersHorizontal, Volume1, Volume2, VolumeX } from "lucide-react";
 import { followVolume, gainOf, setLevel, toggleMute, useVolume } from "../lib/volume";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { switchToOriginalAudio, toggleTheater, wantsOriginalAudio } from "../lib/playerActions";
 import { api, browserLocked, isBotCheck, needsBrowserAccess, signInExpired, type Episode } from "../lib/api";
 import { chapterAt, type Chapter } from "../lib/chapters";
 import { useClipMark } from "../lib/clipMark";
 import { useYouTubeSignIn } from "./YouTubeAccount";
 import { BrowserAccess } from "./BrowserAccess";
 import { SleepTimerPopover } from "./SleepTimerPopover";
+import { SubtitleTune } from "./SubtitleTune";
 import { DubButton } from "./DubButton";
 import { useLab } from "../lib/labs";
 import { Popover } from "./Popover";
@@ -67,19 +68,7 @@ function markBlocked(videoId?: string) {
   try { localStorage.setItem(BLOCKED_KEY, JSON.stringify([...blockedIds(), videoId].slice(-500))); } catch { /* storage unavailable */ }
 }
 
-// Videos the listener switched to the original audio (YouTube's embedded player picks an AI dub by region or
-// language and has no audio menu here): played through the direct stream, which keeps only the original track.
-const ORIGINAL_KEY = "subcast-yt-original";
-function originalIds(): string[] { try { return JSON.parse(localStorage.getItem(ORIGINAL_KEY) ?? "[]"); } catch { return []; } }
-export const wantsOriginalAudio = (videoId?: string) => !!videoId && originalIds().includes(videoId);
-/** Asks the video on screen to switch to its original audio (SubtitleTune's "换成原声"). */
-export function switchToOriginalAudio(videoId?: string) {
-  if (!videoId) return;
-  if (!wantsOriginalAudio(videoId)) {
-    try { localStorage.setItem(ORIGINAL_KEY, JSON.stringify([...originalIds(), videoId].slice(-500))); } catch { /* storage unavailable */ }
-  }
-  window.dispatchEvent(new CustomEvent("subcast-original-audio", { detail: videoId }));
-}
+export { switchToOriginalAudio, toggleTheater, wantsOriginalAudio };
 
 /** Playback asked for, sound not there yet: the controls show it, and say more if it takes long. */
 export const waiting = (on: boolean) => {
@@ -1149,22 +1138,12 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
       {theater && (
         <div className="theater-bar" onClick={(e) => e.stopPropagation()}>
           <p className="theater-title clamp1">{titleZh ?? ep.title}</p>
-          <Controls compact />
+          <Controls compact video />
           <button className="icon-btn theater-exit" title={t("退出全屏（Esc）")} aria-label={t("退出全屏")} onClick={() => toggleTheater(false)}><Minimize2 size={16} /></button>
         </div>
       )}
     </div>
   );
-}
-
-/** Full screen for the video: the window goes full screen and the video fills it, with its subtitles. A layout
- *  mode rather than the element Fullscreen API, which the macOS WebView doesn't enable. */
-export function toggleTheater(on?: boolean) {
-  const s = useStore.getState();
-  const next = on ?? !s.theater;
-  if (next && !document.querySelector(".video")) return false;
-  s.set({ theater: next });
-  void getCurrentWindow().setFullscreen(next).catch(() => {});
 }
 
 /** The poster over a video that hasn't started. While play is loading its button spins (a pause on hover: a click
@@ -1786,7 +1765,8 @@ export function Controls({ compact = false, video = false, chapters }: { compact
   const queueLen = useLibrary((s) => s.queue.length);
   // Whole seconds: the clock and bar move once a second instead of re-rendering on every time update.
   // The bar and clock follow the player's own clock (`rawTime`), which can differ from subtitle time.
-  const { currentId, time, length, playing, player, playbackRate, skipBack, skipForward, loadingSince } = useStore(useShallow((s) => ({
+  const { current, currentId, time, length, playing, player, playbackRate, skipBack, skipForward, loadingSince } = useStore(useShallow((s) => ({
+    current: s.current,
     currentId: s.current?.id,
     time: Math.floor(s.rawTime ?? s.time),
     length: s.length,
@@ -1929,6 +1909,7 @@ export function Controls({ compact = false, video = false, chapters }: { compact
       <span className="time">{length ? clock(length) : "--:--"}</span>
       <VolumeControl />
       <RateMenu rate={playbackRate} max={player?.maxRate} />
+      <SubtitleTune ep={current ?? undefined} variant="bar" video={video} />
       {!compact && dubLab && <DubButton />}
       <SleepTimerPopover compact={compact} />
       <Tooltip label={t("播放列表")} shortcut="Q">

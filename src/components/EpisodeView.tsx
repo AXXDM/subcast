@@ -301,7 +301,7 @@ function SubtitleOverlay({ ep }: { ep: Episode }) {
   // While it transcribes, the live lines show (and "识别中" when playback has caught up).
   const has = useCueTrack(ep.id) != null;
   if (!has) return null;
-  return <><SubtitleLine ep={ep} /><SubtitleTune ep={ep} /></>;
+  return <><SubtitleLine ep={ep} /><SubtitleTune ep={ep} video /></>;
 }
 
 /** The line being spoken, over the video. Dragging it moves the subtitles up or down (kept for every video); a
@@ -1113,7 +1113,7 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
               <CoverPlay ep={ep} isCurrent={isCurrent} onToggle={coverToggle} />
               <div className="audio-sub">
                 <AudioSubtitles ep={ep} />
-                {transcript && <SubtitleTune ep={ep} />}
+                {transcript && <SubtitleTune ep={ep} video={false} />}
               </div>
             </div>
           )}

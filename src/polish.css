@@ -1043,17 +1043,20 @@ body.mini-dragging iframe {
 }
 
 .video.theater .rate-pop,
-.video.theater .sub-tune-pop {
+.video.theater .sub-tune-pop,
+.ui-portal-pop.sub-tune-pop.in-theater,
+body:has(.video.theater) .ui-portal-pop.rate-pop {
   --panel: #1d1e22;
   --text: #f0f0f2;
   --text-2: #b9bac2;
   --muted: #82848f;
   --soft: rgba(255, 255, 255, 0.08);
+  --soft-hover: rgba(255, 255, 255, 0.14);
   --line: rgba(255, 255, 255, 0.12);
   --line-strong: rgba(255, 255, 255, 0.18);
   --accent: #ff7744;
   --accent-text: #ffab88;
-  background: rgba(24, 25, 29, 0.92);
+  background: rgba(24, 25, 29, 0.94);
   color: #f0f0f2;
   border-color: rgba(255, 255, 255, 0.14);
 }
