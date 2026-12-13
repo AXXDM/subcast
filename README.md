@@ -38,6 +38,12 @@ Listen to overseas podcasts and YouTube with bilingual subtitles, deep reads and
 | Windows 10/11 | [SubCast-windows-setup.exe](https://subcast.qiaomu.ai/download/latest/SubCast-windows-setup.exe) | [下载](https://github.com/joeseesun/subcast/releases/latest/download/SubCast-windows-setup.exe) |
 | Linux | [AppImage](https://subcast.qiaomu.ai/download/latest/SubCast-linux.AppImage) · [deb](https://subcast.qiaomu.ai/download/latest/SubCast-linux.deb) · [rpm](https://subcast.qiaomu.ai/download/latest/SubCast-linux.rpm) | [AppImage](https://github.com/joeseesun/subcast/releases/latest/download/SubCast-linux.AppImage) · [deb](https://github.com/joeseesun/subcast/releases/latest/download/SubCast-linux.deb) |
 
+macOS 也可通过 Homebrew 一行安装（自动匹配 Apple 芯片 / Intel）：
+
+```bash
+brew install --cask joeseesun/tap/subcast
+```
+
 - macOS 安装包已签名并经过 Apple 公证，双击就能打开。不确定是哪种芯片：点左上角苹果菜单 › 关于本机，「芯片」写 Apple M 开头的选 Apple 芯片。
 - Windows 安装包还没有代码签名，第一次打开时 SmartScreen 会拦一下，点「更多信息 › 仍要运行」。
 - 装好之后会自动更新：新版本在后台下载，重启 App 生效（可在 设置 › 关于 里关闭）。
@@ -159,6 +165,12 @@ Fixed links that always point to the newest version:
 | macOS · Intel | [SubCast-mac-intel.dmg](https://subcast.qiaomu.ai/download/latest/SubCast-mac-intel.dmg) | [download](https://github.com/joeseesun/subcast/releases/latest/download/SubCast-mac-intel.dmg) |
 | Windows 10/11 | [SubCast-windows-setup.exe](https://subcast.qiaomu.ai/download/latest/SubCast-windows-setup.exe) | [download](https://github.com/joeseesun/subcast/releases/latest/download/SubCast-windows-setup.exe) |
 | Linux | [AppImage](https://subcast.qiaomu.ai/download/latest/SubCast-linux.AppImage) · [deb](https://subcast.qiaomu.ai/download/latest/SubCast-linux.deb) · [rpm](https://subcast.qiaomu.ai/download/latest/SubCast-linux.rpm) | [AppImage](https://github.com/joeseesun/subcast/releases/latest/download/SubCast-linux.AppImage) · [deb](https://github.com/joeseesun/subcast/releases/latest/download/SubCast-linux.deb) |
+
+Or install on macOS via Homebrew:
+
+```bash
+brew install --cask joeseesun/tap/subcast
+```
 
 macOS builds are signed and notarized. Windows builds are not code-signed yet: on first launch choose "More info → Run anyway". The app updates itself in the background and applies new versions on restart.
 

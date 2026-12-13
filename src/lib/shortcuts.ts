@@ -6,7 +6,7 @@ import { IS_MAC } from "./i18n";
 
 export type ActionId =
   | "playPause" | "back" | "forward" | "backShort" | "forwardShort" | "prevLine" | "nextLine"
-  | "fullscreen" | "subtitleMode" | "subBigger" | "subSmaller" | "speedUp" | "speedDown" | "mute" | "volumeUp" | "volumeDown"
+  | "fullscreen" | "subtitleMode" | "toggleStamps" | "subBigger" | "subSmaller" | "speedUp" | "speedDown" | "mute" | "volumeUp" | "volumeDown"
   | "snip" | "clipIn" | "clipOut" | "toggleQueue" | "research" | "toggleSidebar" | "togglePanel" | "search" | "settings" | "keysHelp";
 
 export interface ActionDef { id: ActionId; label: string; group: string; keys: string[]; /** Works while typing in a text box. */ global?: boolean }
@@ -31,6 +31,7 @@ export const ACTIONS: ActionDef[] = [
   { id: "clipIn", label: tk("设高光起点"), group: tk("视频与字幕"), keys: ["I"] },
   { id: "clipOut", label: tk("设高光终点"), group: tk("视频与字幕"), keys: ["O"] },
   { id: "subtitleMode", label: tk("切换字幕：双语 / 中文 / 原文"), group: tk("视频与字幕"), keys: ["C"] },
+  { id: "toggleStamps", label: tk("显示 / 隐藏文中时间戳"), group: tk("视频与字幕"), keys: ["T"] },
   { id: "subBigger", label: tk("字幕变大"), group: tk("视频与字幕"), keys: ["Mod+="] },
   { id: "subSmaller", label: tk("字幕变小"), group: tk("视频与字幕"), keys: ["Mod+-"] },
   { id: "toggleSidebar", label: tk("显示 / 收起侧栏"), group: tk("窗口"), keys: ["Mod+B"], global: true },

@@ -6,8 +6,8 @@ import { Store } from './store.js';
 import { RateLimiter } from './ratelimit.js';
 import { VERSION } from './config.js';
 import {
-  HttpError, validateExistsKeys, validateGuide, validateKeys, validateQueryLang, validateReport, validateUpload,
-  validateVersionId,
+  HttpError, validateArticle, validateChapters, validateExistsKeys, validateGuide, validateKeys, validateQueryLang,
+  validateReport, validateUpload, validateVersionId,
 } from './validate.js';
 
 const gzipAsync = promisify(gzipCb);
@@ -214,6 +214,36 @@ export function createApp(config) {
     return send(req, res, 200, out, { 'Cache-Control': 'no-store' });
   }
 
+  async function articleLookup(req, res, _match, url) {
+    limit(req, 'lookup');
+    const lang = validateQueryLang(url.searchParams.get('lang'));
+    const hit = store.article(validateKeys(url.searchParams.getAll('key')), lang);
+    if (!hit) return send(req, res, 404, { error: 'not_found' }, { 'Cache-Control': 'no-store' });
+    return send(req, res, 200, hit, { 'Cache-Control': 'public, max-age=300' });
+  }
+
+  async function articleUpload(req, res) {
+    limit(req, 'upload');
+    const out = store.uploadArticle(validateArticle(await readJson(req, res, 512 * 1024)));
+    res.logNote = `article=${out.action}`;
+    return send(req, res, 200, out, { 'Cache-Control': 'no-store' });
+  }
+
+  async function chaptersLookup(req, res, _match, url) {
+    limit(req, 'lookup');
+    const lang = validateQueryLang(url.searchParams.get('lang'));
+    const hit = store.chapters(validateKeys(url.searchParams.getAll('key')), lang);
+    if (!hit) return send(req, res, 404, { error: 'not_found' }, { 'Cache-Control': 'no-store' });
+    return send(req, res, 200, hit, { 'Cache-Control': 'public, max-age=300' });
+  }
+
+  async function chaptersUpload(req, res) {
+    limit(req, 'upload');
+    const out = store.uploadChapters(validateChapters(await readJson(req, res, 64 * 1024)));
+    res.logNote = `chapters=${out.action}`;
+    return send(req, res, 200, out, { 'Cache-Control': 'no-store' });
+  }
+
   async function upload(req, res) {
     limit(req, 'upload');
     const body = await readJson(req, res, config.maxBodyBytes);
@@ -307,6 +337,8 @@ export function createApp(config) {
     { path: /^\/api\/v1\/transcripts$/, methods: { GET: lookup, POST: upload } },
     { path: /^\/api\/v1\/transcripts\/exists$/, methods: { POST: exists } },
     { path: /^\/api\/v1\/guides$/, methods: { GET: guideLookup, POST: guideUpload } },
+    { path: /^\/api\/v1\/articles$/, methods: { GET: articleLookup, POST: articleUpload } },
+    { path: /^\/api\/v1\/chapters$/, methods: { GET: chaptersLookup, POST: chaptersUpload } },
     { path: /^\/api\/v1\/sync\/([^/]+)\/snapshot$/, methods: { GET: (req, res, m) => syncSnapshotGet(req, res, m[1]), PUT: (req, res, m) => syncSnapshotPut(req, res, m[1]) } },
     { path: /^\/api\/v1\/sync\/([^/]+)\/episodes\/([^/]+)$/, methods: { GET: (req, res, m) => syncEpisodeGet(req, res, m[1], m[2]), PUT: (req, res, m) => syncEpisodePut(req, res, m[1], m[2]) } },
     { path: /^\/api\/v1\/sync\/([^/]+)$/, methods: { DELETE: (req, res, m) => syncSpaceDelete(req, res, m[1]) } },

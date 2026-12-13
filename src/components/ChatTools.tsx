@@ -4,8 +4,9 @@ import { createPortal } from "react-dom";
 import { BookOpen, Check, ChevronsUpDown, Clock, Cpu, LayoutGrid, Languages, Lightbulb, ListTree, MessageCircleQuestion, MessageSquareText, Pencil, Plus, Quote, Scale, Search, Settings2, Share2, Sparkles, Terminal, Trash2, TrendingUp, User, Wrench } from "lucide-react";
 import { api, type Provider } from "../lib/api";
 import { PROMPT_HINTS, quickPrompts, type QuickPrompt } from "../lib/settings";
-import { providerFor, useStore } from "../store";
+import { defaultModelOf, defaultProviderId, providerFor, useStore } from "../store";
 import { Modal } from "./Chrome";
+import { Popover } from "./Popover";
 import { Tooltip } from "./Tooltip";
 import { t } from "../lib/i18n";
 
@@ -46,20 +47,23 @@ export function useChatModels(): Group[] | null {
     let live = true;
     // Local agents (Claude Code and the like) have no model of their own set: "" means the agent's default.
     const found = new Set((agents ?? []).filter((f) => f.login !== "needsLogin").map((f) => agentProviderId(f.kind)));
+    const effChatId = settings.chatProvider || defaultProviderId(settings);
+    const effChatModel = settings.chatModel || (!settings.chatProvider ? defaultModelOf(settings) : "");
+    const effTransId = settings.translateProvider || defaultProviderId(settings);
     const ps = Object.values(settings.providers).filter((p) => p.protocol === "cli" ? found.has(p.id) : p.baseUrl && p.model);
-    const inUse = (p: Provider) => p.id === settings.chatProvider || p.id === settings.translateProvider;
+    const inUse = (p: Provider) => p.id === effChatId || p.id === effTransId;
     void Promise.all(ps.map((p) => (p.protocol === "cli" ? Promise.resolve(true) : p.needsKey ? api.hasApiKey(p.id) : Promise.resolve(inUse(p))))).then((ok) => {
       if (!live) return;
-      const usable = ps.filter((_, i) => ok[i]).sort((a, b) => Number(b.id === settings.chatProvider) - Number(a.id === settings.chatProvider));
+      const usable = ps.filter((_, i) => ok[i]).sort((a, b) => Number(b.id === effChatId) - Number(a.id === effChatId));
       setGroups(usable.map((p) => ({
         provider: p,
         models: p.protocol === "cli"
-          ? ["", ...new Set([...(p.id === settings.chatProvider && settings.chatModel ? [settings.chatModel] : []), ...(p.models ?? [])])].filter((m, i) => i === 0 || m)
-          : [...new Set([p.model, ...(p.id === settings.chatProvider && settings.chatModel ? [settings.chatModel] : []), ...(p.models ?? [])])].filter(Boolean),
+          ? ["", ...new Set([...(p.id === effChatId && effChatModel ? [effChatModel] : []), ...(p.models ?? [])])].filter((m, i) => i === 0 || m)
+          : [...new Set([p.model, ...(p.id === effChatId && effChatModel ? [effChatModel] : []), ...(p.models ?? [])])].filter(Boolean),
       })));
     });
     return () => { live = false; };
-  }, [settings.providers, settings.chatProvider, settings.translateProvider, settings.chatModel, open, agents]);
+  }, [settings.providers, settings.defaultProvider, settings.defaultModel, settings.chatProvider, settings.translateProvider, settings.chatModel, open, agents]);
   return groups;
 }
 
@@ -197,7 +201,15 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
   const choose = (o: { provider: Provider; model: string }) => {
     recordRecentModel(o.provider.id, o.model);
     setRecent(readRecentModels());
-    void saveSettings({ chatProvider: o.provider.id, chatModel: o.model === o.provider.model ? "" : o.model, modelChosen: true });
+    const defId = defaultProviderId(settings);
+    const defM = defaultModelOf(settings) || settings.providers[defId]?.model || "";
+    const pickedModel = o.model === o.provider.model ? "" : o.model;
+    const sameAsDefault = o.provider.id === defId && (o.model || o.provider.model) === defM;
+    void saveSettings({
+      chatProvider: sameAsDefault ? "" : o.provider.id,
+      chatModel: sameAsDefault ? "" : pickedModel,
+      modelChosen: true,
+    });
     close();
   };
   const onKey = (e: React.KeyboardEvent) => {
@@ -346,31 +358,30 @@ export function PromptMenu({ onPick, onManage, disabled }: { onPick: (body: stri
   const items = quickPrompts(settings).filter((p) => p.enabled);
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const h = (e: PointerEvent) => { if (!wrap.current?.contains(e.target as Node)) setOpen(false); };
-    const k = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); setOpen(false); } };
-    document.addEventListener("pointerdown", h);
-    window.addEventListener("keydown", k, true);
-    return () => { document.removeEventListener("pointerdown", h); window.removeEventListener("keydown", k, true); };
-  }, [open]);
   return (
     <div className="mp" ref={wrap}>
       <Tooltip label={t("快捷提示词")} disabled={open}>
         <button type="button" className="icon-btn sm" aria-label={t("快捷提示词")} aria-haspopup="menu" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)}><MessageSquareText size={16} /></button>
       </Tooltip>
-      {open && (
-        <div className="mp-pop prompts" role="menu">
-          <div className="mp-list">
-            {!items.length && <p className="mp-empty">{t("还没有快捷提示词")}</p>}
-            {items.map((p) => {
-              const Icon = promptIcon(p.id);
-              return <button key={p.id} type="button" role="menuitem" className="pm-row" onClick={() => { setOpen(false); onPick(p.body); }}><Icon size={14} /><span>{p.title}</span></button>;
-            })}
-          </div>
-          <button type="button" className="mp-foot" onClick={() => { setOpen(false); onManage(); }}><Settings2 size={14} /> {t("管理提示词")}</button>
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={wrap}
+        align="left"
+        side="top"
+        gap={8}
+        className="mp-pop prompts"
+        role="menu"
+      >
+        <div className="mp-list">
+          {!items.length && <p className="mp-empty">{t("还没有快捷提示词")}</p>}
+          {items.map((p) => {
+            const Icon = promptIcon(p.id);
+            return <button key={p.id} type="button" role="menuitem" className="pm-row" onClick={() => { setOpen(false); onPick(p.body); }}><Icon size={14} /><span>{p.title}</span></button>;
+          })}
         </div>
-      )}
+        <button type="button" className="mp-foot" onClick={() => { setOpen(false); onManage(); }}><Settings2 size={14} /> {t("管理提示词")}</button>
+      </Popover>
     </div>
   );
 }

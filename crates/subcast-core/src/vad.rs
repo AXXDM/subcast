@@ -210,7 +210,7 @@ pub fn split_audio_chunks(
     out
 }
 
-fn tokenize_words_for_timing(sentence: &str) -> Vec<String> {
+pub(crate) fn tokenize_words_for_timing(sentence: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     for c in sentence.chars() {
@@ -329,11 +329,11 @@ pub fn align_sentences_to_audio(
             } else {
                 time_at_mass(m_lo + m_span * (t_acc / tok_total)).clamp(w_prev, rel_e)
             };
-            words.push(WordTiming {
-                s: chunk_start + w_prev,
-                e: chunk_start + w_next.max(w_prev + 0.02),
-                w: tok,
-            });
+            words.push(WordTiming::new(
+                chunk_start + w_prev,
+                chunk_start + w_next.max(w_prev + 0.02),
+                tok,
+            ));
             w_prev = w_next;
         }
         out.push(Segment { speaker: None,

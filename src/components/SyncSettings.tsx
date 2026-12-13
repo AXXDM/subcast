@@ -2,7 +2,7 @@
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { Check, Cloud, Copy, Eye, EyeOff, FolderOpen, Globe, Loader2, QrCode, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import { Check, ChevronDown, Cloud, Copy, Eye, EyeOff, FolderOpen, Globe, Loader2, QrCode as QrIcon, RefreshCw, ShieldCheck, Smartphone, Trash2 } from "lucide-react";
 import { api, errorText, type BackendSyncSummary, type CloudPairingInfo } from "../lib/api";
 import { ask } from "../lib/confirm";
 import { IS_MAC, t, tr } from "../lib/i18n";
@@ -10,6 +10,8 @@ import { DEFAULT_SYNC, type SyncSettings as SyncCfg } from "../lib/settings";
 import { useSyncState } from "../lib/sync";
 import { useStore } from "../store";
 import { KeyRow, NO_AUTO } from "./KeyField";
+import { MobileAppCard } from "./MobileAppCard";
+import { QrCode } from "./QrCode";
 import { Tooltip } from "./Tooltip";
 
 const WEBDAV_ACCOUNT = "sync.webdav";
@@ -59,6 +61,7 @@ export function SyncSettings() {
     run: s.run,
   })));
   const sync: SyncCfg = { ...DEFAULT_SYNC, ...(settings.sync ?? {}) };
+  const [showApp, setShowApp] = useState(false);
   const [tab, setTab] = useState<"cloud" | "icloud" | "webdav">(() => {
     if (sync.cloudEnabled) return "cloud";
     if (sync.webdavEnabled && !sync.icloudEnabled) return "webdav";
@@ -94,6 +97,10 @@ export function SyncSettings() {
       <div className="sync-head">
         <p className="sync-sub-title">{t("跨设备同步（与移动版互通）")}</p>
         <p className="muted small">{t("在桌面版与移动版之间同步订阅列表、自定义节目名、播放进度以及导读、精读与问答。")}</p>
+        <button type="button" className="link-btn small sync-get-app" aria-expanded={showApp} onClick={() => setShowApp((v) => !v)}>
+          <Smartphone size={13} />{t("手机上还没装声渡？")}<ChevronDown size={13} className={showApp ? "rot" : ""} />
+        </button>
+        {showApp && <MobileAppCard hint={t("先扫这个码装好手机版，再回到「云同步」扫配对码")} />}
       </div>
       <div className="engine-switch sync-cards">
         <button
@@ -101,7 +108,7 @@ export function SyncSettings() {
           className={`engine ${tab === "cloud" ? "on" : ""}`}
           onClick={() => setTab("cloud")}
         >
-          <QrCode size={18} />
+          <QrIcon size={18} />
           <div>
             <p className="sync-card-title">
               <span>{t("云同步")}</span>
@@ -192,6 +199,23 @@ export function SyncSettings() {
         <label className="check">
           <input
             type="checkbox"
+            checked={sync.syncAiConfig}
+            onChange={(e) => void patchSync({ syncAiConfig: e.target.checked })}
+          />
+          {t("同时同步 AI 模型配置（各功能服务商与模型，不含 API Key）")}
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={sync.syncApiKeys}
+            disabled={!sync.syncAiConfig}
+            onChange={(e) => void patchSync({ syncApiKeys: e.target.checked })}
+          />
+          {t("同时同步 API Key（云同步端到端加密；iCloud、WebDAV 里以明文存放）")}
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
             checked={sync.autoSync}
             onChange={(e) => void patchSync({ autoSync: e.target.checked })}
           />
@@ -199,44 +223,6 @@ export function SyncSettings() {
         </label>
       </div>
     </div>
-  );
-}
-
-function QrMatrix({ value }: { value: string }) {
-  const [svg, setSvg] = useState<{ count: number; path: string } | null>(null);
-  useEffect(() => {
-    let alive = true;
-    void import("qrcode-generator").then(({ default: qrcode }) => {
-      if (!alive || !value) return;
-      const qr = qrcode(0, "M");
-      qr.addData(value);
-      qr.make();
-      const n = qr.getModuleCount();
-      let d = "";
-      for (let r = 0; r < n; r++) {
-        for (let c = 0; c < n; c++) {
-          if (qr.isDark(r, c)) d += `M${c} ${r}h1v1h-1z`;
-        }
-      }
-      setSvg({ count: n, path: d });
-    }).catch(() => {});
-    return () => { alive = false; };
-  }, [value]);
-
-  if (!svg) return <div className="sync-qr sync-qr-empty" aria-hidden />;
-  const pad = 2;
-  const size = svg.count + pad * 2;
-  return (
-    <svg
-      className="sync-qr"
-      viewBox={`${-pad} ${-pad} ${size} ${size}`}
-      shapeRendering="crispEdges"
-      role="img"
-      aria-label={t("跨设备同步配对二维码")}
-    >
-      <rect x={-pad} y={-pad} width={size} height={size} fill="#ffffff" />
-      <path d={svg.path} fill="#111111" />
-    </svg>
   );
 }
 
@@ -366,7 +352,7 @@ function CloudSyncPanel({
             disabled={busy || working != null}
             onClick={() => void handleCreate()}
           >
-            {working === "create" ? <Loader2 size={13} className="spin" /> : <QrCode size={13} />} {t("开启云同步（生成配对码）")}
+            {working === "create" ? <Loader2 size={13} className="spin" /> : <QrIcon size={13} />} {t("开启云同步（生成配对码）")}
           </button>
         </div>
         <div className="sync-join-box">
@@ -411,7 +397,7 @@ function CloudSyncPanel({
       {info && (
         <div className="sync-cloud-pair">
           <div className="sync-qr-wrap">
-            <QrMatrix value={info.qrUri} />
+            <QrCode value={info.qrUri} label={t("跨设备同步配对二维码")} />
             <span className="small muted">{t("手机扫码加入")}</span>
           </div>
           <div className="sync-code-box">

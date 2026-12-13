@@ -2,6 +2,7 @@
 pub mod agents;
 #[cfg(feature = "desktop")]
 pub mod ai;
+pub mod ai_sync;
 #[cfg(feature = "desktop")]
 pub mod align;
 #[cfg(feature = "desktop")]
@@ -18,6 +19,7 @@ pub mod cloud;
 pub mod ctx;
 pub mod db;
 #[cfg(feature = "desktop")]
+pub mod dub;
 pub mod edge_tts;
 #[cfg(feature = "desktop")]
 pub mod fastclip;
@@ -64,6 +66,10 @@ pub mod vad;
 pub mod videoclip;
 #[cfg(feature = "desktop")]
 pub mod vocab;
+#[cfg(feature = "desktop")]
+pub mod wordalign;
+#[cfg(test)]
+mod wordalign_eval;
 pub mod youtube;
 
 pub use ctx::{CoreCtx, FnSink, NoopSink, ProgressEvent, ProgressSink};

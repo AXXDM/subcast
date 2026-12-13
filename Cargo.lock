@@ -3125,7 +3125,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
  "bitflags 2.13.2",
+ "block2",
  "dispatch2",
+ "libc",
  "objc2",
 ]
 
@@ -4876,7 +4878,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "subcast"
-version = "0.3.22"
+version = "0.3.26"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4884,9 +4886,15 @@ dependencies = [
  "dirs 5.0.1",
  "flate2",
  "futures-util",
+ "gtk",
  "hex",
  "libc",
  "minisign-verify",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-web-kit",
  "parking_lot",
  "rusqlite",
  "serde",
@@ -4903,6 +4911,9 @@ dependencies = [
  "tiny_http",
  "tokio",
  "uuid",
+ "webkit2gtk",
+ "webview2-com",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

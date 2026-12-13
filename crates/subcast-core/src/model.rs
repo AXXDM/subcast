@@ -58,6 +58,19 @@ pub struct WordTiming {
     pub s: f64,
     pub e: f64,
     pub w: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
+    /// UTF-8 byte range [sb, eb) inside the parent Segment.text, when mapped losslessly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eb: Option<u32>,
+}
+
+impl WordTiming {
+    pub fn new(s: f64, e: f64, w: String) -> Self {
+        Self { s, e, w, score: None, sb: None, eb: None }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

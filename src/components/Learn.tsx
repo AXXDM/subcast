@@ -185,8 +185,8 @@ export function WordCard({ target, ep, onClose, className }: { target: CardTarge
     if (!aiOn || saved?.ctx) return;
     let live = true;
     void (async () => {
-      if (!(await llmReady("chat"))) { if (live) setCtxState("none"); return; }
-      const p = providerFor(useStore.getState().settings, "chat");
+      if (!(await llmReady("default"))) { if (live) setCtxState("none"); return; }
+      const p = providerFor(useStore.getState().settings, "default");
       if (!p) { if (live) setCtxState("none"); return; }
       setCtxState("loading");
       try {

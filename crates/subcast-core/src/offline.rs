@@ -33,6 +33,7 @@ pub fn playable_roots(data: &Path) -> Vec<PathBuf> {
         video_cache_dir(data),
         crate::clip::dir(data),
         crate::speech::cache_dir(data),
+        crate::dub::cache_dir(data),
         data.join("work").join("clips"),
     ]
 }

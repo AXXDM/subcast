@@ -4,17 +4,21 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Check, ExternalLink, HardDriveDownload, ListMusic, Loader2, Maximize2, Minimize2, Pause, Play, RotateCcw, RotateCw, Scissors, SlidersHorizontal, Volume1, Volume2, VolumeX } from "lucide-react";
 import { followVolume, gainOf, setLevel, toggleMute, useVolume } from "../lib/volume";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { switchToOriginalAudio, toggleTheater, wantsOriginalAudio } from "../lib/playerActions";
 import { api, browserLocked, errorText, isBotCheck, needsBrowserAccess, signInExpired, type Episode } from "../lib/api";
 import { chapterAt, type Chapter } from "../lib/chapters";
 import { useClipMark } from "../lib/clipMark";
 import { useYouTubeSignIn } from "./YouTubeAccount";
 import { BrowserAccess } from "./BrowserAccess";
 import { SleepTimerPopover } from "./SleepTimerPopover";
+import { SubtitleTune } from "./SubtitleTune";
+import { DubButton } from "./DubButton";
+import { useLab } from "../lib/labs";
+import { Popover } from "./Popover";
 import { Tooltip } from "./Tooltip";
 import { clock } from "../lib/format";
 import { hasProxyChangedSinceLaunch, isYouTubeEmbedUnreachable, loadYouTube, markYouTubeEmbedUnreachable } from "../lib/youtube";
-import { offerPlayer, saveLocalCheckpoint, useStore, withdrawPlayer } from "../store";
+import { offerPlayer, saveLocalCheckpoint, useStore, withdrawPlayer, type PlayerHandle } from "../store";
 import { useClipTools } from "../lib/clipTools";
 import { subtitleModeFor, subtitleModePatch } from "../lib/settings";
 import { IS_MAC, t, tr } from "../lib/i18n";
@@ -64,19 +68,7 @@ function markBlocked(videoId?: string) {
   try { localStorage.setItem(BLOCKED_KEY, JSON.stringify([...blockedIds(), videoId].slice(-500))); } catch { /* storage unavailable */ }
 }
 
-// Videos the listener switched to the original audio (YouTube's embedded player picks an AI dub by region or
-// language and has no audio menu here): played through the direct stream, which keeps only the original track.
-const ORIGINAL_KEY = "subcast-yt-original";
-function originalIds(): string[] { try { return JSON.parse(localStorage.getItem(ORIGINAL_KEY) ?? "[]"); } catch { return []; } }
-export const wantsOriginalAudio = (videoId?: string) => !!videoId && originalIds().includes(videoId);
-/** Asks the video on screen to switch to its original audio (SubtitleTune's "换成原声"). */
-export function switchToOriginalAudio(videoId?: string) {
-  if (!videoId) return;
-  if (!wantsOriginalAudio(videoId)) {
-    try { localStorage.setItem(ORIGINAL_KEY, JSON.stringify([...originalIds(), videoId].slice(-500))); } catch { /* storage unavailable */ }
-  }
-  window.dispatchEvent(new CustomEvent("subcast-original-audio", { detail: videoId }));
-}
+export { switchToOriginalAudio, toggleTheater, wantsOriginalAudio };
 
 /** Playback asked for, sound not there yet: the controls show it, and say more if it takes long. */
 export const waiting = (on: boolean) => {
@@ -142,9 +134,11 @@ const watchedSecs = new Map<string, { secs: number; at: number }>();
 
 /** `raw` is the audio element's clock; the store keeps subtitle time (src/lib/timemap.ts). Returns where the stretch
  *  only this audio has ends, while inside one. */
-function track(ep: Episode, raw: number, length?: number): number | undefined {
+function track(ep: Episode, raw: number, length?: number, owner?: PlayerHandle | null): number | undefined {
+  if (!Number.isFinite(raw) || raw < 0) return;
   const s = useStore.getState();
   if (s.current?.id !== ep.id) return;
+  if (owner !== undefined && s.player !== owner) return;
   noteListening(ep, s.playing);
   const nowPerf = performance.now();
   const prevWatch = watchedSecs.get(ep.id) ?? { secs: 0, at: 0 };
@@ -186,9 +180,7 @@ interface AudioGraph {
   highpass: BiquadFilterNode;
   peaking: BiquadFilterNode;
   compressor: DynamicsCompressorNode;
-  analyser: AnalyserNode;
   gain: GainNode;
-  buf: Float32Array<ArrayBuffer>;
 }
 
 const isLoopbackOrLocal = (url?: string) =>
@@ -206,18 +198,17 @@ const isValidDuration = (d: number) => Number.isFinite(d) && d > 0;
 /** The audio element lives at the app root so playback continues while browsing. */
 export function AudioEngine() {
   const current = useStore((s) => s.current);
-  const { rate, trimSilence, voiceBoost, showSkips, proxy } = useStore(
+  const { rate, voiceBoost, showSkips, proxy } = useStore(
     useShallow((s) => ({
       rate: s.settings.playbackRate,
-      trimSilence: !!s.settings.trimSilence,
       voiceBoost: !!s.settings.voiceBoost,
       showSkips: s.settings.showSkips,
       proxy: s.settings.proxy,
     })),
   );
   const ref = useRef<HTMLAudioElement>(null);
+  const handleRef = useRef<PlayerHandle | null>(null);
   const graphRef = useRef<AudioGraph | null>(null);
-  const silenceSince = useRef(0);
   const outroDone = useRef("");
   const retryTimer = useRef<number | undefined>(undefined);
   const pendingSeek = useRef<number | null>(null);
@@ -229,7 +220,7 @@ export function AudioEngine() {
   // The address is fixed per episode so a download finishing mid-episode does not cut in; it takes over at the next pause.
   const [chosen, setChosen] = useState<{ id: string; src?: string } | null>(null);
   const rawSrc = audio ? (chosen?.id === audio.id ? chosen.src : playable(audio)) : undefined;
-  const needsWebAudio = trimSilence || voiceBoost;
+  const needsWebAudio = voiceBoost;
   const needsProxy = !!rawSrc && !isLoopbackOrLocal(rawSrc) && (needsWebAudio || rawSrc.startsWith("http://") || hasProxyChangedSinceLaunch());
   const [corsProxy, setCorsProxy] = useState<{ orig: string; proxy: string } | null>(null);
   const src = rawSrc && needsProxy && corsProxy?.orig === rawSrc ? corsProxy.proxy : rawSrc;
@@ -237,6 +228,12 @@ export function AudioEngine() {
   const resume = useRef(false);
   /** Subtitle time to carry over to the new file (its first time updates say 0 before it has loaded). */
   const carry = useRef<number | null>(null);
+  /** Subtitle time of what plays now, read from the element: the store's copy lags by up to one time update, so a
+   *  reload carried from it plays the last words again. */
+  const playingAt = () => {
+    const el = ref.current;
+    return audio && el && el.readyState > 0 ? toContent(mapOf(audio.id), el.currentTime).at : useStore.getState().time;
+  };
   /** What a failed load has tried for this episode: one retry of the address, then SubCast's own route to it. */
   const tries = useRef({ id: "", retried: false, routed: false, renewed: false });
 
@@ -278,7 +275,13 @@ export function AudioEngine() {
     const next = playable(audio);
     if (chosen?.id !== audio.id || (!chosen.src && next)) setSrc(next);
   }, [audio?.id, audio?.audioUrl]);
-  useEffect(() => { if (audio && saved && ref.current?.paused !== false) setSrc(playable(audio)); }, [saved]);
+  useEffect(() => {
+    if (!audio || !saved || ref.current?.paused === false) return;
+    const next = playable(audio);
+    if (next === src) return;
+    carry.current = playingAt();
+    setSrc(next);
+  }, [saved]);
 
   // Route remote audio through loopback proxy proactively for Web Audio DSP or plain http:// URLs.
   useEffect(() => {
@@ -292,7 +295,7 @@ export function AudioEngine() {
       if (el && audio && st.current?.id === audio.id) {
         // The swap reloads the element, which resets it to paused: carry the play intent over even when the
         // direct address had not loaded anything yet (play pressed while it was still loading), or it spins forever.
-        if (el.readyState > 0) carry.current = st.time;
+        if (el.readyState > 0) carry.current = playingAt();
         resume.current = !el.paused || st.playing || !!st.loadingSince || resume.current;
       }
       setCorsProxy({ orig: rawSrc, proxy });
@@ -309,7 +312,7 @@ export function AudioEngine() {
     if (was && !needsWebAudio && graphRef.current && audio) {
       const el = ref.current;
       if (el && el.readyState > 0) {
-        carry.current = useStore.getState().time;
+        carry.current = playingAt();
         resume.current = !el.paused || useStore.getState().playing;
       }
       void graphRef.current.ctx.close().catch(() => {});
@@ -319,8 +322,7 @@ export function AudioEngine() {
   }, [needsWebAudio, audio?.id]);
 
   // Close the AudioContext whenever <audio> unmounts or remounts. The element's key carries the episode id, so a
-  // new episode is a new element: a graph left from the last one would analyse silence (trim-silence then speeds
-  // the new episode up for good) and hold the volume (the new element is left at full volume).
+  // new episode is a new element: a graph left from the last one would hold the volume (the new element is left at full volume).
   useEffect(() => {
     return () => {
       if (graphRef.current) {
@@ -360,8 +362,6 @@ export function AudioEngine() {
       const compressor = ctx.createDynamicsCompressor();
       compressor.threshold.value = voiceBoost ? -22 : 0;
       compressor.ratio.value = voiceBoost ? 3.5 : 1;
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 512;
       const gain = ctx.createGain();
       const v = useVolume.getState();
       gain.gain.value = v.muted ? 0 : gainOf(v);
@@ -370,17 +370,14 @@ export function AudioEngine() {
       source.connect(highpass);
       highpass.connect(peaking);
       peaking.connect(compressor);
-      compressor.connect(analyser);
-      analyser.connect(gain);
+      compressor.connect(gain);
       gain.connect(ctx.destination);
       graphRef.current = {
         ctx,
         highpass,
         peaking,
         compressor,
-        analyser,
         gain,
-        buf: new Float32Array(analyser.fftSize),
       };
     } catch {
       // Ignore if MediaElementSource cannot attach cleanly.
@@ -397,42 +394,10 @@ export function AudioEngine() {
     g.compressor.ratio.value = voiceBoost ? 3.5 : 1;
   }, [voiceBoost, audio?.id]);
 
-  // Silence trimming loop: nudges speed to 1.45x on extended dead air without altering pitch jars.
-  useEffect(() => {
-    const el = ref.current;
-    if (!trimSilence || !audio || !el) return;
-    const id = window.setInterval(() => {
-      const g = graphRef.current;
-      if (!g || el.paused || el.readyState < 2) {
-        silenceSince.current = 0;
-        return;
-      }
-      g.analyser.getFloatTimeDomainData(g.buf);
-      let sum = 0;
-      for (let i = 0; i < g.buf.length; i++) sum += g.buf[i] * g.buf[i];
-      const rms = Math.sqrt(sum / g.buf.length);
-      if (rms < 0.012) {
-        if (!silenceSince.current) silenceSince.current = performance.now();
-        else if (performance.now() - silenceSince.current > 450) {
-          const boost = Math.min(3, rate * 1.45);
-          if (Math.abs(el.playbackRate - boost) > 0.05) el.playbackRate = boost;
-        }
-      } else {
-        silenceSince.current = 0;
-        if (Math.abs(el.playbackRate - rate) > 0.05) el.playbackRate = rate;
-      }
-    }, 90);
-    return () => {
-      window.clearInterval(id);
-      silenceSince.current = 0;
-      if (ref.current) ref.current.playbackRate = rate;
-    };
-  }, [trimSilence, audio?.id, rate, audioGen]);
-
   // Auto fallback through loopback proxy if direct audio load stalls > 20s.
   useEffect(() => {
     const el = ref.current;
-    if (!audio || !src || !el || !audio.audioUrl || src !== audio.audioUrl || tries.current.routed) return;
+    if (!audio || !src || !el || !audio.audioUrl || src !== audio.audioUrl || isLoopbackOrLocal(src) || tries.current.routed) return;
     const timer = window.setTimeout(() => {
       if (el.readyState === 0 && !el.paused && useStore.getState().current?.id === audio.id && !tries.current.routed) {
         tries.current.routed = true;
@@ -543,16 +508,12 @@ export function AudioEngine() {
     const timer = window.setTimeout(() => void alignCurrent(), useStore.getState().playing ? 0 : 1500);
     return () => window.clearTimeout(timer);
   }, [audio?.id, hasSubtitles]);
-  // The map fits a downloaded copy: play that one now, from the same line.
+  // The map fits a downloaded copy: register it as the cache. Like any download it takes over at the next pause
+  // (the [saved] effect, onPause), never mid-play: a reload there is a hiccup and replays the last words.
   const alignPath = useStore((s) => (audio && s.align?.id === audio.id ? s.align.path : null));
   useEffect(() => {
-    if (!audio || !alignPath) return;
-    const file = convertFileSrc(alignPath);
-    if (file === src || brokenLocal.has(file)) return;
+    if (!audio || !alignPath || brokenLocal.has(convertFileSrc(alignPath))) return;
     if (!useOffline.getState().saved[audio.id]) noteCached(audio.id, alignPath, useStore.getState().align?.localBytes ?? 0);
-    resume.current = !!ref.current && !ref.current.paused;
-    carry.current = useStore.getState().time;
-    setSrc(file);
   }, [alignPath]);
 
   useEffect(() => {
@@ -579,10 +540,15 @@ export function AudioEngine() {
       setRate: (r: number) => { el.playbackRate = r; },
       episodeId: audio.id,
     };
+    handleRef.current = handle;
     offerPlayer(handle);
     applyVolumeToGraph();
     const offVolume = useVolume.subscribe(applyVolumeToGraph);
-    return () => { offVolume(); withdrawPlayer(handle); };
+    return () => {
+      if (handleRef.current === handle) handleRef.current = null;
+      offVolume();
+      withdrawPlayer(handle);
+    };
   }, [audio?.id, !!src, audioGen]);
 
   useEffect(() => { if (ref.current) ref.current.playbackRate = rate; }, [rate, audio?.id, audioGen]);
@@ -611,7 +577,7 @@ export function AudioEngine() {
         if (intro > 0 && start < intro && (!dur || dur > intro + 15)) start = intro;
         carry.current = null;
         if (start > 2 && (!dur || start < dur - 2)) el.currentTime = start;
-        track(audio, el.currentTime, dur);
+        track(audio, el.currentTime, dur, handleRef.current);
         if (resume.current) { resume.current = false; safePlay(el); }
       }}
       onCanPlay={(e) => {
@@ -635,10 +601,13 @@ export function AudioEngine() {
           if (!consumeEndOfEpisodeSleepTimer()) void playNext();
           return;
         }
-        const gapEnd = track(audio, el.currentTime, dur);
-        if (gapEnd && useStore.getState().settings.skipAds && !el.paused) el.currentTime = gapEnd;
+        const gapEnd = track(audio, el.currentTime, dur, handleRef.current);
+        // Only a finished map may move the audio: maps sent while aligning are provisional and can show false gaps.
+        const st = useStore.getState();
+        if (gapEnd && st.settings.skipAds && !el.paused && st.align?.status !== "working") el.currentTime = gapEnd;
       }}
       onPlay={() => {
+        if (!handleRef.current || useStore.getState().player !== handleRef.current) return;
         // Cross-origin audio without CORS plays silent through Web Audio: attach only on the loopback/local address.
         if (allowCors) {
           ensureGraph();
@@ -651,9 +620,13 @@ export function AudioEngine() {
         useStore.getState().set({ playing: true });
         if (ref.current && ref.current.readyState < 3) waiting(true);
       }}
-      onWaiting={() => waiting(true)}
-      onPlaying={() => { waiting(false); stallAttempts.current = 0; plog.sound("audio", audio.id); }}
+      onWaiting={() => { if (handleRef.current && useStore.getState().player === handleRef.current) waiting(true); }}
+      onPlaying={() => {
+        if (!handleRef.current || useStore.getState().player !== handleRef.current) return;
+        waiting(false); stallAttempts.current = 0; tries.current.renewed = false; plog.sound("audio", audio.id);
+      }}
       onPause={(e) => {
+        if (!handleRef.current || useStore.getState().player !== handleRef.current) return;
         waiting(false);
         useStore.getState().set({ playing: false });
         // Progress is kept in subtitle time, like everything outside the player.
@@ -662,9 +635,10 @@ export function AudioEngine() {
         void api.setProgress(audio.id, at);
         const dur = isValidDuration(e.currentTarget.duration) ? e.currentTarget.duration : audio.duration;
         notePlaybackProgress(audio, at, dur);
-        if (saved && src !== playable(audio) && !tries.current.routed) setSrc(playable(audio));
+        if (saved && src !== playable(audio) && !tries.current.routed) { carry.current = at; setSrc(playable(audio)); }
       }}
       onEnded={(e) => {
+        if (!handleRef.current || useStore.getState().player !== handleRef.current) return;
         const dur = isValidDuration(e.currentTarget.duration) ? e.currentTarget.duration : e.currentTarget.currentTime;
         markEnded(audio, toContent(mapOf(audio.id), dur).at);
         if (!consumeEndOfEpisodeSleepTimer()) void playNext();
@@ -676,8 +650,9 @@ export function AudioEngine() {
         const st = useStore.getState();
         /** Carries on from where it was, playing again if it was. */
         const again = (next?: string) => {
-          carry.current = st.current?.id === audio.id ? st.time : audio.progress;
-          resume.current = st.playing;
+          const cur = useStore.getState();
+          carry.current = cur.current?.id === audio.id ? cur.time : audio.progress;
+          resume.current = cur.playing || !!cur.loadingSince;
           if (next === src) el.load(); else setSrc(next);
         };
         console.warn("SubCast audio failed", el.error?.code, el.error?.message, src);
@@ -698,7 +673,7 @@ export function AudioEngine() {
           return;
         }
         // The web view can't load it (a proxy the host refuses, plain http, odd answers): SubCast fetches it.
-        if (!tries.current.routed) {
+        if (!tries.current.routed && !isLoopbackOrLocal(remote)) {
           tries.current.routed = true;
           api.audioStream(remote).then(
             (via) => { if (useStore.getState().current?.id === audio.id) again(via); },
@@ -716,8 +691,23 @@ export function AudioEngine() {
           plog.fail("audio", audio.id, `error ${el.error?.code ?? "?"}`);
           useStore.getState().notify(t("音频加载失败：{why}。可以在 设置 › 高级功能 › 网络诊断 检查网络或代理", { why: mediaProblem(el.error?.code) }));
         };
-        // Signed audio addresses expire (a paused episode resumed the next day answers 403/410): fetch the feed
-        // again once, and carry on from the same place if it gives the episode a new address.
+        // Signed audio addresses expire (a paused episode resumed the next day answers 403/410): renew once and
+        // carry on from the same place. YouTube audio-only streams re-resolve via youtubeAudioStream(fresh=true);
+        // podcast episodes refresh their feed.
+        if (!tries.current.renewed && audio.sourceVideoId) {
+          tries.current.renewed = true;
+          plog.step("audio", audio.id, "renew");
+          if (st.playing || !!st.loadingSince) waiting(true);
+          void api.youtubeAudioStream(audio.sourceVideoId, true).then((freshUrl) => {
+            const now = useStore.getState();
+            if (now.current?.id !== audio.id) return;
+            if (!freshUrl || freshUrl === remote) { giveUp(); return; }
+            tries.current = { id: audio.id, retried: true, routed: false, renewed: true };
+            now.set({ current: { ...now.current, audioUrl: freshUrl } });
+            again(freshUrl);
+          }, giveUp);
+          return;
+        }
         if (!tries.current.renewed && audio.showId && audio.showId !== "single") {
           tries.current.renewed = true;
           plog.step("audio", audio.id, "renew");
@@ -1150,22 +1140,12 @@ export function YouTubePlayer({ ep, overlay, onUnplayable }: { ep: Episode; over
       {theater && (
         <div className="theater-bar" onClick={(e) => e.stopPropagation()}>
           <p className="theater-title clamp1">{titleZh ?? ep.title}</p>
-          <Controls compact />
+          <Controls compact video />
           <button className="icon-btn theater-exit" title={t("退出全屏（Esc）")} aria-label={t("退出全屏")} onClick={() => toggleTheater(false)}><Minimize2 size={16} /></button>
         </div>
       )}
     </div>
   );
-}
-
-/** Full screen for the video: the window goes full screen and the video fills it, with its subtitles. A layout
- *  mode rather than the element Fullscreen API, which the macOS WebView doesn't enable. */
-export function toggleTheater(on?: boolean) {
-  const s = useStore.getState();
-  const next = on ?? !s.theater;
-  if (next && !document.querySelector(".video")) return false;
-  s.set({ theater: next });
-  void getCurrentWindow().setFullscreen(next).catch(() => {});
 }
 
 /** The poster over a video that hasn't started. While play is loading its button spins (a pause on hover: a click
@@ -1240,7 +1220,8 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError, onQuality }: { ep: E
   const [state, setState] = useState(-1);
 
   useEffect(() => {
-    let player: any, timer: number | undefined, disposed = false, handle: any, offVolume: (() => void) | undefined;
+    let player: any, timer: number | undefined, disposed = false, readyOnce = false, handle: any, offVolume: (() => void) | undefined;
+    let mount: HTMLDivElement | null = null;
     /** Set while a play request waits for the player to start; it gives up and falls back if it never does. */
     let startCheck: number | undefined;
     /** Play pressed and still nothing after a few seconds: resolve the direct stream now, so a fallback finds it
@@ -1280,7 +1261,7 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError, onQuality }: { ep: E
     plog.route("video", ep.id, "embed");
     loadYouTube().then((YT) => {
       if (disposed || !host.current) return;
-      const mount = document.createElement("div");
+      mount = document.createElement("div");
       host.current.appendChild(mount);
       let appliedQuality = false;
       const pushQuality = (forceApply = false) => {
@@ -1348,7 +1329,8 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError, onQuality }: { ep: E
         events: {
           onReady: () => {
             window.clearTimeout(readyTimeout);
-            if (disposed) return;
+            if (disposed || readyOnce) return;
+            readyOnce = true;
             playerRef.current = player;
             hideYouTubeCaptions(player);
             player.setPlaybackRate?.(Math.min(2, useStore.getState().settings.playbackRate));
@@ -1384,13 +1366,18 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError, onQuality }: { ep: E
             };
             offerPlayer(handle, { length: player.getDuration?.() || ep.duration || 0 });
             applyVolume();
+            offVolume?.();
             offVolume = useVolume.subscribe(applyVolume);
+            window.clearInterval(timer);
             timer = window.setInterval(() => {
+              if (disposed) { window.clearInterval(timer); return; }
+              if (useStore.getState().player !== handle) return;
               const t = player.getCurrentTime?.();
-              if (typeof t === "number" && started) track(ep, t, player.getDuration?.());
+              if (typeof t === "number" && started) track(ep, t, player.getDuration?.(), handle);
             }, 250);
           },
           onStateChange: (e: any) => {
+            if (disposed) return;
             setState(e.data);
             if (e.data === 1 || e.data === 3) pushQuality(!appliedQuality);
             if (e.data === 1 || e.data === 2 || e.data === 3) started = true;
@@ -1404,8 +1391,8 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError, onQuality }: { ep: E
                 }
               }, 20_000);
             }
-            // Another episode is current (this page was opened while it plays): leave its state alone.
-            if (!mine()) return;
+            // Another episode or a newer player took over: leave global playback state alone.
+            if (!mine() || (handle && useStore.getState().player !== handle)) return;
             // 3 = buffering; -1/5 after a play request = still starting. 1 = playing.
             if (e.data === 3) waiting(true); else if (e.data === 1 || e.data === 2 || e.data === 0) waiting(false);
             useStore.getState().set({ playing: e.data === 1 });
@@ -1446,7 +1433,9 @@ function EmbedVideo({ ep, onFullscreen, onBlocked, onError, onQuality }: { ep: E
       window.clearTimeout(bufferWatch);
       offVolume?.();
       window.clearInterval(timer);
+      playerRef.current = null;
       try { if (started) void api.setProgress(ep.id, toContent(mapOf(ep.id), player?.getCurrentTime?.() ?? 0).at); player?.destroy?.(); } catch { /* already gone */ }
+      mount?.remove();
       if (handle) withdrawPlayer(handle);
     };
   }, [ep.id]);
@@ -1504,6 +1493,7 @@ function CloudVideo({ ep, onFullscreen }: { ep: Episode; onFullscreen: () => voi
 /** `onFail`: the stream can't be played (stale address, or HLS unsupported here); the caller gets another. */
 function NativeVideo({ ep, src, kind, isLocal, stallMs, onFullscreen, onFail, onLoaded, onQuality }: { ep: Episode; src: string; kind: "hls" | "mp4"; isLocal?: boolean; stallMs?: number; onFullscreen: () => void; onFail?: () => void; onLoaded?: () => void; onQuality?: (info: VideoQualityInfo) => void }) {
   const ref = useRef<HTMLVideoElement>(null);
+  const handleRef = useRef<PlayerHandle | null>(null);
   const hlsRef = useRef<any>(null);
   const pendingSeek = useRef<number | null>(null);
   const wantPlayRef = useRef(false);
@@ -1680,6 +1670,7 @@ function NativeVideo({ ep, src, kind, isLocal, stallMs, onFullscreen, onFail, on
       setRate: (r: number) => { el.playbackRate = r; },
       episodeId: ep.id,
     };
+    handleRef.current = handle;
     offerPlayer(handle);
     const offVolume = followVolume(el);
     // A stream the WebView can't reach doesn't always fail: it can just never load (length stays "--:--").
@@ -1740,6 +1731,7 @@ function NativeVideo({ ep, src, kind, isLocal, stallMs, onFullscreen, onFail, on
     }, 2000);
     return () => {
       dead = true;
+      if (handleRef.current === handle) handleRef.current = null;
       window.clearTimeout(stall);
       window.clearInterval(watch);
       window.clearInterval(audioCheck);
@@ -1749,6 +1741,9 @@ function NativeVideo({ ep, src, kind, isLocal, stallMs, onFullscreen, onFail, on
       hls?.destroy?.();
       hlsRef.current = null;
       if (el.currentTime > 0) void api.setProgress(ep.id, toContent(mapOf(ep.id), el.currentTime).at);
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
       withdrawPlayer(handle);
     };
   }, [src, ep.id]);
@@ -1767,7 +1762,7 @@ function NativeVideo({ ep, src, kind, isLocal, stallMs, onFullscreen, onFail, on
           pendingSeek.current = null;
           if (at > 2 && (!dur || at < dur - 2)) el.currentTime = at;
           if (wantPlayRef.current || (s.current?.id === ep.id && (s.playing || s.playWhenReady === ep.id || !!s.loadingSince))) tryPlayRef.current();
-          track(ep, el.currentTime, dur);
+          track(ep, el.currentTime, dur, handleRef.current);
           onLoaded?.();
         }}
         onCanPlay={(e) => {
@@ -1778,13 +1773,25 @@ function NativeVideo({ ep, src, kind, isLocal, stallMs, onFullscreen, onFail, on
         }}
         onTimeUpdate={(e) => {
           if (e.currentTarget.readyState === 0) return;
-          track(ep, e.currentTarget.currentTime);
+          track(ep, e.currentTarget.currentTime, undefined, handleRef.current);
         }}
-        onPlay={(e) => { setStarted(true); setPaused(false); useStore.getState().set({ playing: true }); if (e.currentTarget.readyState < 3) waiting(true); }}
-        onWaiting={() => waiting(true)}
-        onPlaying={() => { wantPlayRef.current = false; setPaused(false); waiting(false); plog.sound("video", ep.id); }}
-        onPause={(e) => { setPaused(true); waiting(false); useStore.getState().set({ playing: false }); const at = toContent(mapOf(ep.id), e.currentTarget.currentTime).at; void api.setProgress(ep.id, at); notePlaybackProgress(ep, at, (Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : 0) || ep.duration); }}
-        onEnded={(e) => { setPaused(false); markEnded(ep, toContent(mapOf(ep.id), Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : e.currentTarget.currentTime).at); if (!consumeEndOfEpisodeSleepTimer()) void playNext(); }} />
+        onPlay={(e) => {
+          if (!handleRef.current || useStore.getState().player !== handleRef.current) return;
+          setStarted(true); setPaused(false); useStore.getState().set({ playing: true }); if (e.currentTarget.readyState < 3) waiting(true);
+        }}
+        onWaiting={() => { if (handleRef.current && useStore.getState().player === handleRef.current) waiting(true); }}
+        onPlaying={() => {
+          if (!handleRef.current || useStore.getState().player !== handleRef.current) return;
+          wantPlayRef.current = false; setPaused(false); waiting(false); plog.sound("video", ep.id);
+        }}
+        onPause={(e) => {
+          if (!handleRef.current || useStore.getState().player !== handleRef.current) return;
+          setPaused(true); waiting(false); useStore.getState().set({ playing: false }); const at = toContent(mapOf(ep.id), e.currentTarget.currentTime).at; void api.setProgress(ep.id, at); notePlaybackProgress(ep, at, (Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : 0) || ep.duration);
+        }}
+        onEnded={(e) => {
+          if (!handleRef.current || useStore.getState().player !== handleRef.current) return;
+          setPaused(false); markEnded(ep, toContent(mapOf(ep.id), Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : e.currentTarget.currentTime).at); if (!consumeEndOfEpisodeSleepTimer()) void playNext();
+        }} />
       <div className="video-shield" onClick={() => toggleVideo(ep)} onDoubleClick={onFullscreen} />
       <PlayHint ep={ep} show={!started} onClick={() => toggleVideo(ep)} />
       {started && paused && <span className="paused-mark" onClick={() => toggleVideo(ep)}><Play size={22} fill="currentColor" /></span>}
@@ -1794,10 +1801,12 @@ function NativeVideo({ ep, src, kind, isLocal, stallMs, onFullscreen, onFail, on
 
 export function Controls({ compact = false, video = false, chapters }: { compact?: boolean; video?: boolean; chapters?: Chapter[] }) {
   const clipTools = useClipTools();
+  const dubLab = useLab("dub");
   const queueLen = useLibrary((s) => s.queue.length);
   // Whole seconds: the clock and bar move once a second instead of re-rendering on every time update.
   // The bar and clock follow the player's own clock (`rawTime`), which can differ from subtitle time.
-  const { currentId, time, length, playing, player, playbackRate, skipBack, skipForward, loadingSince } = useStore(useShallow((s) => ({
+  const { current, currentId, time, length, playing, player, playbackRate, skipBack, skipForward, loadingSince } = useStore(useShallow((s) => ({
+    current: s.current,
     currentId: s.current?.id,
     time: Math.floor(s.rawTime ?? s.time),
     length: s.length,
@@ -1843,6 +1852,14 @@ export function Controls({ compact = false, video = false, chapters }: { compact
     if (!seekWrap.current || !length) return;
     const at = timeFromClientX(clientX);
     setHover({ time: at, pct: (at / length) * 100 });
+  };
+
+  // Pointer capture during a drag swallows the wrap's mouseleave, and WebKit does not send it after release.
+  // So when capture ends, hide the tip unless the pointer is still over the bar.
+  const endCapture = (e: React.PointerEvent) => {
+    const r = seekWrap.current?.getBoundingClientRect();
+    const inside = r && e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    if (!inside) setHover(null);
   };
 
   const commitSeekDrag = () => {
@@ -1922,6 +1939,7 @@ export function Controls({ compact = false, video = false, chapters }: { compact
           onChange={(e) => setDrag(Number(e.target.value))}
           onPointerUp={commitSeekDrag}
           onPointerCancel={() => setDrag(null)}
+          onLostPointerCapture={endCapture}
           onBlur={() => setDrag(null)}
           onKeyUp={commitSeekDrag}
           style={{ "--fill": `${length ? (shown / length) * 100 : 0}%` } as React.CSSProperties}
@@ -1931,6 +1949,8 @@ export function Controls({ compact = false, video = false, chapters }: { compact
       <span className="time">{length ? clock(length) : "--:--"}</span>
       <VolumeControl />
       <RateMenu rate={playbackRate} max={player?.maxRate} />
+      <SubtitleTune ep={current ?? undefined} variant="bar" video={video} />
+      {!compact && dubLab && <DubButton />}
       <SleepTimerPopover compact={compact} />
       <Tooltip label={t("播放列表")} shortcut="Q">
         <button type="button" className={`icon-btn queue-toggle ${queueLen ? "has" : ""}`} aria-label={t("播放列表")} onClick={toggleQueueDrawer}>
@@ -1965,33 +1985,33 @@ export function Controls({ compact = false, video = false, chapters }: { compact
 function RateMenu({ rate, max }: { rate: number; max?: number }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); setOpen(false); } };
-    document.addEventListener("pointerdown", away);
-    window.addEventListener("keydown", esc, true);
-    return () => { document.removeEventListener("pointerdown", away); window.removeEventListener("keydown", esc, true); };
-  }, [open]);
   const shown = max && rate > max ? max : rate;
   return (
     <div className="rate-menu" ref={box}>
       <Tooltip label={t("播放速度")} disabled={open}>
         <button className={`rate-btn${shown >= 2 ? " fast" : ""}`} onClick={() => setOpen(!open)} aria-label={t("播放速度")} aria-haspopup="menu" aria-expanded={open}>{shown >= 2 && <span className="rate-bars" aria-hidden><i /><i /><i /></span>}{shown}×</button>
       </Tooltip>
-      {open && (
-        <div className="rate-pop" role="menu" aria-label={t("播放速度")}>
-          {[...RATES].reverse().map((r) => {
-            const off = !!max && r > max;
-            return (
-              <button key={r} role="menuitemradio" aria-checked={r === shown} disabled={off} title={off ? t("YouTube 视频最快 2 倍速，切到「仅音频」可以更快") : undefined}
-                className={r === shown ? "on" : ""} onClick={() => { setRate(r); setOpen(false); }}>
-                <Check size={13} className="rate-check" />{r === 1 ? t("正常") : `${r}×`}
-              </button>
-            );
-          })}
-        </div>
-      )}
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={box}
+        align="right"
+        side="top"
+        gap={6}
+        className="rate-pop"
+        role="menu"
+        ariaLabel={t("播放速度")}
+      >
+        {[...RATES].reverse().map((r) => {
+          const off = !!max && r > max;
+          return (
+            <button key={r} role="menuitemradio" aria-checked={r === shown} disabled={off} title={off ? t("YouTube 视频最快 2 倍速，切到「仅音频」可以更快") : undefined}
+              className={r === shown ? "on" : ""} onClick={() => { setRate(r); setOpen(false); }}>
+              <Check size={13} className="rate-check" />{r === 1 ? t("正常") : `${r}×`}
+            </button>
+          );
+        })}
+      </Popover>
     </div>
   );
 }

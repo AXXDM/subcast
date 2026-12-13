@@ -53,6 +53,8 @@ notarize() { # file
 }
 
 if [ "$SKIP_MAC" = 0 ]; then
+  TARGET_DIR="$(cargo metadata --format-version 1 --no-deps 2>/dev/null | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).target_directory)')"
+  TARGET_DIR="${TARGET_DIR:-src-tauri/target}"
   # DMG window background (source: scripts/dmg/background.svg). One TIFF with 1x and 2x, so Retina stays sharp.
   DMG_BG="$(mktemp -d)/background.tiff"
   tiffutil -cathidpicheck scripts/dmg/background.png scripts/dmg/background@2x.png -out "$DMG_BG" >/dev/null
@@ -66,18 +68,18 @@ if [ "$SKIP_MAC" = 0 ]; then
     # Env vars, not Cargo.toml: profiles can't be per-target, and CI's Windows/Linux builds don't need it.
     export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed
     APPLE_SIGNING_IDENTITY="$IDENTITY" npm run tauri build -- --target "$TARGET" --bundles app
-    APP="src-tauri/target/$TARGET/release/bundle/macos/SubCast.app"
+    APP="$TARGET_DIR/$TARGET/release/bundle/macos/SubCast.app"
     cargo build --release --target "$TARGET" -p subcast-cli
     unset CARGO_PROFILE_RELEASE_DEBUG CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO
     # Keep the dSYMs (local only, release/ is gitignored). The UUIDs must match the shipped binaries.
     DSYM_DIR="release/dsym/$VERSION/$ARCH"
     rm -rf "$DSYM_DIR" && mkdir -p "$DSYM_DIR"
     for BIN in subcast subcast-cli; do
-      cp -RL "src-tauri/target/$TARGET/release/$BIN.dSYM" "$DSYM_DIR/" # -L: cargo links it into deps/
-      [ "$(dwarfdump --uuid "$DSYM_DIR/$BIN.dSYM" | awk '{print $2}')" = "$(dwarfdump --uuid "src-tauri/target/$TARGET/release/$BIN" | awk '{print $2}')" ] \
+      cp -RL "$TARGET_DIR/$TARGET/release/$BIN.dSYM" "$DSYM_DIR/" # -L: cargo links it into deps/
+      [ "$(dwarfdump --uuid "$DSYM_DIR/$BIN.dSYM" | awk '{print $2}')" = "$(dwarfdump --uuid "$TARGET_DIR/$TARGET/release/$BIN" | awk '{print $2}')" ] \
         || { echo "dSYM UUID mismatch for $BIN ($ARCH)" >&2; exit 1; }
     done
-    cp "src-tauri/target/$TARGET/release/subcast-cli" "$APP/Contents/MacOS/subcast-cli"
+    cp "$TARGET_DIR/$TARGET/release/subcast-cli" "$APP/Contents/MacOS/subcast-cli"
     codesign --force --options runtime --timestamp --entitlements src-tauri/Entitlements.plist --sign "$IDENTITY" "$APP/Contents/MacOS/subcast-cli"
     codesign --force --options runtime --timestamp --entitlements src-tauri/Entitlements.plist --sign "$IDENTITY" "$APP"
     codesign --verify --deep --strict "$APP"

@@ -30,6 +30,8 @@ while [ $# -gt 0 ]; do
 done
 
 START_TS=$(date +%s)
+TARGET_DIR="$(cargo metadata --format-version 1 --no-deps 2>/dev/null | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).target_directory)')"
+TARGET_DIR="${TARGET_DIR:-src-tauri/target}"
 IDENTITY="${APPLE_SIGNING_IDENTITY:-Developer ID Application: xiangyang qiao (BRCU3DPFH4)}"
 if ! security find-identity -v -p codesigning | grep -qF "$IDENTITY"; then
   echo "Signing identity not found: $IDENTITY (set APPLE_SIGNING_IDENTITY)" >&2
@@ -46,7 +48,7 @@ else
   TAURI_FLAGS=(--debug --bundles app --no-sign --config "$TAURI_CFG")
   CLI_CARGO_FLAGS=()
 fi
-APP="src-tauri/target/$PROFILE_DIR/bundle/macos/SubCast.app"
+APP="$TARGET_DIR/$PROFILE_DIR/bundle/macos/SubCast.app"
 
 # The running copy holds the bundle open; quit it first.
 osascript -e 'quit app id "ai.qiaomu.subcast"' >/dev/null 2>&1 || true
@@ -56,6 +58,9 @@ APPLE_SIGNING_IDENTITY="$IDENTITY" npx tauri build "${TAURI_FLAGS[@]}"
 CLI_BIN=""
 if [ "$WITH_CLI" = 0 ]; then
   for cand in \
+    "$TARGET_DIR/$PROFILE_DIR/subcast-cli" \
+    "$TARGET_DIR/release/subcast-cli" \
+    "$TARGET_DIR/debug/subcast-cli" \
     "src-tauri/target/$PROFILE_DIR/subcast-cli" \
     "src-tauri/target/release/subcast-cli" \
     "src-tauri/target/debug/subcast-cli" \
@@ -68,7 +73,7 @@ if [ "$WITH_CLI" = 0 ]; then
 fi
 if [ -z "$CLI_BIN" ]; then
   cargo build "${CLI_CARGO_FLAGS[@]}" -p subcast-cli
-  CLI_BIN="src-tauri/target/$PROFILE_DIR/subcast-cli"
+  CLI_BIN="$TARGET_DIR/$PROFILE_DIR/subcast-cli"
 fi
 cp "$CLI_BIN" "$APP/Contents/MacOS/subcast-cli"
 

@@ -1,0 +1,438 @@
+{
+ "title": "Tokenization, Agentic Trading, Harmonic: Robinhood's Mission to Expand Ownership with CEO Vlad Tenev",
+ "show": "No Priors: Artificial Intelligence | Technology | Startups",
+ "kind": "asr",
+ "source": "cloud",
+ "language": "auto",
+ "slice": [
+  0,
+  600
+ ],
+ "segments": [
+  {
+   "start": 2.64,
+   "end": 7.2,
+   "text": "You just can see what's happening, and what's likely to happen in the future through the odds."
+  },
+  {
+   "start": 7.36,
+   "end": 11.32,
+   "text": "What is your reaction to the revolution in math that's happening with AI today?"
+  },
+  {
+   "start": 11.48,
+   "end": 13,
+   "text": "It's too centralized, right?"
+  },
+  {
+   "start": 13.04,
+   "end": 20.52,
+   "text": "It's like AI companies with their big data centers, and their employees using secret models to sort of do all this work."
+  },
+  {
+   "start": 20.6,
+   "end": 22.52,
+   "text": "Do you think people will let agents trade for them?"
+  },
+  {
+   "start": 22.6,
+   "end": 27.08,
+   "text": "Agentic trading clearly product market fit, we're seeing really strong adoption."
+  },
+  {
+   "start": 27.63,
+   "end": 32.03,
+   "text": "Over 150 thousand customers have opened Agentic Trading accounts with us."
+  },
+  {
+   "start": 32.11,
+   "end": 40.31,
+   "text": "Many of these things that you described institutional traders have the ability to do this, but it's expensive and sophisticated. If that's democratized, what does that mean?"
+  },
+  {
+   "start": 47.75,
+   "end": 49.55,
+   "text": "Hi, listeners, welcome back to No Priors."
+  },
+  {
+   "start": 49.63,
+   "end": 53.23,
+   "text": "Today, I'm here with Vlad Tenev, the founder and CEO of Robinhood."
+  },
+  {
+   "start": 53.99,
+   "end": 66.35,
+   "text": "We talk about what Robinhood is today as a financial conglomerate trying to expand ownership in the economy, from tokenization to prediction markets, to how AI agents will trade for everyone in retail."
+  },
+  {
+   "start": 66.85,
+   "end": 75.53,
+   "text": "We also talk about Harmonic, his effort to make a math super intelligence, and whether there can be distributed discovery and science rather than centralized."
+  },
+  {
+   "start": 75.77,
+   "end": 78.83,
+   "text": "Welcome Vlad. Flad, thank you so much for doing this."
+  },
+  {
+   "start": 78.99,
+   "end": 80.43,
+   "text": "Thank you for having me."
+  },
+  {
+   "start": 80.47,
+   "end": 84.51,
+   "text": "So, everyone knows Robinhood, but it's also evolved a ton as a company."
+  },
+  {
+   "start": 84.67,
+   "end": 86.99,
+   "text": "Can you just uh put in context for our listeners?"
+  },
+  {
+   "start": 87.03,
+   "end": 88.67,
+   "text": "Like, what do you describe it today?"
+  },
+  {
+   "start": 89.1,
+   "end": 95.42,
+   "text": "We do a lot of things, uh, were live in some form or another in over 120 countries."
+  },
+  {
+   "start": 96.06,
+   "end": 101.1,
+   "text": "And if I had to sum up Robinhood in one word or one idea."
+  },
+  {
+   "start": 102.17,
+   "end": 103.49,
+   "text": "It would be ownership."
+  },
+  {
+   "start": 103.97,
+   "end": 108.53,
+   "text": "I think we're the ownership company, the companies that that's most associated with that."
+  },
+  {
+   "start": 109.05,
+   "end": 114.89,
+   "text": "And when I say that, um, so wh- why does ownership matter? um."
+  },
+  {
+   "start": 115.91,
+   "end": 120.31,
+   "text": "I think on an individual basis, people want to own things."
+  },
+  {
+   "start": 120.35,
+   "end": 126.35,
+   "text": "It's the tried and true route to financial freedom."
+  },
+  {
+   "start": 127.06,
+   "end": 135.9,
+   "text": "Financial independence, you know, if you're if you're an asset owner, um, and you accumulate assets over time, it's just the."
+  },
+  {
+   "start": 137.12,
+   "end": 138.56,
+   "text": "The the best way to build your wealth."
+  },
+  {
+   "start": 138.84,
+   "end": 156.43,
+   "text": "So, there's an individual element to it that really, you know, whether you're trading, whether you're accumulating assets, whether you're investing in venture, I think it's is very very important, and Also, you know, the things you own say a lot about your personality."
+  },
+  {
+   "start": 156.71,
+   "end": 160.63,
+   "text": "It's almost like it it becomes like a part of your identity."
+  },
+  {
+   "start": 160.87,
+   "end": 167.83,
+   "text": "Like if it's a car collection or your collec collectibles, your your cards, your stock portfolio."
+  },
+  {
+   "start": 168.34,
+   "end": 170.94,
+   "text": "I think there's a lot of individuality into it."
+  },
+  {
+   "start": 171.34,
+   "end": 178.26,
+   "text": "So, I think there's an individual benefit, but I think there's also a a collective benefit in in in the sense that."
+  },
+  {
+   "start": 180.66,
+   "end": 184.9,
+   "text": "A society without broad ownership is inherently very unstable."
+  },
+  {
+   "start": 185.06,
+   "end": 190.78,
+   "text": "It's a fragile society, and if if you have more people that own things."
+  },
+  {
+   "start": 191.54,
+   "end": 199.98,
+   "text": "They're more bought in, they have more more stake in the outcome, and they become kind of defenders and protectors of the system."
+  },
+  {
+   "start": 200.62,
+   "end": 212.68,
+   "text": "So, I think especially now, when People are kind of pushing back against society, and it it feels a little bit fraud with AI, and and all of this disruption."
+  },
+  {
+   "start": 213.2,
+   "end": 221.94,
+   "text": "I think Giving people the ability to own companies at earlier stages is uh is increasingly important."
+  },
+  {
+   "start": 222.54,
+   "end": 237.16,
+   "text": "So, it's really what ties together all of our things fromuh, Trump accounts, which is ownership at age zero, Robinhood Ventures, ownership of private companies before they go public, tokenization, you can think of as ownership."
+  },
+  {
+   "start": 238.28,
+   "end": 247.52,
+   "text": "Gone global, like how can we make all the people outside the US, people in 120 plus countries that don't sometimes even have functional banking systems."
+  },
+  {
+   "start": 247.6,
+   "end": 252.54,
+   "text": "How can we kind of Plug them into this economic fabric of society."
+  },
+  {
+   "start": 253.54,
+   "end": 255.86,
+   "text": "um, So yeah, that that's how I think about it."
+  },
+  {
+   "start": 255.98,
+   "end": 277.25,
+   "text": "We started off as just um a simple app to buy stocks at Zero commissions on your phone, and then we've kind of expanded from that into a increasingly global financial conglomerate that uh allows customers to own things across a wide variety of surfaces and asset classes."
+  },
+  {
+   "start": 277.89,
+   "end": 285.99,
+   "text": "You might be the only large financial I think of as a umuh, As a missionary organization, with the other being like Vanguard or something like that."
+  },
+  {
+   "start": 286.23,
+   "end": 290.99,
+   "text": "um, uh, Can we talk about how you got here? Like, you know, uh, so you."
+  },
+  {
+   "start": 291.95,
+   "end": 299.91,
+   "text": "I learned recently that you studied math under Turns How, and you um worked on HFT. uh, Now."
+  },
+  {
+   "start": 300.08,
+   "end": 306.28,
+   "text": "Those sound like a missionary for people, if I if I may say that."
+  },
+  {
+   "start": 306.28,
+   "end": 309.56,
+   "text": "How did you how do you discover this mission, or or you know?"
+  },
+  {
+   "start": 310.08,
+   "end": 320.2,
+   "text": "Come to come to it, yeah. Yeah, so, I mean rewinding back even even further, I was born in eastern Europe in the late 80s."
+  },
+  {
+   "start": 320.9,
+   "end": 339.22,
+   "text": "Kind of on the brink of the collapse of the Soviet Union, and the lifting of the Iron Curtain, and uh actually in the 1990s, so I immigrated to the US after My my parents, my dad had an opportunity to come study at the University of Delaware for his masters."
+  },
+  {
+   "start": 339.58,
+   "end": 346.78,
+   "text": "and then um was also was able to take advantage of that, and and stay in America full time."
+  },
+  {
+   "start": 347.15999999999997,
+   "end": 355.15999999999997,
+   "text": "And so, my mom came about a year after, and I came about six months um after her, which was a a pretty unique experience."
+  },
+  {
+   "start": 355.4,
+   "end": 364.48,
+   "text": "I mean, you talk to a lot of parents umI didn't see my dad for a year and a half, and my mom for six months, when I was a small child."
+  },
+  {
+   "start": 364.88,
+   "end": 371.6,
+   "text": "I lived with my grandparents, and a large p- portion of that was, we just didn't have the money to send the whole family, so."
+  },
+  {
+   "start": 372.45,
+   "end": 379.45,
+   "text": "We we had to, you know, we weren't sure that my dad would have a long term future in this country."
+  },
+  {
+   "start": 379.97,
+   "end": 383.49,
+   "text": "So we thought maybe he'd come back after a year or two years."
+  },
+  {
+   "start": 384.26,
+   "end": 389.74,
+   "text": "uh, An anyway, he did quite well, and was able to send for my mom and and then me."
+  },
+  {
+   "start": 390.18,
+   "end": 398.58,
+   "text": "And my last year in Bulgaria, 1991, the inflation rate was something like 170 percent in Bulgaria."
+  },
+  {
+   "start": 398.65999999999997,
+   "end": 408.83,
+   "text": "So, my early memories were The rolling blackouts, and you know, my my family huddled around the radio, which was battery operated, just listening to what was going on."
+  },
+  {
+   "start": 409.39,
+   "end": 416.12,
+   "text": "The lines at the bodega, which I could see from my window for Buying milk and eggs."
+  },
+  {
+   "start": 416.52,
+   "end": 419.12,
+   "text": "The milk would come in these big plastic bags."
+  },
+  {
+   "start": 419.36,
+   "end": 430.12,
+   "text": "um, And you know, the one week a year you would get Bananas from other communist countries, so Cuba would, the Cuban bananas I remember were just amazing."
+  },
+  {
+   "start": 430.4,
+   "end": 435.96000000000004,
+   "text": "And then I would I would come to the US, and there were just bananas everywhere, right? But they weren't as good."
+  },
+  {
+   "start": 437.21000000000004,
+   "end": 446.45,
+   "text": "And so, yeah, and and even after I moved, in 1997, Bulgaria had the unfortunate distinction of having the number one inflation rate in the world."
+  },
+  {
+   "start": 446.85,
+   "end": 453.18,
+   "text": "It was something like 2000 percent annualized, so they were just Adding zeros to the currency every couple of months."
+  },
+  {
+   "start": 453.38,
+   "end": 459.78,
+   "text": "And so from that point, I just developed kind of uh understanding of money."
+  },
+  {
+   "start": 459.94,
+   "end": 461.26,
+   "text": "I had to be very independent."
+  },
+  {
+   "start": 461.97,
+   "end": 474.45,
+   "text": "You know, my parents, it was always a topic of conversation, and we would have to send money to my grandparents back home, as they were dealing with this inflation crisis, and my grandparents actually would keep their assets in."
+  },
+  {
+   "start": 475.53,
+   "end": 490.73,
+   "text": "Copper cookware, so there was this closet in my grandfather's house where, you know, he he worked as a doctor kind of in the um in the ship building and and naval industries, so he was on a boat a lot of times."
+  },
+  {
+   "start": 491.09000000000003,
+   "end": 493.13,
+   "text": "so he had his contacts at the port."
+  },
+  {
+   "start": 493.75,
+   "end": 498.55,
+   "text": "And as soon as he would get salary, he would exchange it for copper cook cookware."
+  },
+  {
+   "start": 498.90999999999997,
+   "end": 503.71000000000004,
+   "text": "So it was kind of the first real world asset that I I encountered people investing in."
+  },
+  {
+   "start": 507.47,
+   "end": 509.11,
+   "text": "In the closet, you have. Holds value."
+  },
+  {
+   "start": 509.19,
+   "end": 513.55,
+   "text": "Yes. Pots and pans much better than the local currency at the time."
+  },
+  {
+   "start": 513.63,
+   "end": 524.91,
+   "text": "And so, uh, yeah, I just, I grew up with that, I grew up understanding, you know, what happens in a broken system, uh, where you don't have, you know, free markets and Good healthy capital markets."
+  },
+  {
+   "start": 525.55,
+   "end": 532.71,
+   "text": "and I'd say for me, um, I pretty quickly discovered that."
+  },
+  {
+   "start": 533.54,
+   "end": 535.98,
+   "text": "uh, Academically, I I was quite strong."
+  },
+  {
+   "start": 536.42,
+   "end": 539.58,
+   "text": "um, And also independent."
+  },
+  {
+   "start": 539.86,
+   "end": 546.83,
+   "text": "Basically by choice, you know, my parents couldn't really afford afford Babysitters or after school activities or any of that stuff."
+  },
+  {
+   "start": 546.95,
+   "end": 550.99,
+   "text": "They were they were both working multiple jobs, and my dad was a full time graduate student."
+  },
+  {
+   "start": 551.35,
+   "end": 560.14,
+   "text": "So it was kind of like, you know, when I was in Kindergarten, 5 years old, they would, I would walk back from school by myself."
+  },
+  {
+   "start": 560.94,
+   "end": 563.5,
+   "text": "uh, They would tell me, OK, go to the neighbor's house."
+  },
+  {
+   "start": 563.62,
+   "end": 571.48,
+   "text": "We lived in Apartment buildings at the University of Maryland, knock on knock on the door, your neighbor will watch you for you know, couple of hours."
+  },
+  {
+   "start": 572.04,
+   "end": 580.76,
+   "text": "Then they realized, all right, our our sons going through this like complicated ritual to get home, we might as well just give them the key."
+  },
+  {
+   "start": 580.88,
+   "end": 586.12,
+   "text": "And uh huh, you know, pretty soon after that, I would let myself in, do my homework, go outside, play with my friends."
+  },
+  {
+   "start": 586.3199999999999,
+   "end": 596.9,
+   "text": "So's I was very independent, and uh there was always this like pressure of having to succeed and do well in school, probably for a couple reasons."
+  },
+  {
+   "start": 596.98,
+   "end": 599.77,
+   "text": "One, I was good at it, and so everyone just Everyone."
+  }
+ ]
+}

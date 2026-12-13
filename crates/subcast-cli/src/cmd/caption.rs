@@ -238,7 +238,7 @@ pub async fn run_shared(ctx: &CoreCtx, args: SharedArgs, out: Out) -> Result<(),
         }
         SharedAction::Publish { reference, engine, model } => {
             let ep = resolve_or_ingest_episode(ctx, &reference).await?;
-            let res = ops::share_translation(ctx, &ep.id, &engine, &model, None).await?;
+            let res = ops::share_translation(ctx, &ep.id, &engine, &model, None, None, None).await?;
             out.ok(&json!({ "episodeId": ep.id, "result": res }), || {
                 println!("Share result for {}: {res}", ep.id);
             });

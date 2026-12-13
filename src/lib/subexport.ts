@@ -4,7 +4,7 @@ import type { Episode, Segment } from "./api";
 import { timedPieces as spread } from "./pieces";
 import { toPlay, type TimeMap } from "./timemap";
 
-export type SubFormat = "srt" | "vtt" | "ass" | "lrc" | "txt" | "md";
+export type SubFormat = "srt" | "vtt" | "ass" | "lrc" | "txt" | "md" | "pdf";
 export type SubContent = "bilingual" | "original" | "translation";
 
 export const FORMATS: { id: SubFormat; name: string; ext: string }[] = [
@@ -14,6 +14,7 @@ export const FORMATS: { id: SubFormat; name: string; ext: string }[] = [
   { id: "lrc", name: "LRC", ext: "lrc" },
   { id: "txt", name: "TXT", ext: "txt" },
   { id: "md", name: "Markdown", ext: "md" },
+  { id: "pdf", name: "PDF", ext: "pdf" },
 ];
 
 export interface Cue { start: number; end: number; orig: string; zh?: string }
@@ -112,6 +113,7 @@ export function render(format: SubFormat, cues: Cue[], blocks: Cue[], meta: Expo
       return `${[...head, ...cues.flatMap((c) => linesOf(c, origFirst).map((l) => `${t(c.start)}${l}`))].join("\n")}\n`;
     }
     case "txt":
+    case "pdf":
       return `${blocks.map((b) => `[${clockOf(b.start)}] ${linesOf(b, origFirst).join("\n")}`).join("\n\n")}\n`;
     case "md": {
       const head = [`# ${meta.title}`, "", ...(meta.show || meta.url ? [[meta.show, meta.url].filter(Boolean).join(" · "), ""] : [])];

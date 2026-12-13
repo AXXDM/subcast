@@ -75,8 +75,52 @@ SubCast/
     "a1b2c3d4e5f607189012": {
       "updatedAt": 1764298600000,
       "hash": "0123456789abcdef",
-      "kinds": ["chat", "deep-read", "summary"]
+      "kinds": ["chat", "deep-read", "summary", "ai-chapters"]
     }
+  }
+}
+```
+
+### `ai-config.json` (AI settings and API keys)
+
+AI settings travel in their own object, not in `subcast-sync.json`: providers, task models, prompts and keys change
+on another rhythm than subscriptions, and keys need their own rule. Both apps run the same pure module, kept
+byte-identical in the two repos: desktop `crates/subcast-core/src/ai_sync.rs`, mobile `src-tauri/src/ai_sync.rs`.
+
+- **Where**: `ai-config.json` beside `subcast-sync.json` (iCloud Drive, WebDAV, local folder). Cloud Sync stores it
+  in the episodes slot as `_ai_config` (AAD `subcast:sync:v1:<spaceId>:ep:_ai_config`), so the relay needs no change.
+- **Settings**: the names in `SHARED_KEYS` only. Engine and voice choices (`asrEngine`, `ttsEngine`, `ttsVoice`,
+  `ttsRate`, `ttsResource`, `asrLanguage`) stay per device. The whole set is last-writer-wins on
+  `settingsUpdatedAt`; names only the losing copy has are kept, so a name one app does not know survives the other
+  app's writes. A device applies only the names it knows.
+- **Device-only providers** never leave the device: `agent:*`, `cli-*`, `protocol: "cli"`, `group: "local"` and
+  loopback `baseUrl`s. A task slot set to one of them is not sent, and on the receiving side a slot set to a local
+  provider is not replaced.
+- **Keys**: per keychain account (`<provider>`, `asr.<id>`, `tts.<id>`), last-writer-wins, with tombstones for 90 days.
+  They travel on every transport once the user turns key sync on (desktop `syncApiKeys`, off by default; mobile
+  `syncAi` covers settings and keys). Cloud Sync encrypts them end to end; in the iCloud Drive and WebDAV file they
+  are plain text, and the switch says so. A device with key sync off sends none and keeps what others wrote; a
+  missing account deletes nothing, only a tombstone does. `sync.*` accounts never travel.
+- **Pairing a phone**: the desktop shows `subcast://sync?k=…` as a QR code. On iOS the system camera opens it in
+  SubCast, which asks once and joins (mobile `App.tsx`, action `sync`). Android cameras do not reliably open custom
+  schemes, so Android has 「扫码加入」 in the join box (mobile `QrScanner.tsx`): the WebView camera plus jsQR, decoded in
+  JS so phones without Google Play services scan too. Pasting the code works everywhere.
+
+```json
+{
+  "version": 1,
+  "updatedAt": 1764298800000,
+  "deviceId": "8f2b1c9d-...",
+  "settings": {
+    "defaultProvider": "deepseek",
+    "defaultModel": "deepseek-v4-pro",
+    "translateProvider": "deepseek",
+    "providers": { "custom": { "protocol": "openai", "baseUrl": "https://relay.example.com/v1", "model": "claude-sonnet-4" } }
+  },
+  "settingsUpdatedAt": 1764298800000,
+  "keys": {
+    "deepseek": { "value": "sk-...", "updatedAt": 1764298800000 },
+    "openai": { "updatedAt": 1764200000000, "deletedAt": 1764290000000 }
   }
 }
 ```

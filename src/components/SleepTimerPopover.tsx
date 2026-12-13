@@ -4,6 +4,7 @@ import { useShallow } from "zustand/react/shallow";
 import { Moon } from "lucide-react";
 import { t } from "../lib/i18n";
 import { clearSleepTimer, formatSleepRemaining, setSleepTimer, useSleepTimer, type SleepPreset } from "../lib/sleepTimer";
+import { Popover } from "./Popover";
 import { Tooltip } from "./Tooltip";
 
 const PRESETS: { id: SleepPreset; label: string }[] = [
@@ -24,22 +25,6 @@ export function SleepTimerPopover({ compact = false, onOpenChange }: { compact?:
 
   useEffect(() => () => onOpenChange?.(false), [onOpenChange]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: PointerEvent) => {
-      if (!box.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.stopPropagation(); setOpen(false); }
-    };
-    document.addEventListener("pointerdown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("pointerdown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
   const badge = mode === "countdown" ? formatSleepRemaining(remainingSec) : mode === "episode" ? t("本集") : null;
 
   return (
@@ -57,40 +42,47 @@ export function SleepTimerPopover({ compact = false, onOpenChange }: { compact?:
           {badge && <span className="sleep-badge">{badge}</span>}
         </button>
       </Tooltip>
-      {open && (
-        <div className="pop-card sleep-pop" role="menu">
-          <p className="pop-title">{t("睡眠定时")}</p>
-          {PRESETS.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              role="menuitem"
-              className="menu-item"
-              onClick={() => { setSleepTimer(p.id); setOpen(false); }}
-            >
-              {t("{n} 分钟后停止", { n: p.id as number })}
-            </button>
-          ))}
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={box}
+        align="right"
+        side="top"
+        gap={8}
+        className="pop-card sleep-pop"
+        role="menu"
+      >
+        <p className="pop-title">{t("睡眠定时")}</p>
+        {PRESETS.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            role="menuitem"
+            className="menu-item"
+            onClick={() => { setSleepTimer(p.id); setOpen(false); }}
+          >
+            {t("{n} 分钟后停止", { n: p.id as number })}
+          </button>
+        ))}
+        <button
+          type="button"
+          role="menuitem"
+          className={`menu-item ${mode === "episode" ? "on" : ""}`}
+          onClick={() => { setSleepTimer("episode"); setOpen(false); }}
+        >
+          {t("播完本集后停止")}
+        </button>
+        {mode !== "off" && (
           <button
             type="button"
             role="menuitem"
-            className={`menu-item ${mode === "episode" ? "on" : ""}`}
-            onClick={() => { setSleepTimer("episode"); setOpen(false); }}
+            className="menu-item danger"
+            onClick={() => { clearSleepTimer(); setOpen(false); }}
           >
-            {t("播完本集后停止")}
+            {t("取消定时")}
           </button>
-          {mode !== "off" && (
-            <button
-              type="button"
-              role="menuitem"
-              className="menu-item danger"
-              onClick={() => { clearSleepTimer(); setOpen(false); }}
-            >
-              {t("取消定时")}
-            </button>
-          )}
-        </div>
-      )}
+        )}
+      </Popover>
     </div>
   );
 }

@@ -2,39 +2,62 @@ import { useEffect, useState } from "react";
 import { Check, Trash2 } from "lucide-react";
 import { api } from "../lib/api";
 import { t, tr } from "../lib/i18n";
-import { useStore } from "../store";
+import { defaultProviderId, useStore } from "../store";
+import { Tooltip } from "./Tooltip";
 
 export const NO_AUTO = { autoCapitalize: "off", autoCorrect: "off", spellCheck: false } as const;
 
-/** One default model for translation and the guide; Q&A starts with it and can switch in the chat box. */
+/** One global default model inherited by all AI features (chat, article, guide, chapters, translation). */
 export function DefaultButton({ id, isDefault }: { id: string; isDefault: boolean }) {
   const saveSettings = useStore((s) => s.saveSettings);
-  const chatProvider = useStore((s) => s.settings.chatProvider);
-  const translateProvider = useStore((s) => s.settings.translateProvider);
-  const mode = useStore((s) => s.settings.translateMode);
-  const guideProvider = useStore((s) => s.settings.guideProvider);
-  const guideModel = useStore((s) => s.settings.guideModel);
-  const translateModel = useStore((s) => s.settings.translateModel);
-  const split = mode === "google" || chatProvider !== translateProvider || Boolean(guideProvider || guideModel || translateModel);
-  const isChat = chatProvider === id;
-  const isTrans = translateProvider === id && mode !== "google";
-  const isBoth = isChat && isTrans && !guideProvider && !guideModel && !translateModel;
-  const setAll = () => void saveSettings({ translateProvider: id, translateModel: "", guideProvider: "", guideModel: "", chatProvider: id, chatModel: "", modelChosen: true, ...(mode === "google" ? { translateMode: "auto" } : {}) });
-  if (isBoth || (!split && isDefault)) {
-    return <p className="default-on small"><Check size={13} /> {t("当前默认模型")}</p>;
+  const settings = useStore((s) => s.settings);
+  const defId = defaultProviderId(settings);
+  const mode = settings.translateMode;
+  const hasOverride = mode === "google" || Boolean(
+    settings.chatProvider || settings.chatModel
+    || settings.articleProvider || settings.articleModel
+    || settings.guideProvider || settings.guideModel
+    || settings.chaptersProvider || settings.chaptersModel
+    || settings.translateProvider || settings.translateModel,
+  );
+  const isDef = defId === id;
+  const isAll = isDef && !hasOverride;
+  const setAll = () => void saveSettings({
+    defaultProvider: id,
+    defaultModel: "",
+    chatProvider: "",
+    chatModel: "",
+    articleProvider: "",
+    articleModel: "",
+    guideProvider: "",
+    guideModel: "",
+    chaptersProvider: "",
+    chaptersModel: "",
+    translateProvider: "",
+    translateModel: "",
+    modelChosen: true,
+    ...(mode === "google" ? { translateMode: "auto" } : {}),
+  });
+  const resetHint = t("将全局默认以及问答、精读、导读、章节和字幕翻译都统一切换为这个模型");
+  if (isAll || (!hasOverride && isDefault)) {
+    return <p className="default-on small"><Check size={13} /> {t("当前全局默认模型")}</p>;
   }
-  if (split && (isChat || isTrans)) {
+  if (hasOverride && isDef) {
     return (
       <div className="default-split">
-        <p className="default-on small"><Check size={13} /> {isChat ? t("当前用于问答") : t("当前用于翻译")}</p>
-        <button className="btn ghost sm" onClick={setAll} title={t("将问答、导读和字幕翻译都切换为这个模型")}>{t("设为全部默认")}</button>
+        <p className="default-on small"><Check size={13} /> {t("当前全局默认（部分功能已单独指定）")}</p>
+        <Tooltip label={resetHint}>
+          <button className="btn ghost sm" onClick={setAll}>{t("设为全部默认")}</button>
+        </Tooltip>
       </div>
     );
   }
   return (
-    <button className="btn primary sm" onClick={setAll} title={split ? t("将问答、导读和字幕翻译都切换为这个模型") : undefined}>
-      {t("设为默认模型")}
-    </button>
+    <Tooltip label={resetHint} disabled={!hasOverride}>
+      <button className="btn primary sm" onClick={setAll}>
+        {t("设为全局默认")}
+      </button>
+    </Tooltip>
   );
 }
 

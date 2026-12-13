@@ -244,10 +244,10 @@ export function TopBar() {
   useEffect(() => {
     if (activeIdx >= 0) dropRef.current?.querySelector(".drop-row.is-active")?.scrollIntoView({ block: "nearest" });
   }, [activeIdx]);
-  const subscribe = async (input: string) => {
+  const subscribe = async (input: string, title?: string) => {
     setAdding(input);
     try {
-      const r = await api.addSubscription(input);
+      const r = await api.addSubscription(input, title ? { title } : undefined);
       setQ(""); setOpen(false); setResults(null); setActiveIdx(-1);
       if (r.show) {
         recordFeatureUsed("searchSubscribe");
@@ -307,7 +307,7 @@ export function TopBar() {
         {open && results && (
           <div className="search-drop" ref={dropRef}>
             {results.length === 0 ? <div className="drop-empty"><SearchArt /><p className="muted small">{t("没有找到，换个关键词试试")}</p></div> : results.map((r, i) => (
-              <SearchRow key={r.feedUrl} r={r} active={i === activeIdx} onHover={() => setActiveIdx(i)} done={findSubscribedShow(r, shows) != null} adding={adding} onOpen={() => openShow(r)} onSubscribe={() => void subscribe(r.feedUrl)} />
+              <SearchRow key={r.feedUrl} r={r} active={i === activeIdx} onHover={() => setActiveIdx(i)} done={findSubscribedShow(r, shows) != null} adding={adding} onOpen={() => openShow(r)} onSubscribe={() => void subscribe(r.feedUrl, r.title)} />
             ))}
           </div>
         )}

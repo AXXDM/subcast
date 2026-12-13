@@ -1,15 +1,30 @@
-// Long-running work that outlives any one screen: transcription and translation of an episode.
+/**
+ * [INPUT]: depends on api (transcribe, blobs, translateTexts); ai.ts for batches and translateBatch; translationMemory.ts;
+ *          translateQueue.ts for playhead order and seek settling; liveTranslate.ts for translation while transcribing;
+ *          machinePlaceholder.ts (started with the listeners); proofreadJob.ts (loaded on demand) for ASR proofreading;
+ *          ../store for the player and settings
+ * [OUTPUT]: exports useJobs and the long-running jobs: startJobListeners, loadTranscript, generateTranscript, polishTranscript,
+ *           translateEpisode, retranslateLine, onTranslationReset, autoTranslate, episodeContext, llmReady, concurrency, RATE_LIMIT/FATAL
+ * [POS]: the job layer of src/lib: work that outlives any one screen (transcription and translation of an episode).
+ *        The only writer of items[] and the translation memory's whole-episode entries; liveTranslate.ts writes live ones.
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
 import { asrLog } from "./playbackLog";
 import { create } from "zustand";
 import { listen } from "@tauri-apps/api/event";
 import { api, rawErrorText, type AsrEvent, type CloudAsr, type Episode, type Provider, type Segment, type Transcript } from "./api";
-import { batches, batchShape, makeEpisodeContext, translateBatch, type Batch, type EpisodeContext } from "./ai";
+import { batches, batchShape, makeEpisodeContext, PROMPT_VERSION, stripLeadingSpeakerDash, translateBatch, type Batch, type EpisodeContext } from "./ai";
+import { applyShowGlossary, knownTermsFor, loadShowGlossary, recordShowGlossary } from "./showGlossary";
 import { isChinese } from "./format";
 import { lang, t, targetZh } from "./i18n";
 import { isUntranslated } from "./translationCheck";
 import { providerFor, useStore } from "../store";
-import { subtitleModeFor } from "./settings";
+import { subtitleModeFor, type AiTask } from "./settings";
 import { refreshSaved } from "./offline";
+import { beginLive, feedLive, finishLive, stopLive } from "./liveTranslate";
+import { startPlaceholders } from "./machinePlaceholder";
+import { nearestBatch, Playhead, splitAtPlayhead } from "./translateQueue";
+import { configureMemory, fillFromMemory, flush as flushMemory, importItems, put as remember, putMany as rememberMany } from "./translationMemory";
 
 // Messages and errors are kept as the backend wrote them (so they can be matched) and translated with tr() where shown.
 export interface AsrJob { stage: "download" | "transcribe" | "done" | "error"; progress: number; message?: string; live: Segment[]; startedAt?: number }
@@ -42,6 +57,7 @@ let listening = false;
 export function startJobListeners() {
   if (listening) return;
   listening = true;
+  startPlaceholders();
   listen<AsrEvent>("asr", ({ payload: p }) => {
     const job = useJobs.getState().asr[p.episodeId] ?? { stage: "download", progress: 0, live: [], startedAt: Date.now() };
     // Cloud chunks run in parallel and finish in any order: keep the live lines in time order.
@@ -51,6 +67,7 @@ export function startJobListeners() {
         ? [...job.live, seg].sort((a, b) => a.start - b.start)
         : [...job.live, seg];
       patch("asr", p.episodeId, { ...job, live });
+      feedLive(p.episodeId, live);
       asrLog.line(p.episodeId);
     }
     else patch("asr", p.episodeId, { ...job, stage: p.stage as AsrJob["stage"], progress: p.progress, message: p.message ?? undefined });
@@ -101,12 +118,16 @@ export async function generateTranscript(
   opts?: { skipShared?: boolean; cloud?: CloudAsr },
 ) {
   patch("asr", ep.id, { stage: "download", progress: 0, live: [], startedAt: Date.now() });
+  beginLive(ep, language);
   asrLog.start(ep.id, ep.title);
   try {
     const { settings } = useStore.getState();
     const cloud = opts && "cloud" in opts ? opts.cloud : (settings.asrEngine !== "local" ? settings.cloudAsr[settings.asrEngine] : undefined);
-    const t = await api.transcribe(ep.id, model, language, cloud, opts?.skipShared ?? false);
+    let t = await api.transcribe(ep.id, model, language, cloud, opts?.skipShared ?? false);
     asrLog.done(ep.id, `${t.source}${cloud ? "" : `:${model}`}`);
+    // Lines translated while it transcribed go into the memory under the saved lines, so nothing is asked twice.
+    const sentencedLive = await finishLive(ep.id, t).catch(() => null);
+    if (sentencedLive) t = await adoptLiveSentencing(ep, t, sentencedLive);
     stopTranslation(ep.id);
     useJobs.setState((s) => {
       const translations = { ...s.translations };
@@ -123,6 +144,7 @@ export async function generateTranscript(
     autoTranslate(ep);
   } catch (e) {
     const job = useJobs.getState().asr[ep.id];
+    stopLive(ep.id);
     asrLog.fail(ep.id, rawErrorText(e));
     patch("asr", ep.id, { ...(job ?? { live: [], progress: 0 }), stage: "error", message: rawErrorText(e) });
   }
@@ -136,9 +158,41 @@ export function stopPolish(id: string) {
   patch("polishing", id, undefined);
 }
 
-/** Tier-1 fast repair: AI punctuation + semantic re-segmentation, preserving timestamps. */
+/** Episodes whose sentencing has started this session: auto-sentencing runs once, so a failed or still
+ *  unpunctuated result never loops back into another attempt. */
+const sentenced = new Set<string>();
+
+/** Raw auto captions (no punctuation, all lowercase, lines cut mid-phrase) are sentenced before their first
+ *  translation, so the translator gets whole sentences. Only when nothing is translated yet (an existing
+ *  translation is keyed by line and would be thrown away) and the user's model translates anyway. */
+async function sentenceFirst(ep: Episode, tr: Transcript, job: TranslationJob): Promise<boolean> {
+  // Sentencing replaces every line: translating now would be thrown away when it lands (it calls autoTranslate).
+  if (useJobs.getState().polishing[ep.id]) return true;
+  if (sentenced.has(ep.id) || tr.source === "youtube-auto-polished" || job.engine || job.items.some((x) => x != null)) return false;
+  const { needsSentencing } = await import("./sentencing");
+  if (!needsSentencing(tr.segments) || !(await llmReady("translate"))) return false;
+  void polishTranscript(ep, tr);
+  return true;
+}
+
+/** Live sentencing (liveTranslate.ts) covered the whole saved text: its lines become the transcript, so sentencing
+ *  isn't done again and the lines translated live keep their translations. The ASR record survives the save. */
+async function adoptLiveSentencing(ep: Episode, tr: Transcript, segments: Segment[]): Promise<Transcript> {
+  try {
+    const meta = await api.getBlob(ep.id, "asr-meta");
+    const saved = await api.saveTranscript(ep.id, tr.source, tr.language, segments);
+    if (meta) await api.setBlob(ep.id, "asr-meta", meta);
+    sentenced.add(ep.id);
+    return saved;
+  } catch {
+    return tr;
+  }
+}
+
+/** Sentencing: the model punctuates and picks line breaks; text and times are rebuilt from the source (sentencing.ts). */
 export async function polishTranscript(ep: Episode, tr: Transcript) {
   if (useJobs.getState().polishing[ep.id]) return;
+  sentenced.add(ep.id);
   const controller = new AbortController();
   polishControllers.set(ep.id, controller);
   patch("polishing", ep.id, { progress: 0.05 });
@@ -165,10 +219,62 @@ export async function polishTranscript(ep: Episode, tr: Transcript) {
   } catch (e) {
     if (!controller.signal.aborted) {
       useStore.getState().notify(rawErrorText(e));
+      // Auto-sentencing held the translation back: start it on the original lines.
+      autoTranslate(ep);
     }
   } finally {
     polishControllers.delete(ep.id);
     patch("polishing", ep.id, undefined);
+  }
+}
+
+/** Episodes being proofread this session (proofreadJob.ts marks finished texts, so a later session skips them). */
+const proofreading = new Set<string>();
+
+/** Resolves once the episode's translation run has wound down (at most 10 s). */
+function translationStopped(id: string): Promise<void> {
+  if (!useJobs.getState().translations[id]?.running) return Promise.resolve();
+  return new Promise((done) => {
+    const timer = window.setTimeout(finish, 10_000);
+    const off = useJobs.subscribe((s) => { if (!s.translations[id]?.running) finish(); });
+    function finish() { window.clearTimeout(timer); off(); done(); }
+  });
+}
+
+/** ASR proofreading runs beside the translation. When it corrected lines, the corrected transcript replaces the shown
+ *  one and translation restarts: unchanged lines come back from the translation memory (keyed by source text), so
+ *  only the corrected lines are translated again. Best effort: a failure leaves the original lines. */
+async function proofreadInBackground(ep: Episode, tr: Transcript) {
+  if (proofreading.has(ep.id) || useJobs.getState().polishing[ep.id] || !(await llmReady("translate"))) return;
+  proofreading.add(ep.id);
+  try {
+    const { runProofread } = await import("./proofreadJob");
+    const res = await runProofread(ep, tr);
+    if (!res || useJobs.getState().transcripts[ep.id] !== tr) return;
+    if (useJobs.getState().translations[ep.id]?.running) {
+      stopTranslation(ep.id);
+      await translationStopped(ep.id);
+    }
+    if (useJobs.getState().transcripts[ep.id] !== tr) return;
+    // The stopped run may still hold a pending save of its items: cancel it, then keep every translation except
+    // the corrected lines' (they translated the misheard text), so only those are asked again.
+    window.clearTimeout(saveTimers.get(ep.id));
+    const prev = useJobs.getState().translations[ep.id];
+    const changed = new Set(res.changed);
+    const items = res.transcript.segments.map((_, i) => (changed.has(i) ? null : prev?.items[i] ?? null));
+    useJobs.setState((s) => ({
+      // An episode with no translation keeps having none.
+      translations: prev ? { ...s.translations, [ep.id]: { items, running: false, failed: 0, engine: prev.engine } } : s.translations,
+      transcripts: { ...s.transcripts, [ep.id]: res.transcript },
+      transcriptUpdatedAt: { ...s.transcriptUpdatedAt, [ep.id]: Date.now() },
+    }));
+    // Saving the transcript dropped the translation blobs: write the kept lines back.
+    if (items.some((x) => x != null)) await api.setBlob(ep.id, "zh", JSON.stringify(items));
+    if (prev?.engine) await api.setBlob(ep.id, "zh-engine", prev.engine);
+    autoTranslate(ep);
+    useStore.getState().notify(t("已改正 {n} 处识别错误", { n: res.changed.length }));
+  } catch { /* the original lines stay */ } finally {
+    proofreading.delete(ep.id);
   }
 }
 
@@ -192,6 +298,14 @@ export async function restoreYoutubeTranscript(ep: Episode) {
 const controllers = new Map<string, AbortController>();
 const saveTimers = new Map<string, number>();
 
+// The translation memory lives in its own blob row ("tm:<episode>", kind = target language): saving a new
+// transcript deletes the episode's own blobs ("zh" included), and the memory must outlive exactly that.
+configureMemory({
+  load: (epId, language) => api.getBlob(`tm:${epId}`, language),
+  save: (epId, language, data) => api.setBlob(`tm:${epId}`, language, data),
+  lang: targetZh,
+});
+
 export async function loadTranslation(id: string, total: number) {
   if (useJobs.getState().translations[id]) return;
   const raw = await api.getBlob(id, "zh");
@@ -199,7 +313,19 @@ export async function loadTranslation(id: string, total: number) {
   try { items = raw ? JSON.parse(raw) : []; } catch { items = []; }
   if (items.length !== total) items = Array.from({ length: total }, (_, i) => items[i] ?? null);
   const engine = ((await api.getBlob(id, "zh-engine")) as TranslateEngine | null) ?? undefined;
+  const tier = await api.getBlob(id, "zh-tier");
+  const promptV = await api.getBlob(id, "zh-prompt-v");
   patch("translations", id, { items, running: false, failed: 0, engine });
+  // Lines translated before the memory existed join it now, while items[] still matches the transcript.
+  const segs = useJobs.getState().transcripts[id]?.segments;
+  if (segs?.length === total && items.some((x) => x)) {
+    const cleanItems = items.map((x, i) => (isUntranslated(segs[i].text, x) ? null : x));
+    if (engine === "shared" && tier === "refined") {
+      void importItems(id, segs, cleanItems, { e: "llm", q: "refined", v: promptV || String(PROMPT_VERSION) });
+    } else {
+      void importItems(id, segs, cleanItems, { e: engine ?? "unknown" });
+    }
+  }
 }
 
 export function needsTranslation(t: Transcript) {
@@ -207,7 +333,7 @@ export function needsTranslation(t: Transcript) {
 }
 
 /** Whether the user's own model is ready for the given use; for translation, falls back to free Google translation. */
-export async function llmReady(use: "chat" | "guide" | "translate"): Promise<boolean> {
+export async function llmReady(use: AiTask = "default"): Promise<boolean> {
   const settings = useStore.getState().settings;
   if (use === "translate" && settings.translateMode === "google") return false;
   const p = providerFor(settings, use);
@@ -217,7 +343,7 @@ export async function llmReady(use: "chat" | "guide" | "translate"): Promise<boo
 }
 
 /** How many requests at once, by provider. Adaptive: halved on a rate limit, grown back after a run of successes. */
-function concurrency(p?: Provider | null): { start: number; max: number } {
+export function concurrency(p?: Provider | null): { start: number; max: number } {
   if (!p) return { start: 4, max: 8 };
   if (p.group === "local" && p.id !== "magpie") return { start: 2, max: 2 };
   if (p.protocol === "cli") return { start: 2, max: 3 };
@@ -231,27 +357,45 @@ function concurrency(p?: Provider | null): { start: number; max: number } {
   return { start: 4, max: 8 };
 }
 
-const RATE_LIMIT = /太频繁|429|rate.?limit|overload|繁忙|busy/i;
-const FATAL = /API Key|权限|不存在|连不上|网络|余额|insufficient/i;
+export const RATE_LIMIT = /太频繁|429|rate.?limit|overload|繁忙|busy/i;
+export const FATAL = /API Key|权限|不存在|连不上|网络|余额|insufficient/i;
 const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((res) => { const t = window.setTimeout(res, ms); signal?.addEventListener("abort", () => { window.clearTimeout(t); res(); }); });
 
-/** The episode's summary and glossary for translation (blob "ctx"), made once per model and notes; the user's own
- *  terms are kept when it is remade. Null when it can't be made: translation goes on without it. */
+/** The episode's summary and glossary for translation (blob "ctx"), made once per model, notes and prompt version;
+ *  the user's own terms are kept when it is remade. Known show terms (blob "show-ctx") go in as hints and into the
+ *  result, and the result goes back into the show glossary. Null when it can't be made: translation goes on without it. */
 export async function episodeContext(ep: Episode, t: Transcript, provider: Provider, signal?: AbortSignal): Promise<EpisodeContext | null> {
   const notes = useStore.getState().settings.useShowNotes ? ((await api.fullNotes(ep.id).catch(() => null)) ?? ep.notes ?? "") : "";
-  const basis = `${provider.model}|${ep.title}|${notes.length}|${t.segments.length}|${targetZh()}`;
+  const basis = `${provider.model}|${ep.title}|${notes.length}|${t.segments.length}|${targetZh()}|p${PROMPT_VERSION}`;
   let old: EpisodeContext | null = null;
   try { const raw = await api.getBlob(ep.id, "ctx"); old = raw ? JSON.parse(raw) : null; } catch { old = null; }
   if (old?.basis === basis) return old;
   try {
-    const made = await makeEpisodeContext(provider, { title: ep.title, show: ep.showTitle ?? "", notes, segments: t.segments, signal });
+    const show = await loadShowGlossary(ep.showId);
+    const said = `${t.segments.map((s) => s.text).join("\n")}\n${notes}`;
+    const knownTerms = knownTermsFor(show, said);
+    const made = await makeEpisodeContext(provider, { title: ep.title, show: ep.showTitle ?? "", notes, segments: t.segments, knownTerms, signal });
     if (!made) return old;
     const mine = (old?.terms ?? []).filter((x) => x.user);
-    made.terms = [...mine, ...made.terms.filter((x) => !mine.some((m) => m.src.toLowerCase() === x.src.toLowerCase()))].slice(0, 30);
-    made.basis = basis;
-    await api.setBlob(ep.id, "ctx", JSON.stringify(made));
-    return made;
+    made.terms = [...mine, ...made.terms.filter((x) => !mine.some((m) => m.src.toLowerCase() === x.src.toLowerCase()))];
+    const ctx: EpisodeContext = { ...applyShowGlossary(made, knownTerms, show, said), basis };
+    await api.setBlob(ep.id, "ctx", JSON.stringify(ctx));
+    void recordShowGlossary(ep.showId, ep.id, ctx);
+    return ctx;
   } catch { return old; }
+}
+
+type TranslationResetListener = (epId: string, tr: Transcript, full: boolean) => void | Promise<void>;
+const translationResetListeners = new Set<TranslationResetListener>();
+
+/** Notifies subscribers (e.g. background refine) when an episode's translation is reset or targeted for retry. */
+export function onTranslationReset(fn: TranslationResetListener): () => void {
+  translationResetListeners.add(fn);
+  return () => { translationResetListeners.delete(fn); };
+}
+
+async function notifyTranslationReset(epId: string, tr: Transcript, full: boolean) {
+  await Promise.all([...translationResetListeners].map((fn) => fn(epId, tr, full)));
 }
 
 export async function translateEpisode(
@@ -273,24 +417,43 @@ export async function translateEpisode(
   // Switching engine retranslates everything so one episode never mixes two translators. The publisher's own
   // Chinese and shared translations are the exception: they stay, and only the gaps are machine-translated.
   const keep = !options?.reset && !targeted && (job.engine === "youtube" || job.engine === "shared") && force == null;
+  const fullReset = !targeted && Boolean(options?.reset || (job.engine && job.engine !== engine && !keep));
   let items = targeted
     ? [...job.items]
-    : options?.reset || (job.engine && job.engine !== engine && !keep)
+    : fullReset
       ? tr.segments.map(() => null)
       : [...job.items];
   const label: TranslateEngine = targeted ? (force ?? job.engine ?? engine) : keep ? job.engine! : engine;
+  if (fullReset) await notifyTranslationReset(ep.id, tr, true);
+  else if (targeted) await notifyTranslationReset(ep.id, tr, false);
   patch("translations", ep.id, { items, running: true, failed: 0, engine: label, retrying: [] });
   if (!targeted || force) void api.setBlob(ep.id, "zh-engine", label);
+  // Gaps whose text this engine (or the kept one) already translated, under any segmentation, are filled from
+  // the translation memory instead of being asked again. An explicit retranslation (reset, ids) skips it.
+  let recalled = 0;
+  if (!targeted && !options?.reset) {
+    const known = await fillFromMemory(ep.id, tr.segments, (m) => m.e === engine || m.e === label);
+    items = items.map((x, i) => {
+      const k = known[i], text = tr.segments[i].text;
+      if (k == null || !isUntranslated(text, x) || isUntranslated(text, k)) return x;
+      recalled++;
+      return k;
+    });
+    if (recalled) patch("translations", ep.id, { ...useJobs.getState().translations[ep.id], items });
+  }
   const save = () => {
     window.clearTimeout(saveTimers.get(ep.id));
     saveTimers.set(ep.id, window.setTimeout(() => void api.setBlob(ep.id, "zh", JSON.stringify(useJobs.getState().translations[ep.id].items)), 800));
   };
-  const merge = (result: Map<number, string>) => {
+  /** Streamed partial lines are shown but only finished lines (`final`) enter the translation memory. */
+  const merge = (result: Map<number, string>, final = true) => {
     items = [...useJobs.getState().translations[ep.id].items];
     for (const [i, text] of result) items[i] = text;
     patch("translations", ep.id, { ...useJobs.getState().translations[ep.id], items });
     save();
+    if (final) void rememberMany(ep.id, [...result].map(([i, text]) => [tr.segments[i].text, text]), { e: engine, q: "fast" });
   };
+  if (recalled) save();
 
   // The glossary takes a model call (seconds; more with a local CLI). Don't stall concurrency longer than 1.8s:
   // first screen runs a 12-line micro-batch at once, and full parallelism opens when ctx resolves or 1.8s elapses.
@@ -305,52 +468,34 @@ export async function translateEpisode(
     ctxDone = true;
     pumpNow();
   });
-  const opts = () => ({ title: ep.title, show: ep.showTitle ?? "", ctx, signal, polish: settings.translateQuality === "best" });
+  const useRefine = settings.translateMode !== "google" && (settings.refine ?? settings.translateQuality === "best");
+  const opts = () => ({ title: ep.title, show: ep.showTitle ?? "", ctx, signal, polish: settings.translateQuality === "best" && !useRefine });
   const doneMask = targeted
     ? tr.segments.map((_, i) => (targeted.has(i) ? null : ""))
     : items.map((x, i) => (isUntranslated(tr.segments[i].text, x) ? null : x));
   const queue = batches(tr.segments, doneMask, engine === "llm" ? batchShape(provider) : undefined);
 
+  // The playhead the queue is ordered by: it follows playback, and after a seek it moves once the seeking has
+  // settled for 200 ms (translateQueue.ts), when the batch under the new position is split into a micro-batch.
+  const playheadNow = () => { const s = useStore.getState(); return s.current?.id === ep.id ? s.time : 0; };
+  const playhead = new Playhead(playheadNow(), (at) => {
+    if (!signal.aborted && !firstMicroBatch) { firstMicroBatch = splitAtPlayhead(queue, tr.segments, at); pumpNow(); }
+  });
+  const unwatch = useStore.subscribe((s, prev) => {
+    if (s.current?.id === ep.id && (s.time !== prev.time || s.current !== prev.current)) playhead.observe(s.time, performance.now(), s.settings.playbackRate);
+  });
   // Split the batch nearest the current playhead into a fast 12-line micro-batch so on-screen lines translate in ~1s.
-  let firstMicroBatch: Batch | null = null;
-  if (queue.length > 0 && !targeted) {
-    const s = useStore.getState();
-    const now = s.current?.id === ep.id ? s.time : 0;
-    let bestIdx = 0, bestCost = Infinity;
-    queue.forEach((b, i) => {
-      const at = tr.segments[b.ids[0]].start, end = tr.segments[b.ids[b.ids.length - 1]].end;
-      const cost = end < now ? (now - end) * 2 : Math.max(0, at - now);
-      if (cost < bestCost) { bestCost = cost; bestIdx = i; }
-    });
-    const nearest = queue[bestIdx];
-    if (nearest.ids.length > 14) {
-      queue.splice(bestIdx, 1);
-      const pivotRaw = nearest.ids.findIndex((id) => tr.segments[id].end >= now);
-      const pivot = pivotRaw >= 0 ? pivotRaw : 0;
-      const microEnd = Math.min(nearest.ids.length, pivot + 12);
-      firstMicroBatch = { ids: nearest.ids.slice(pivot, microEnd) };
-      if (pivot > 0) queue.push({ ids: nearest.ids.slice(0, pivot) });
-      if (microEnd < nearest.ids.length) queue.push({ ids: nearest.ids.slice(microEnd) });
-    }
-  }
+  let firstMicroBatch: Batch | null = targeted ? null : splitAtPlayhead(queue, tr.segments, playhead.settled);
 
   const tries = new Map<number, number>();
-  // The batch nearest to where the listener is (ahead of the playhead counts double), so the lines on screen
-  // come first; a seek changes the order at once.
+  // The batch nearest to where the listener is (ahead of the playhead counts double), so the lines on screen come first.
   const next = (): Batch | undefined => {
     if (firstMicroBatch) {
       const b = firstMicroBatch;
       firstMicroBatch = null;
       return b;
     }
-    const s = useStore.getState();
-    const now = s.current?.id === ep.id ? s.time : 0;
-    let best = -1, bestCost = Infinity;
-    queue.forEach((b, i) => {
-      const at = tr.segments[b.ids[0]].start, end = tr.segments[b.ids[b.ids.length - 1]].end;
-      const cost = end < now ? (now - end) * 2 : Math.max(0, at - now);
-      if (cost < bestCost) { bestCost = cost; best = i; }
-    });
+    const best = nearestBatch(queue, tr.segments, playhead.settled);
     return best < 0 ? undefined : queue.splice(best, 1)[0];
   };
   const limits = engine === "google" ? { start: 4, max: 4 } : concurrency(provider);
@@ -364,7 +509,7 @@ export async function translateEpisode(
         const valid = new Map<number, string>();
         const bad: number[] = [];
         b.ids.forEach((id, j) => {
-          const text = out[j] ?? "";
+          const text = stripLeadingSpeakerDash(out[j] ?? "").trim();
           if (!isUntranslated(tr.segments[id].text, text)) valid.set(id, text);
           else bad.push(id);
         });
@@ -377,7 +522,7 @@ export async function translateEpisode(
               if (signal.aborted) break;
               try {
                 const single = await api.translateTexts([tr.segments[id].text], zh);
-                const text = single[0] ?? "";
+                const text = stripLeadingSpeakerDash(single[0] ?? "").trim();
                 if (!isUntranslated(tr.segments[id].text, text)) merge(new Map([[id, text]]));
                 else failed += 1;
               } catch {
@@ -394,7 +539,7 @@ export async function translateEpisode(
             for (const [id, text] of partial) {
               if (!isUntranslated(tr.segments[id].text, text)) live.set(id, text);
             }
-            if (live.size) merge(live);
+            if (live.size) merge(live, false);
           },
         });
         const got = new Map<number, string>();
@@ -445,14 +590,24 @@ export async function translateEpisode(
     pump();
   });
   window.clearTimeout(ctxTimer);
+  unwatch();
+  playhead.dispose();
   controllers.delete(ep.id);
   const final = useJobs.getState().translations[ep.id];
   await api.setBlob(ep.id, "zh", JSON.stringify(final.items));
+  void flushMemory(ep.id);
   patch("translations", ep.id, { ...final, running: false, failed, error: failed || signal.aborted ? lastError || undefined : undefined });
   // A finished machine translation goes to the shared library with the transcript (when sharing is on), so the
   // next listener of this episode opens it bilingual at once.
   if (!signal.aborted && (engine === "llm" || engine === "google") && !keep && !targeted && final.items.every((x, i) => !isUntranslated(tr.segments[i].text, x))) {
-    void api.shareTranslation(ep.id, engine, engine === "llm" ? provider?.model ?? "" : "", targetZh()).catch(() => {});
+    void api.shareTranslation(
+      ep.id,
+      engine,
+      engine === "llm" ? provider?.model ?? "" : "",
+      targetZh(),
+      engine === "google" ? "google" : "fast",
+      PROMPT_VERSION,
+    ).catch(() => {});
   }
 }
 
@@ -473,7 +628,8 @@ export async function retranslateLine(ep: Episode, tr: Transcript, index: number
     if (engine === "llm" && provider) {
       let ctx: EpisodeContext | null = null;
       try { const raw = await api.getBlob(ep.id, "ctx"); ctx = raw ? JSON.parse(raw) : null; } catch { ctx = null; }
-      const polish = settings.translateQuality === "best";
+      const useRefine = settings.translateMode !== "google" && (settings.refine ?? settings.translateQuality === "best");
+      const polish = settings.translateQuality === "best" && !useRefine;
       const got = await translateBatch(provider, tr.segments, { ids: [index] }, { title: ep.title, show: ep.showTitle ?? "", ctx, polish });
       let text = got.get(index) ?? null;
       if ((text == null || isUntranslated(seg.text, text)) && polish) {
@@ -497,6 +653,7 @@ export async function retranslateLine(ep: Episode, tr: Transcript, index: number
     items[index] = result;
     patch("translations", ep.id, { ...latest, items, retrying });
     await api.setBlob(ep.id, "zh", JSON.stringify(items));
+    void remember(ep.id, seg.text, result, { e: engine, q: "fast" });
     return true;
   }
   patch("translations", ep.id, { ...latest, retrying });
@@ -512,11 +669,16 @@ export async function retranslateLine(ep: Episode, tr: Transcript, index: number
  *  the subtitles on the video need the Chinese lines too. */
 export function autoTranslate(ep: Episode) {
   const t = useJobs.getState().transcripts[ep.id];
+  if (!t) return;
   const subMode = subtitleModeFor(useStore.getState().settings, ep);
-  if (!t || subMode === "original" || !needsTranslation(t)) return;
-  void loadTranslation(ep.id, t.segments.length).then(() => {
+  // Nothing to translate (a Chinese episode, or original subtitles only): the machine transcript is still
+  // proofread, since the subtitles, Q&A, guide and article all read it.
+  if (subMode === "original" || !needsTranslation(t)) { void proofreadInBackground(ep, t); return; }
+  void loadTranslation(ep.id, t.segments.length).then(async () => {
     const job = useJobs.getState().translations[ep.id];
     if (!job || job.running || job.error || job.items.every((x) => x != null)) return;
+    if (await sentenceFirst(ep, t, job)) return;
+    void proofreadInBackground(ep, t);
     void translateEpisode(ep, t).catch((e) => patch("translations", ep.id, { ...useJobs.getState().translations[ep.id], running: false, error: rawErrorText(e) }));
   });
 }

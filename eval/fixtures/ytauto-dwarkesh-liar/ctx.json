@@ -1,0 +1,95 @@
+{
+ "summary": "主持人 Dwarkesh Patel 讲述了他在《血染钟楼》（Blood on the Clocktower，类似狼人杀）中让不同 AI 模型互相对战的实验：他花费约两万美元的 API 额度搭建基准，跑了 368 局比赛。节目比较了 Claude Opus 4.6、Claude Opus 5.5 与 GPT-6 Astro 等模型在诈唬、长期一致性、多智能体协作与推理上的高下，并复盘了几局精彩的邪恶阵营布局。",
+ "speakers": [
+  {
+   "name": "Dwarkesh Patel",
+   "zh": "德瓦克什·帕特尔",
+   "role": "节目主持人，AI 基准测试的作者"
+  },
+  {
+   "name": "GPT-6 Astro",
+   "zh": "GPT-6 Astro",
+   "role": "OpenAI 的模型，目前在《血染钟楼》基准上表现最好"
+  },
+  {
+   "name": "Claude Opus 4.6",
+   "zh": "Claude Opus 4.6",
+   "role": "Anthropic 的模型，2026 年 2 月发布的旗舰模型"
+  },
+  {
+   "name": "Claude Opus 5.5",
+   "zh": "Claude Opus 5.5",
+   "role": "Anthropic 的模型，在节目中作为“正义方”与“邪恶方”出场"
+  }
+ ],
+ "terms": [
+  {
+   "src": "Blood on the Clocktower",
+   "zh": "《血染钟楼》"
+  },
+  {
+   "src": "Werewolf or Mafia",
+   "zh": "狼人杀或黑手党"
+  },
+  {
+   "src": "Demon",
+   "zh": "恶魔"
+  },
+  {
+   "src": "Minion",
+   "zh": "爪牙"
+  },
+  {
+   "src": "Investigator",
+   "zh": "调查员"
+  },
+  {
+   "src": "Undertaker",
+   "zh": "送葬者"
+  },
+  {
+   "src": "Saint",
+   "zh": "圣徒"
+  },
+  {
+   "src": "Baron",
+   "zh": "男爵"
+  },
+  {
+   "src": "GPT-6 Astro",
+   "zh": "GPT-6 Astro"
+  },
+  {
+   "src": "Claude Opus 4.6",
+   "zh": "Claude Opus 4.6"
+  },
+  {
+   "src": "Claude Opus 5.5",
+   "zh": "Claude Opus 5.5"
+  },
+  {
+   "src": "OpenAI",
+   "zh": "OpenAI"
+  },
+  {
+   "src": "Anthropic",
+   "zh": "Anthropic"
+  },
+  {
+   "src": "Elo",
+   "zh": "Elo 分"
+  },
+  {
+   "src": "API credits",
+   "zh": "API 额度"
+  },
+  {
+   "src": "benchmark",
+   "zh": "基准测试"
+  },
+  {
+   "src": "clocktowerbench.com",
+   "zh": "clocktowerbench.com"
+  }
+ ]
+}

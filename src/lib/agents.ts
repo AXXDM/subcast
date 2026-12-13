@@ -3,7 +3,7 @@
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import type { Provider } from "./api";
-import { useStore } from "../store";
+import { defaultProviderId, useStore } from "../store";
 import { tk } from "./i18n";
 
 export type AgentKind = "claude" | "codex" | "antigravity" | "gemini" | "qwen" | "kimi" | "opencode";
@@ -47,7 +47,7 @@ export async function detectAgents() {
 /** Has the listener a model of their own set up (a saved key, a local server they chose, or an agent)? */
 async function hasOwnModel(): Promise<boolean> {
   const s = useStore.getState().settings;
-  const p = s.providers[s.chatProvider];
+  const p = s.providers[defaultProviderId(s)];
   if (!p) return false;
   if (p.protocol === "cli") return true;
   if (!p.needsKey) return p.group === "local" && s.modelChosen === true;
@@ -65,7 +65,7 @@ async function adopt(found: FoundAgent[]) {
   const adoptIt = pick && !settings.modelChosen && !(await hasOwnModel());
   if (adoptIt) {
     const id = agentProviderId(pick!.kind);
-    await saveSettings({ providers, chatProvider: id, chatModel: "", translateProvider: id, autoPicked: id });
+    await saveSettings({ providers, defaultProvider: id, defaultModel: "", chatProvider: "", chatModel: "", translateProvider: "", translateModel: "", autoPicked: id });
   } else if (changed) await saveSettings({ providers });
 }
 

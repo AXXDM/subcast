@@ -16,14 +16,14 @@ class PanelBoundary extends Component<{ children: ReactNode }, { error: string |
     ) : this.props.children;
   }
 }
-import { ArrowDownToLine, BookOpen, Captions, Check, ChevronDown, Copy, Download, ListPlus, ListStart, Quote, ScrollText, ExternalLink, MessageCircle, MoreHorizontal, PanelRightClose, PanelRightOpen, Play, Plus, FolderOpen, Sparkles, Trash2, Youtube, Bookmark, Pause, Loader2 } from "lucide-react";
+import { ArrowDownToLine, BookOpen, Captions, Check, ChevronDown, Copy, Download, FileDown, ListPlus, ListStart, Quote, ScrollText, ExternalLink, MessageCircle, MoreHorizontal, PanelRightClose, PanelRightOpen, Play, Plus, FolderOpen, Sparkles, Trash2, Youtube, Bookmark, Pause, Loader2 } from "lucide-react";
 import { DoneCheck } from "./Illustrations";
 import { Splitter } from "./Splitter";
 import { DeepRead } from "./DeepRead";
 import { SkeletonEpisode } from "./Skeleton";
 import { PANEL, useLayout } from "../lib/layout";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, errorText, type Episode } from "../lib/api";
+import { api, errorText, type Episode, type Segment } from "../lib/api";
 import { date, duration, notesText } from "../lib/format";
 import { sameFeed, showName } from "../lib/picks";
 import { isZh, useZh, useZhParagraphs } from "../lib/zh";
@@ -32,14 +32,16 @@ import { providerFor, seekSoon, useStore } from "../store";
 import { ArticlePanel, ChatPanel, SummaryPanel } from "./AiPanels";
 import { ChapterPopover } from "./ChapterPopover";
 import { QuotesPanel } from "./QuotesPanel";
+import { Popover } from "./Popover";
 import { Tooltip } from "./Tooltip";
 import { summarizeSnip } from "../lib/ai";
 import { generateAndSaveChapters, loadEpisodeChapters, useChapters } from "../lib/chapters";
 import { exportEpisodeMarkdown } from "../lib/exportMd";
+import { exportEpisodePdf } from "../lib/exportPdf";
 import { addNote, useNotes } from "../lib/notes";
 import { useQuotes } from "../lib/quotes";
 import { episodePlatformLinks } from "../lib/sourceLinks";
-import { Controls, playSoon } from "./Players";
+import { Controls, playSoon, waiting } from "./Players";
 import { ClipTimelineDrawer } from "./ClipTimelineDrawer";
 import { VideoSlot } from "./VideoDock";
 import { bytes, cancelDownload, downloadEpisode, isSaved, removeDownload, useOffline } from "../lib/offline";
@@ -48,11 +50,13 @@ import { addNextInQueue, addToQueue, toggleFavorite, useLibrary } from "../lib/l
 import { markWatched, useEpisodeWatch } from "../lib/watched";
 import { YtVideoStrip } from "./YtPromo";
 import { SubtitleTune } from "./SubtitleTune";
-import { pieceAt, pieces } from "../lib/pieces";
+import { pieceAt, pieces, segmentProgress, wrapCjkLines } from "../lib/pieces";
 import { setSubLift } from "../lib/reading";
 import { subtitleModeFor } from "../lib/settings";
 import { isUntranslated } from "../lib/translationCheck";
 import { activeIndex, TranscriptPanel } from "./TranscriptPanel";
+import { recognizing, useCueTrack } from "../lib/cueTrack";
+import { machineFor, usePlaceholders } from "../lib/machinePlaceholder";
 import { LearnText, WordCard, useSubCard, useSubtitleMarks, type LearnMarks } from "./Learn";
 import { burstFavorite, reducedMotion } from "../lib/motion";
 
@@ -106,23 +110,29 @@ function KaraokeText({ text }: { text: string }) {
 /** Audio episodes: the sentence being spoken, and the next one already there, faded, so reading runs ahead of
  *  the voice. Both are sentence pieces, not whole blocks, so it stays two short lines (four when bilingual). */
 function AudioSubtitles({ ep }: { ep: Episode }) {
-  const transcript = useJobs((s) => s.transcripts[ep.id]);
-  const items = useJobs((s) => s.translations[ep.id]?.items);
+  const track = useCueTrack(ep.id);
+  const items = track?.items;
+  const machine = usePlaceholders((s) => s[ep.id]);
   const mode = useStore((s) => subtitleModeFor(s.settings, ep));
   const origFirst = useStore((s) => s.settings.subtitleOrder === "orig-first");
   // Something only this audio has (an ad, most likely): say so instead of holding a line that isn't being said.
   const gapLeft = useStore((s) => (s.current?.id === ep.id && s.gapEnd && s.rawTime != null ? Math.ceil(s.gapEnd - s.rawTime) : 0));
-  const segs = transcript?.segments;
+  const segs = track?.segs;
   const livePos = useStore(useShallow((s) => {
-    if (!segs?.length) return { i: -1, k: 0 };
     const t = s.current?.id === ep.id ? s.time : ep.progress;
-    const i = Math.max(0, activeIndex(segs, t));
+    // Playback has caught up with the transcription (or landed inside an unreturned cloud chunk gap).
+    const idx = segs?.length ? activeIndex(segs, t) : -1;
+    const activeSeg = idx >= 0 ? segs?.[idx] : undefined;
+    const onLine = !!activeSeg && t >= activeSeg.start - 1.5 && t <= activeSeg.end + 1.5;
+    const wait = recognizing(track, t) && !onLine;
+    if (!segs?.length || wait) return { i: -1, k: 0, wait };
+    const i = Math.max(0, idx);
     const seg = segs[i];
-    if (!seg) return { i: -1, k: 0 };
-    const progress = Math.min(1, Math.max(0, (t - seg.start) / Math.max(0.5, seg.end - seg.start)));
+    if (!seg) return { i: -1, k: 0, wait };
+    const progress = segmentProgress(seg, t);
     const cjk = /[一-鿿]/.test(seg.text);
     const origPs = pieces(seg.text, cjk);
-    return { i, k: pieceIndex(origPs, progress) };
+    return { i, k: pieceIndex(origPs, progress), wait };
   }));
   const marks = useSubtitleMarks(ep.id);
   const { card, pick, close } = useSubCard(ep.id);
@@ -131,10 +141,12 @@ function AudioSubtitles({ ep }: { ep: Episode }) {
   if (!card) held.current = livePos;
   const pos = held.current;
   const karaokeRef = useRef<HTMLParagraphElement>(null);
-  const segStart = segs?.[pos.i]?.start ?? 0;
-  const segEnd = segs?.[pos.i]?.end ?? 0;
-  const segOrigText = segs?.[pos.i]?.text ?? "";
-  const segZhRaw = pos.i >= 0 ? items?.[pos.i] : undefined;
+  const activeSeg = segs?.[pos.i];
+  const segStart = activeSeg?.start ?? 0;
+  const segEnd = activeSeg?.end ?? 0;
+  const segOrigText = activeSeg?.text ?? "";
+  const segWords = activeSeg?.words;
+  const segZhRaw = pos.i >= 0 ? items?.[pos.i] ?? machineFor(machine, segOrigText) : undefined;
   const isPlayingHere = useStore((s) => s.current?.id === ep.id && s.playing);
 
   useLayoutEffect(() => {
@@ -155,7 +167,7 @@ function AudioSubtitles({ ep }: { ep: Episode }) {
     for (let j = 0; j < pos.k; j++) accLen += ps[j]?.length ?? 0;
     const pStart = accLen / totalLen;
     const pLen = Math.max(0.05, (ps[pos.k]?.length ?? 1) / totalLen);
-    const dur = Math.max(0.5, segEnd - segStart);
+    const timedSeg = { start: segStart, end: segEnd, words: segWords };
     const feather = 0.065;
     let anchorStoreTime = useStore.getState().time;
     let anchorPerf = performance.now();
@@ -177,7 +189,7 @@ function AudioSubtitles({ ep }: { ep: Episode }) {
       const estTime = isPlayingHere
         ? anchorStoreTime + Math.min(0.35, Math.max(0, ((nowPerf - anchorPerf) / 1000) * rate))
         : st.time;
-      const overall = Math.min(1, Math.max(0, (estTime - segStart) / dur));
+      const overall = segmentProgress(timedSeg, estTime);
       const frac = Math.min(1, Math.max(0, (overall - pStart) / pLen));
 
       if (!isPlayingHere && frac <= 0.02) {
@@ -206,13 +218,18 @@ function AudioSubtitles({ ep }: { ep: Episode }) {
     };
     raf = window.requestAnimationFrame(loop);
     return () => window.cancelAnimationFrame(raf);
-  }, [ep.id, pos.i, pos.k, segStart, segEnd, segOrigText, segZhRaw, isPlayingHere, mode, origFirst, !!marks]);
+  }, [ep.id, pos.i, pos.k, segStart, segEnd, segOrigText, segWords, segZhRaw, isPlayingHere, mode, origFirst, !!marks]);
 
-  if (!transcript || mode === "off") return null;
+  if (!track || mode === "off") return null;
   if (gapLeft > 0) return (
     <div className="asub asub-gap" aria-live="off">
       <p>{t("这一段只在你的音频里，多半是广告，{n} 秒后回到正文", { n: gapLeft })}</p>
       <button className="btn ghost sm" onClick={() => { const s = useStore.getState(); if (s.gapEnd) s.player?.seekRaw?.(s.gapEnd); }}>{t("跳过")}</button>
+    </div>
+  );
+  if (pos.wait) return (
+    <div className="asub" aria-live="off">
+      <div className="asub-line now single"><p className="sub-orig sub-wait">{t("识别中…")}</p></div>
     </div>
   );
   if (!segs?.length || pos.i < 0) return null;
@@ -221,25 +238,29 @@ function AudioSubtitles({ ep }: { ep: Episode }) {
   if (!seg) return null;
   const cjk = (x: string) => /[\u4e00-\u9fff]/.test(x);
   const origPs = pieces(seg.text, cjk(seg.text));
+  // A line without its translation yet shows the machine placeholder, greyed, until the model's arrives.
+  const zhOf = (s: Segment, raw: string | null | undefined) => raw && !isUntranslated(s.text, raw) ? raw : track.wantsZh ? machineFor(machine, s.text) : undefined;
   const zhRaw = items?.[i];
-  const zh = zhRaw && !isUntranslated(seg.text, zhRaw) ? zhRaw : undefined;
+  const zh = zhOf(seg, zhRaw);
+  const machineNow = !!zh && zh !== zhRaw;
   const zhPs = zh ? pieces(zh, true) : [];
   // The translation has its own pieces; the matching one is at the same share of the block.
   const kz = zhPs.length ? Math.min(zhPs.length - 1, Math.floor((k / origPs.length) * zhPs.length + 1e-9)) : 0;
   const nextSeg = segs[i + 1];
   const nextZhRaw = items?.[i + 1];
-  const nextZh = nextSeg && nextZhRaw && !isUntranslated(nextSeg.text, nextZhRaw) ? nextZhRaw : undefined;
-  const nowLine = { orig: origPs[k], zh: zhPs.length ? (zhPs.length === origPs.length ? zhPs[k] : zhPs[kz]) : undefined };
+  const nextZh = nextSeg ? zhOf(nextSeg, nextZhRaw) : undefined;
+  const machineNext = !!nextZh && nextZh !== nextZhRaw;
+  const nowLine = { orig: origPs[k], zh: zhPs.length ? (zhPs.length === origPs.length ? zhPs[k] : zhPs[kz]) : undefined, machine: machineNow };
   const nextLine = k + 1 < origPs.length
-    ? { orig: origPs[k + 1], zh: zhPs.length ? (zhPs.length === origPs.length ? zhPs[k + 1] : kz + 1 < zhPs.length ? zhPs[kz + 1] : undefined) : undefined }
-    : nextSeg ? { orig: pieces(nextSeg.text, cjk(nextSeg.text))[0], zh: nextZh ? pieces(nextZh, true)[0] : undefined } : null;
-  const line = (l: { orig: string; zh?: string }, role: "now" | "next", key: string, at: number) => {
+    ? { orig: origPs[k + 1], zh: zhPs.length ? (zhPs.length === origPs.length ? zhPs[k + 1] : kz + 1 < zhPs.length ? zhPs[kz + 1] : undefined) : undefined, machine: machineNow }
+    : nextSeg ? { orig: pieces(nextSeg.text, cjk(nextSeg.text))[0], zh: nextZh ? pieces(nextZh, true)[0] : undefined, machine: machineNext } : null;
+  const line = (l: { orig: string; zh?: string; machine: boolean }, role: "now" | "next", key: string, at: number) => {
     const showZh = !!(l.zh && mode !== "original");
     const showOrig = mode !== "translation" || !l.zh;
     const karaokeOnZh = role === "now" && showZh && (!origFirst || !showOrig || !!marks);
     const karaokeOnOrig = role === "now" && showOrig && !karaokeOnZh && !marks;
     const zhEl = showZh ? (
-      <p key="zh" className="sub-zh" ref={karaokeOnZh ? karaokeRef : undefined}>
+      <p key="zh" className={`sub-zh${l.machine ? " machine" : ""}`} ref={karaokeOnZh ? karaokeRef : undefined}>
         {karaokeOnZh ? <KaraokeText text={l.zh!} /> : l.zh}
       </p>
     ) : null;
@@ -277,16 +298,18 @@ function SubText({ text, marks }: { text: string; marks: LearnMarks | null }) {
 }
 
 function SubtitleOverlay({ ep }: { ep: Episode }) {
-  const has = useJobs((s) => !!s.transcripts[ep.id]);
+  // While it transcribes, the live lines show (and "识别中" when playback has caught up).
+  const has = useCueTrack(ep.id) != null;
   if (!has) return null;
-  return <><SubtitleLine ep={ep} /><SubtitleTune ep={ep} /></>;
+  return <><SubtitleLine ep={ep} /><SubtitleTune ep={ep} video /></>;
 }
 
 /** The line being spoken, over the video. Dragging it moves the subtitles up or down (kept for every video); a
  *  click without moving plays or pauses like the rest of the picture. */
 function SubtitleLine({ ep }: { ep: Episode }) {
-  const transcript = useJobs((s) => s.transcripts[ep.id]);
-  const items = useJobs((s) => s.translations[ep.id]?.items);
+  const track = useCueTrack(ep.id);
+  const items = track?.items;
+  const machine = usePlaceholders((s) => s[ep.id]);
   const mode = useStore((s) => subtitleModeFor(s.settings, ep));
   const origFirst = useStore((s) => s.settings.subtitleOrder === "orig-first");
   const drag = useRef<{ y: number; lift: number; h: number; moved: boolean; word: HTMLElement | null; hadCard: boolean } | null>(null);
@@ -299,28 +322,41 @@ function SubtitleLine({ ep }: { ep: Episode }) {
   const click = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(click.current), []);
   // Only the piece being shown is subscribed to, so the overlay re-renders when the words change, not every tick.
-  const segs = transcript?.segments;
+  const segs = track?.segs;
   const liveCue = useStore(useShallow((s) => {
-    if (!segs?.length) return { i: -1, orig: "", zh: "" };
     const t = s.current?.id === ep.id ? s.time : ep.progress;
+    const none = { i: -1, orig: "", zh: "", machine: false, wait: recognizing(track, t) };
+    if (!segs?.length) return none;
     const i = activeIndex(segs, t);
     const seg = segs[i];
-    if (!seg || t > seg.end + 1.5) return { i: -1, orig: "", zh: "" };
-    const progress = Math.min(1, Math.max(0, (t - seg.start) / Math.max(0.5, seg.end - seg.start)));
+    if (!seg || t > seg.end + 1.5) return none;
+    const progress = segmentProgress(seg, t);
     const cjk = /[一-鿿]/.test(seg.text);
     const zhRaw = items?.[i];
     const validZh = zhRaw && !isUntranslated(seg.text, zhRaw) ? zhRaw : "";
+    // No translation yet: the machine placeholder, greyed, until the model's arrives.
+    const placeholder = validZh || !track?.wantsZh ? "" : machineFor(machine, seg.text) ?? "";
+    const zh = validZh || placeholder;
     return {
       i,
       orig: pieceAt(seg.text, cjk, progress),
-      zh: validZh ? pieceAt(validZh, true, progress) : "",
+      zh: zh ? pieceAt(zh, true, progress) : "",
+      machine: !validZh && !!placeholder,
+      wait: false,
     };
   }));
   // While a word card is open the line holds still, so the word stays under it.
   const held = useRef(liveCue);
   if (!card) held.current = liveCue;
   const cue = held.current;
-  if (mode === "off" || cue.i < 0) return null;
+  if (mode === "off") return null;
+  if (cue.i < 0) {
+    return cue.wait ? (
+      <div className="subtitle-overlay">
+        <div className="sub-box"><p className="sub-orig sub-wait">{t("识别中…")}</p></div>
+      </div>
+    ) : null;
+  }
   const down = (e: React.PointerEvent<HTMLDivElement>) => {
     const video = e.currentTarget.closest<HTMLElement>(".video");
     if (e.button !== 0 || !video) return;
@@ -356,7 +392,12 @@ function SubtitleLine({ ep }: { ep: Episode }) {
     if (d.hadCard) return;
     click.current = window.setTimeout(() => useStore.getState().player?.toggle(), 260);
   };
-  const zhEl = cue.zh && mode !== "original" ? <p key="zh" className="sub-zh">{cue.zh}</p> : null;
+  const zhWrap = cue.zh && mode !== "original" ? wrapCjkLines(cue.zh) : null;
+  const zhEl = zhWrap && zhWrap.lines.length ? (
+    <p key="zh" className={`sub-zh${cue.machine ? " machine" : ""}${zhWrap.compact ? " compact" : ""}`}>
+      {zhWrap.lines.length > 1 ? zhWrap.lines.map((l, idx) => <span key={idx}>{idx > 0 && <br />}{l}</span>) : zhWrap.lines[0]}
+    </p>
+  ) : null;
   const origEl = (mode !== "translation" || !cue.zh) ? <p key="orig" className="sub-orig"><SubText text={cue.orig} marks={marks} /></p> : null;
   return (
     <div className="subtitle-overlay">
@@ -469,12 +510,13 @@ function useShowSubscription(ep: Episode) {
 }
 
 /** Overflow menu on the episode header so secondary actions never crowd the title. */
-function EpisodeMoreMenu({ ep, isCurrent, watched, sub, onExportMd, onGenerateChapters, hasAiContext, chaptersBusy, onSnip, snipBusy, hasTranscript }: {
+function EpisodeMoreMenu({ ep, isCurrent, watched, sub, onExportMd, onExportPdf, onGenerateChapters, hasAiContext, chaptersBusy, onSnip, snipBusy, hasTranscript }: {
   ep: Episode;
   isCurrent: boolean;
   watched: boolean;
   sub: ReturnType<typeof useShowSubscription>;
   onExportMd: (mode: "save" | "copy") => void;
+  onExportPdf: () => void;
   onGenerateChapters: () => void;
   hasAiContext: boolean;
   chaptersBusy: boolean;
@@ -485,14 +527,6 @@ function EpisodeMoreMenu({ ep, isCurrent, watched, sub, onExportMd, onGenerateCh
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const epShow = useStore((s) => s.shows.find((x) => x.id === ep.showId));
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); setOpen(false); } };
-    document.addEventListener("pointerdown", away);
-    window.addEventListener("keydown", esc, true);
-    return () => { document.removeEventListener("pointerdown", away); window.removeEventListener("keydown", esc, true); };
-  }, [open]);
   const s = Math.floor(isCurrent ? useStore.getState().time : ep.progress ?? 0);
   const platformLinks = episodePlatformLinks(ep, epShow, s);
   return (
@@ -502,9 +536,17 @@ function EpisodeMoreMenu({ ep, isCurrent, watched, sub, onExportMd, onGenerateCh
           <MoreHorizontal size={15} />
         </button>
       </Tooltip>
-      {open && (
-        <div className="menu right" role="menu">
-          {(ep.audioUrl || ep.videoId) && (
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={box}
+        align="right"
+        side="bottom"
+        gap={6}
+        className="menu right"
+        role="menu"
+      >
+        {(ep.audioUrl || ep.videoId) && (
             <>
               <button role="menuitem" onClick={() => { setOpen(false); addNextInQueue(ep); }}>
                 <ListStart size={14} /> {t("下一首播放")}
@@ -527,6 +569,9 @@ function EpisodeMoreMenu({ ep, isCurrent, watched, sub, onExportMd, onGenerateCh
           <button role="menuitem" onClick={() => { setOpen(false); onExportMd("save"); }}>
             <Download size={14} /> {t("导出 Markdown 笔记…")}
           </button>
+          <button role="menuitem" onClick={() => { setOpen(false); onExportPdf(); }}>
+            <FileDown size={14} /> {t("导出 PDF 笔记…")}
+          </button>
           <button role="menuitem" onClick={() => { setOpen(false); onExportMd("copy"); }}>
             <Copy size={14} /> {t("复制 Markdown")}
           </button>
@@ -547,8 +592,7 @@ function EpisodeMoreMenu({ ep, isCurrent, watched, sub, onExportMd, onGenerateCh
               {lnk.label}
             </button>
           ))}
-        </div>
-      )}
+      </Popover>
     </div>
   );
 }
@@ -693,14 +737,6 @@ function DownloadButton({ ep }: { ep: Episode }) {
   const go = useStore((s) => s.go);
   const saved = useOffline((s) => s.saved[ep.id]);
   const progress = useOffline((s) => s.active[ep.id]);
-  useEffect(() => {
-    if (!menu) return;
-    const away = (e: PointerEvent) => { if (!menuBox.current?.contains(e.target as Node)) setMenu(false); };
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); setMenu(false); } };
-    document.addEventListener("pointerdown", away);
-    window.addEventListener("keydown", esc, true);
-    return () => { document.removeEventListener("pointerdown", away); window.removeEventListener("keydown", esc, true); };
-  }, [menu]);
   if (!ep.audioUrl && !ep.videoId) return null;
   if (progress !== undefined) {
     const r = 7, c = 2 * Math.PI * r;
@@ -724,17 +760,24 @@ function DownloadButton({ ep }: { ep: Episode }) {
         <Tooltip label={t("已下载 · {size}", { size: bytes(saved.bytes) })} disabled={menu}>
           <button className="round-btn dl-done" aria-label={t("已下载 · {size}", { size: bytes(saved.bytes) })} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><DoneCheck fresh={fresh} /></button>
         </Tooltip>
-        {menu && (
-          <div className="menu right" role="menu">
-            <p className="menu-note">{t("已下载 · {size}", { size: bytes(saved.bytes) })}</p>
-            <button role="menuitem" onClick={() => { close(); void api.revealDownload(ep.id).catch((e) => notify(errorText(e))); }}><FolderOpen size={14} /> {t("在文件夹中显示")}</button>
-            {ep.videoId && !/\.(mp4|m4v|mov|webm)$/i.test(saved.path) && (
-              <button role="menuitem" onClick={() => { close(); void removeDownload(ep.id).then(() => downloadEpisode(ep)); }}><ArrowDownToLine size={14} /> {t("改为下载视频")}</button>
-            )}
-            <button role="menuitem" onClick={() => { close(); go({ kind: "downloads" }); }}><ArrowDownToLine size={14} /> {t("管理全部下载")}</button>
-            <button role="menuitem" className="danger" onClick={() => { close(); void ask({ title: ep.videoId ? t("删除这一集已下载的文件？") : t("删除这一集已下载的音频？"), message: t("之后在线播放，字幕和进度都会保留。"), ok: t("删除"), danger: true }).then((yes) => { if (yes) void removeDownload(ep.id); }); }}><Trash2 size={14} /> {t("删除下载")}</button>
-          </div>
-        )}
+        <Popover
+          open={menu}
+          onClose={close}
+          anchorRef={menuBox}
+          align="right"
+          side="bottom"
+          gap={6}
+          className="menu right"
+          role="menu"
+        >
+          <p className="menu-note">{t("已下载 · {size}", { size: bytes(saved.bytes) })}</p>
+          <button role="menuitem" onClick={() => { close(); void api.revealDownload(ep.id).catch((e) => notify(errorText(e))); }}><FolderOpen size={14} /> {t("在文件夹中显示")}</button>
+          {ep.videoId && !/\.(mp4|m4v|mov|webm)$/i.test(saved.path) && (
+            <button role="menuitem" onClick={() => { close(); void removeDownload(ep.id).then(() => downloadEpisode(ep)); }}><ArrowDownToLine size={14} /> {t("改为下载视频")}</button>
+          )}
+          <button role="menuitem" onClick={() => { close(); go({ kind: "downloads" }); }}><ArrowDownToLine size={14} /> {t("管理全部下载")}</button>
+          <button role="menuitem" className="danger" onClick={() => { close(); void ask({ title: ep.videoId ? t("删除这一集已下载的文件？") : t("删除这一集已下载的音频？"), message: t("之后在线播放，字幕和进度都会保留。"), ok: t("删除"), danger: true }).then((yes) => { if (yes) void removeDownload(ep.id); }); }}><Trash2 size={14} /> {t("删除下载")}</button>
+        </Popover>
       </div>
     );
   }
@@ -805,8 +848,8 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
   const shownTab: Tab = below && tab === "transcript" ? (hasDeep ? "deep" : "summary") : tab;
 
   const generateChapters = () => {
-    const provider = providerFor(useStore.getState().settings, "chat");
-    if (!provider) { useStore.getState().openSettings("model"); return; }
+    const provider = providerFor(useStore.getState().settings, "chapters");
+    if (!provider) { useStore.getState().openSettings("ai"); return; }
     void generateAndSaveChapters({ ep, provider, segments: transcript?.segments, translation: translation?.items })
       .then((chs) => useStore.getState().notify(chs.length ? t("已生成 {n} 个章节", { n: chs.length }) : t("未提取出有效章节")))
       .catch((e) => useStore.getState().notify(errorText(e)));
@@ -831,7 +874,7 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
     const origLines = picked.map((x) => x.seg.text.trim()).filter(Boolean);
     const zhLines = picked.map((x) => translation?.items[x.idx]?.trim()).filter(Boolean) as string[];
     const anchor = picked[0].seg.start;
-    const provider = providerFor(useStore.getState().settings, "chat");
+    const provider = providerFor(useStore.getState().settings, "default");
     setSnipBusy(true);
     try {
       let zh = zhLines.join(" ") || origLines.join(" ");
@@ -871,6 +914,18 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
       mode: modeArg,
     }).catch((e) => useStore.getState().notify(errorText(e)));
   };
+  const exportPdf = () => {
+    const epNotes = useNotes.getState().items.filter((n) => n.episodeId === ep.id);
+    const epQuotes = useQuotes.getState().byEpisode[ep.id]?.quotes;
+    void exportEpisodePdf(ep, {
+      show: epShow,
+      notes: epNotes,
+      quotes: epQuotes,
+      chapters,
+      segments: transcript?.segments,
+      translation: translation?.items,
+    }).catch((e) => useStore.getState().notify(t("导出 PDF 失败：{error}", { error: errorText(e) })));
+  };
   // Video first; the audio file is the fallback (and a choice, for listening without the picture).
   const activeIsAudioOnly = useStore((s) => s.current?.id === ep.id && !s.current.videoId);
   const [audioMode, setAudioMode] = useState(() => startAudio || activeIsAudioOnly);
@@ -886,14 +941,37 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
   const showAlias = useStore((s) => (ep.showId && ep.showId !== "single" ? s.settings.showAliases?.[ep.showId]?.trim() : undefined));
   const showDisplay = showAlias || (ep.showTitle ? showName(ep.showTitle) : "");
   const ytChannel = showLinks(epShow?.feedUrl).youtube;
+  const [switchingAudio, setSwitchingAudio] = useState(false);
+  const switchSeq = useRef(0);
+  useEffect(() => () => { switchSeq.current += 1; }, [ep.id]);
   const switchTo = async (audio: boolean, why?: string) => {
+    const seq = ++switchSeq.current;
     const s0 = useStore.getState();
+    // Cancelling an in-flight switch to audio while still in video mode: leave the video player alone.
+    if (!audio && !audioMode) {
+      setSwitchingAudio(false);
+      if (s0.current?.id === ep.id && !s0.playing) waiting(false);
+      return;
+    }
     const wanted = s0.current?.id === ep.id && (s0.playing || !!s0.loadingSince || s0.playWhenReady === ep.id);
     // No podcast audio and no saved copy: YouTube's own audio stream, fetched now (it expires, so not stored).
     let audioUrl = ep.audioUrl;
     if (audio && !audioUrl && !saved && ep.videoId) {
+      setSwitchingAudio(true);
+      if (wanted) waiting(true);
       try { audioUrl = await api.youtubeAudioStream(ep.videoId); }
-      catch (e) { s0.notify(t("没能取到这个视频的音频：{why}", { why: errorText(e) })); return; }
+      catch (e) {
+        if (switchSeq.current === seq) {
+          if (wanted) waiting(false);
+          s0.notify(t("没能取到这个视频的音频：{why}", { why: errorText(e) }));
+        }
+        return;
+      } finally {
+        if (switchSeq.current === seq) setSwitchingAudio(false);
+      }
+      if (switchSeq.current !== seq) return;
+    } else {
+      setSwitchingAudio(false);
     }
     const s = useStore.getState();
     const at = s.current?.id === ep.id ? s.time : ep.progress;
@@ -901,7 +979,17 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
     // Another episode is playing (this page was only opened): switch this page, leave the player alone.
     if (s.current?.id !== ep.id) return;
     // The time map belongs to the file that played (the podcast audio or the video): the other one gets its own.
-    s.set({ current: audio ? { ...ep, videoId: undefined, audioUrl, progress: at } : { ...ep, progress: at }, time: at, player: null, playing: false, loadingSince: null, align: null });
+    const sourceVideoId = audio && !ep.audioUrl && !saved && ep.videoId ? ep.videoId : undefined;
+    s.set({
+      current: audio
+        ? { ...ep, videoId: undefined, sourceVideoId, audioUrl, progress: at }
+        : { ...ep, sourceVideoId: undefined, progress: at },
+      time: at,
+      player: null,
+      playing: false,
+      loadingSince: null,
+      align: null,
+    });
     // Keep playing if it was playing or starting up.
     if (wanted) playSoon(ep.id);
     if (why) s.notify(why);
@@ -945,31 +1033,9 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
                   </Tooltip>
                 )}
                 {watched && <span className="ep-watched-tag"><Check size={11} strokeWidth={2.5} /> {t("已看")}</span>}
-                {epShow?.kind === "qiaomu" && !hasDeep && (
-                  <Tooltip label={t("已同步官方最新音频，乔木精读上线后会自动补齐")} side="bottom">
-                    <span className="ep-deep-pending">
-                      <BookOpen size={11} /> {t("精读生成中")}
-                    </span>
-                  </Tooltip>
-                )}
               </p>
               <h1>{titleZh ?? ep.title}</h1>
               {titleZh && titleZh !== ep.title && <p className="orig-line clamp1">{ep.title}</p>}
-              {(chapters.length > 0 || hasAiContext) && (
-                <div className="ep-chapters-bar">
-                  <ChapterPopover
-                    chapters={chapters}
-                    currentTime={currentTime}
-                    busy={chaptersBusy}
-                    hasAiContext={hasAiContext}
-                    onSeek={(sec) => {
-                      if (isCurrent) useStore.getState().player?.seek(sec);
-                      else { load({ ...ep, progress: sec }); seekSoon(sec); playSoon(ep.id); }
-                    }}
-                    onGenerate={generateChapters}
-                  />
-                </div>
-              )}
             </div>
             {!panelOpen && (
               <Tooltip label={t("显示字幕栏")} shortcut="⌘\">
@@ -996,6 +1062,7 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
               watched={watched}
               sub={sub}
               onExportMd={exportMd}
+              onExportPdf={exportPdf}
               onGenerateChapters={generateChapters}
               hasAiContext={hasAiContext}
               chaptersBusy={chaptersBusy}
@@ -1004,10 +1071,32 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
               hasTranscript={!!transcript?.segments.length}
             />
           </div>
-          {both && (
-            <div className="media-switch seg-control" role="radiogroup" aria-label={t("播放方式")}>
-              <button role="radio" aria-checked={!audioMode} className={!audioMode ? "on" : ""} onClick={() => audioMode && void switchTo(false)}>{t("视频")}</button>
-              <button role="radio" aria-checked={audioMode} className={audioMode ? "on" : ""} onClick={() => !audioMode && void switchTo(true)}>{t("仅音频")}</button>
+          {(chapters.length > 0 || hasAiContext || both) && (
+            <div className={`ep-stage-bar${showVideo ? " is-video" : ""}`}>
+              <div className="ep-stage-bar-left">
+                {(chapters.length > 0 || hasAiContext) && (
+                  <ChapterPopover
+                    chapters={chapters}
+                    currentTime={currentTime}
+                    busy={chaptersBusy}
+                    hasAiContext={hasAiContext}
+                    onSeek={(sec) => {
+                      if (isCurrent) useStore.getState().player?.seek(sec);
+                      else { load({ ...ep, progress: sec }); seekSoon(sec); playSoon(ep.id); }
+                    }}
+                    onGenerate={generateChapters}
+                  />
+                )}
+              </div>
+              {both && (
+                <div className="media-switch seg-control" role="radiogroup" aria-label={t("播放方式")}>
+                  <button role="radio" aria-checked={!audioMode} className={!audioMode ? "on" : ""} onClick={() => (audioMode || switchingAudio) && void switchTo(false)}>{t("视频")}</button>
+                  <button role="radio" aria-checked={audioMode} aria-busy={switchingAudio} disabled={switchingAudio} className={audioMode ? "on" : ""} onClick={() => !audioMode && !switchingAudio && void switchTo(true)}>
+                    {switchingAudio && <Loader2 size={12} className="spin" />}
+                    {t("仅音频")}
+                  </button>
+                </div>
+              )}
             </div>
           )}
           {showVideo ? (
@@ -1024,7 +1113,7 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
               <CoverPlay ep={ep} isCurrent={isCurrent} onToggle={coverToggle} />
               <div className="audio-sub">
                 <AudioSubtitles ep={ep} />
-                {transcript && <SubtitleTune ep={ep} />}
+                {transcript && <SubtitleTune ep={ep} video={false} />}
               </div>
             </div>
           )}

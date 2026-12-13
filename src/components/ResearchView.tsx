@@ -33,6 +33,7 @@ import { ModelPicker, shortModel } from "./ChatTools";
 import { AskArt } from "./Illustrations";
 import { Markdown } from "./Markdown";
 import { playSoon } from "./Players";
+import { Popover } from "./Popover";
 import { ReadAloud } from "./ReadAloud";
 import { Tooltip } from "./Tooltip";
 
@@ -191,24 +192,6 @@ export function ResearchView() {
   useEffect(() => {
     warmAgent(providerFor(settings, "chat"));
   }, [settings.chatProvider]);
-
-  useEffect(() => {
-    if (!scopeOpen) return;
-    const onDown = (e: PointerEvent) => { if (!scopeBox.current?.contains(e.target as Node)) setScopeOpen(false); };
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); setScopeOpen(false); } };
-    document.addEventListener("pointerdown", onDown);
-    window.addEventListener("keydown", onKey, true);
-    return () => { document.removeEventListener("pointerdown", onDown); window.removeEventListener("keydown", onKey, true); };
-  }, [scopeOpen]);
-
-  useEffect(() => {
-    if (!historyOpen) return;
-    const onDown = (e: PointerEvent) => { if (!historyBox.current?.contains(e.target as Node)) setHistoryOpen(false); };
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); setHistoryOpen(false); } };
-    document.addEventListener("pointerdown", onDown);
-    window.addEventListener("keydown", onKey, true);
-    return () => { document.removeEventListener("pointerdown", onDown); window.removeEventListener("keydown", onKey, true); };
-  }, [historyOpen]);
 
   useEffect(() => {
     if (atBottom) endRef.current?.scrollIntoView({ block: "end" });
@@ -488,9 +471,17 @@ export function ResearchView() {
                 <History size={16} />
               </button>
             </Tooltip>
-            {historyOpen && (
-              <div className="pop-card rc-history-pop" role="menu">
-                <div className="rc-pop-head">
+            <Popover
+              open={historyOpen}
+              onClose={() => setHistoryOpen(false)}
+              anchorRef={historyBox}
+              align="right"
+              side="bottom"
+              gap={6}
+              className="pop-card rc-history-pop"
+              role="menu"
+            >
+              <div className="rc-pop-head">
                   <span>{t("历史研究")}</span>
                   <span className="muted small">{threads.length}</span>
                 </div>
@@ -524,8 +515,7 @@ export function ResearchView() {
                     </div>
                   ))}
                 </div>
-              </div>
-            )}
+            </Popover>
           </div>
           <Tooltip label={t("新对话")} side="bottom">
             <button type="button" className="icon-btn" aria-label={t("新对话")} onClick={startNewThread}>
@@ -840,9 +830,18 @@ export function ResearchView() {
                   <ChevronDown size={11} className={scopeOpen ? "flip" : ""} />
                 </button>
               </Tooltip>
-              {scopeOpen && (
-                <div className="pop-card rc-scope-pop" role="dialog" aria-label={t("限定检索范围")}>
-                  <div className="rc-pop-head">
+              <Popover
+                open={scopeOpen}
+                onClose={() => setScopeOpen(false)}
+                anchorRef={scopeBox}
+                align="left"
+                side="top"
+                gap={6}
+                className="pop-card rc-scope-pop"
+                role="dialog"
+                ariaLabel={t("限定检索范围")}
+              >
+                <div className="rc-pop-head">
                     <span>{t("检索范围")}</span>
                     {filterCount > 0 && (
                       <button type="button" className="link-btn small" onClick={() => commitThread({ ...thread, scope: "all", showIds: [], updatedAt: Date.now() })}>
@@ -878,8 +877,7 @@ export function ResearchView() {
                       </div>
                     </>
                   )}
-                </div>
-              )}
+              </Popover>
             </div>
             <span className="spacer" />
             <ModelPicker disabled={running} />

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import { Play, Scissors, Sparkles, X, ZoomIn, ZoomOut } from "lucide-react";
 import type { Episode, Segment } from "../lib/api";
@@ -40,6 +41,89 @@ type DragState =
   | { kind: "trim"; clipId: string; edge: "start" | "end"; time: number }
   | { kind: "minimap"; offsetSecs: number };
 
+interface HoveredSub {
+  idx: number;
+  seg: Segment;
+  text: string;
+  orig: string;
+  anchorRect: DOMRect;
+}
+
+/** Portal-rendered subtitle cue popover: Chinese by default, original expands on demand without overflow clipping. */
+function SubTrackTooltip({
+  item,
+  showOrig,
+  onToggleOrig,
+  onMouseEnter,
+  onMouseLeave,
+}: {
+  item: HoveredSub;
+  showOrig: boolean;
+  onToggleOrig: () => void;
+  onMouseEnter: () => void;
+  onMouseLeave: () => void;
+}) {
+  const tipRef = useRef<HTMLDivElement>(null);
+  const hasOrig = Boolean(item.orig && item.orig !== item.text);
+  const [coords, setCoords] = useState<{ left: number; top: number; below: boolean }>(() => ({
+    left: Math.max(24, Math.min(item.anchorRect.left + item.anchorRect.width / 2, window.innerWidth - 24)),
+    top: item.anchorRect.top - 8,
+    below: false,
+  }));
+
+  useLayoutEffect(() => {
+    const r = item.anchorRect;
+    const rawCenter = r.left + r.width / 2;
+    const tipRect = tipRef.current?.getBoundingClientRect();
+    const pad = 12;
+    const w = tipRect?.width ?? 240;
+    const h = tipRect?.height ?? 64;
+    const half = w / 2;
+    const left = w + pad * 2 >= window.innerWidth
+      ? window.innerWidth / 2
+      : Math.max(pad + half, Math.min(rawCenter, window.innerWidth - pad - half));
+    const below = r.top - 8 - h < pad;
+    const top = below ? r.bottom + 8 : r.top - 8;
+    setCoords((prev) =>
+      Math.abs(prev.left - left) < 0.5 && Math.abs(prev.top - top) < 0.5 && prev.below === below
+        ? prev
+        : { left, top, below },
+    );
+  }, [item.idx, item.anchorRect, showOrig]);
+
+  return createPortal(
+    <div
+      ref={tipRef}
+      className={`clip-tl-subtip${coords.below ? " below" : ""}`}
+      role="tooltip"
+      style={{ left: coords.left, top: coords.top }}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <div className="clip-tl-subtip-head">
+        <span className="clip-tl-subtip-time num">
+          {clockDec(item.seg.start)} – {clockDec(item.seg.end)}
+        </span>
+        {hasOrig && (
+          <button
+            type="button"
+            className={`clip-tl-subtip-toggle${showOrig ? " active" : ""}`}
+            aria-expanded={showOrig}
+            onClick={onToggleOrig}
+          >
+            {showOrig ? t("收起原文") : t("原文")}
+          </button>
+        )}
+      </div>
+      <div className="clip-tl-subtip-zh">{item.text}</div>
+      {hasOrig && showOrig && <div className="clip-tl-subtip-orig">{item.orig}</div>}
+    </div>,
+    document.body,
+  );
+}
+
 /** Paired-slicing multi-track NLE timeline drawer docked underneath playback controls. */
 export function ClipTimelineDrawer({ ep }: { ep: Episode }) {
   const { open, episodeId, clips, pendingStart, selectedId } = useClipMark(
@@ -79,8 +163,41 @@ export function ClipTimelineDrawer({ ep }: { ep: Episode }) {
     zoom: Math.min(totalDur, 120),
   }));
   const [hoverTime, setHoverTime] = useState<number | null>(null);
-  const [hoveredSub, setHoveredSub] = useState<{ idx: number; seg: Segment; text: string; orig: string; xPct: number } | null>(null);
+  const [hoveredSub, setHoveredSub] = useState<HoveredSub | null>(null);
+  const [showSubOrig, setShowSubOrig] = useState(false);
   const [drag, setDrag] = useState<DragState | null>(null);
+  const subHideTimerRef = useRef<number | undefined>(undefined);
+
+  const cancelHideSub = useCallback(() => {
+    if (subHideTimerRef.current !== undefined) {
+      window.clearTimeout(subHideTimerRef.current);
+      subHideTimerRef.current = undefined;
+    }
+  }, []);
+
+  const clearSubTip = useCallback(() => {
+    cancelHideSub();
+    setHoveredSub(null);
+    setShowSubOrig(false);
+  }, [cancelHideSub]);
+
+  const scheduleHideSub = useCallback(
+    (ms = 180) => {
+      cancelHideSub();
+      subHideTimerRef.current = window.setTimeout(() => {
+        subHideTimerRef.current = undefined;
+        setHoveredSub(null);
+        setShowSubOrig(false);
+      }, ms);
+    },
+    [cancelHideSub],
+  );
+
+  useEffect(() => {
+    if (!isVisible || drag) clearSubTip();
+  }, [isVisible, drag, view.pos, view.zoom, clearSubTip]);
+
+  useEffect(() => () => cancelHideSub(), [cancelHideSub]);
 
   const followRef = useRef<{ resumeAt: number }>({ resumeAt: 0 });
   const markManualNav = useCallback(() => {
@@ -227,6 +344,7 @@ export function ClipTimelineDrawer({ ep }: { ep: Episode }) {
       if (ev.code === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
+        clearSubTip();
         if (st.pendingStart != null) st.cancelPending();
         else st.close();
         return;
@@ -283,7 +401,7 @@ export function ClipTimelineDrawer({ ep }: { ep: Episode }) {
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [isVisible, ep, player, totalDur, triggerCut, updateZoom, view.zoom, selectedClip]);
+  }, [isVisible, ep, player, totalDur, triggerCut, updateZoom, view.zoom, selectedClip, clearSubTip]);
 
   // Unified drag loop (ruler/track scrub, pending anchor drag, clip edge trim, minimap viewport drag).
   useEffect(() => {
@@ -414,12 +532,12 @@ export function ClipTimelineDrawer({ ep }: { ep: Episode }) {
           <span className="clip-tl-clock num">{clockDec(time)}</span>
           <span className="clip-tl-range num">
             {pendingStart != null
-              ? t("已定起点 {time}，再按 S 收尾", { time: clockDec(pendingStart) })
+              ? t("起点 {time}，再按 S", { time: clockDec(pendingStart) })
               : clips.length > 1
-                ? t("已选 {n} 段 · 共 {dur}", { n: clips.length, dur: fmtDur(totalClipDur) })
+                ? t("{n} 段 · {dur}", { n: clips.length, dur: fmtDur(totalClipDur) })
                 : clips.length === 1
-                  ? `${clockDec(clips[0].start)} → ${clockDec(clips[0].end)} · ${fmtDur(totalClipDur)}`
-                  : t("按 S 设起点，再按 S 成段")}
+                  ? `${clockDec(clips[0].start)}–${clockDec(clips[0].end)} · ${fmtDur(totalClipDur)}`
+                  : t("按 S 选段")}
           </span>
         </div>
 
@@ -509,7 +627,7 @@ export function ClipTimelineDrawer({ ep }: { ep: Episode }) {
           }}
           onPointerLeave={() => {
             setHoverTime(null);
-            setHoveredSub(null);
+            scheduleHideSub(180);
           }}
         >
           {/* Ruler strip */}
@@ -638,7 +756,7 @@ export function ClipTimelineDrawer({ ep }: { ep: Episode }) {
             )}
           </div>
 
-          {/* Track 2: Subtitles (clicking/dragging seeks playhead; hovering shows custom styled Tooltip) */}
+          {/* Track 2: Subtitles (clicking/dragging seeks playhead; hovering shows portaled cue popover) */}
           <div className="clip-tl-lane sub" onPointerDown={startScrub}>
             {segments.length === 0 ? (
               <span className="clip-tl-empty-sub">{t("暂无字幕 · 可直接用 S 成对选段，进高光加工后支持本机/云端模型识别字幕")}</span>
@@ -646,15 +764,21 @@ export function ClipTimelineDrawer({ ep }: { ep: Episode }) {
               visibleSubs.map(({ idx, seg, text, orig }) => {
                 const leftPct = pctInView(seg.start);
                 const widthPct = Math.max(0.3, pctInView(seg.end) - leftPct);
-                const midPct = Math.max(8, Math.min(92, pctInView((seg.start + seg.end) / 2)));
                 const inClip = clips.some((k) => seg.end > k.start + 0.05 && seg.start < k.end - 0.05);
                 return (
                   <div
                     key={idx}
                     className={`clip-tl-sub${inClip ? " in" : ""}${hoveredSub?.idx === idx ? " hover" : ""}`}
                     style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                    onMouseEnter={() => setHoveredSub({ idx, seg, text, orig, xPct: midPct })}
-                    onMouseLeave={() => setHoveredSub((cur) => (cur?.idx === idx ? null : cur))}
+                    onMouseEnter={(e) => {
+                      cancelHideSub();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      setHoveredSub((prev) => {
+                        if (prev?.idx !== idx) setShowSubOrig(false);
+                        return { idx, seg, text, orig, anchorRect: rect };
+                      });
+                    }}
+                    onMouseLeave={() => scheduleHideSub(180)}
                   >
                     <span className="clamp1">{text}</span>
                   </div>
@@ -663,19 +787,14 @@ export function ClipTimelineDrawer({ ep }: { ep: Episode }) {
             )}
           </div>
 
-          {/* Custom Styled Subtitle Tooltip (shows full bilingual text + timestamp on hover) */}
           {hoveredSub && !drag && (
-            <div
-              className="clip-tl-subtip"
-              role="tooltip"
-              style={{ left: `clamp(110px, ${hoveredSub.xPct}%, calc(100% - 110px))` }}
-            >
-              <div className="clip-tl-subtip-time num">{clockDec(hoveredSub.seg.start)} – {clockDec(hoveredSub.seg.end)}</div>
-              <div className="clip-tl-subtip-zh">{hoveredSub.text}</div>
-              {hoveredSub.orig && hoveredSub.orig !== hoveredSub.text && (
-                <div className="clip-tl-subtip-orig">{hoveredSub.orig}</div>
-              )}
-            </div>
+            <SubTrackTooltip
+              item={hoveredSub}
+              showOrig={showSubOrig}
+              onToggleOrig={() => setShowSubOrig((v) => !v)}
+              onMouseEnter={cancelHideSub}
+              onMouseLeave={() => scheduleHideSub(120)}
+            />
           )}
 
           {/* Hover ghost playhead */}
@@ -702,7 +821,7 @@ export function ClipTimelineDrawer({ ep }: { ep: Episode }) {
 
       <div className="clip-tl-foot">
         <span className="clip-tl-hints small muted">
-          {t("点击轨道移动播放头 · S 成对切段 · ←/→ 移 1 秒 · Shift+←/→ 0.2 秒 · ⌫ 删选中段 · Alt 拖动不吸附 · ⌘/Ctrl+滚轮缩放")}
+          {t("点击轨道定位 · S 设起止点")}
         </span>
         <div
           className="clip-tl-minimap"

@@ -1,5 +1,10 @@
 //! Streaming chat with the user's own model service: OpenAI-compatible `/chat/completions` (DeepSeek, SiliconFlow,
 //! OpenRouter, Ollama, OpenAI, Kimi…) or Anthropic's Messages API. Keys live in the system keychain.
+//!
+//! Prefix caching: OpenAI-compatible services (DeepSeek, OpenAI) cache an identical prefix by themselves, so the
+//! front end keeps each episode's translation system prompt byte-stable (ai.ts `translationSystem`). Anthropic
+//! needs an explicit breakpoint: a long system prompt goes as one text block with `cache_control`. User messages
+//! are never marked. Each reply's token usage, cache reads and writes included, goes to stderr (`llm usage …`).
 use crate::net;
 use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
@@ -233,6 +238,76 @@ fn anthropic_url(base: &str) -> String {
     if b.ends_with("/messages") { b.to_string() } else if b.ends_with("/v1") { format!("{b}/messages") } else { format!("{b}/v1/messages") }
 }
 
+// ---- prompt caching ------------------------------------------------------------------------------------------
+
+/// Anthropic's minimum cacheable prefix in tokens (prompt caching docs, 2026-11): 512 on the 5.x generation,
+/// 1024 on Opus 4.8 / 4.1 / 4 and Sonnet 4.x / 5, 2048 on Opus 4.7 and Haiku 3.5, 4096 on Opus 4.5 / 4.6 and
+/// Haiku 4.5. Unknown names (relays, aliases) get the largest value.
+fn cache_min_tokens(model: &str) -> usize {
+    let m = model.to_ascii_lowercase();
+    let has = |xs: &[&str]| xs.iter().any(|x| m.contains(x));
+    if has(&["opus-4-5", "opus-4.5", "opus-4-6", "opus-4.6", "haiku-4-5", "haiku-4.5"]) { 4096 }
+    else if has(&["opus-4-7", "opus-4.7", "haiku-3-5", "3-5-haiku"]) { 2048 }
+    else if has(&["opus-5", "fable", "mythos", "sonnet-5-5", "sonnet-5.5", "haiku-5"]) { 512 }
+    else if has(&["opus-4", "sonnet-4", "sonnet-5"]) { 1024 }
+    else { 4096 }
+}
+
+/// English runs about 4 characters per token; Chinese about 1 or fewer, so a character count only undercounts
+/// tokens. Marking `chars >= tokens × 4` means a marked prompt is surely long enough. A shorter one would not be
+/// cached anyway (the API skips it silently), so leaving it unmarked loses nothing.
+const CACHE_CHARS_PER_TOKEN: usize = 4;
+
+fn cache_system(model: &str, system: &str) -> bool {
+    system.chars().count() >= cache_min_tokens(model) * CACHE_CHARS_PER_TOKEN
+}
+
+/// Anthropic `system`: a plain string, or one text block with a 5-minute cache breakpoint when long enough.
+fn anthropic_system(model: &str, system: &str) -> Value {
+    if cache_system(model, system) {
+        json!([{ "type": "text", "text": system, "cache_control": { "type": "ephemeral" } }])
+    } else {
+        json!(system)
+    }
+}
+
+/// OpenAI and DeepSeek report usage in a stream only when asked; other gateways may reject the field.
+fn wants_stream_usage(base_url: &str) -> bool {
+    let b = base_url.to_ascii_lowercase();
+    b.contains("api.deepseek.com") || b.contains("api.openai.com")
+}
+
+/// Token usage of one reply. Anthropic sends it in `message_start` (input, cache) and `message_delta` (output);
+/// OpenAI-compatible services in the last chunk (`prompt_tokens_details.cached_tokens`, or DeepSeek's
+/// `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`).
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct Usage { input: u64, output: u64, cache_read: u64, cache_write: u64 }
+
+impl Usage {
+    /// Takes whatever usage an event or a whole reply carries. Counts are cumulative, so the largest wins.
+    fn absorb(&mut self, event: &Value) {
+        for u in [&event["message"]["usage"], &event["usage"]] {
+            if !u.is_object() { continue; }
+            let n = |keys: &[&str]| keys.iter().find_map(|k| k.split('.').fold(Some(u), |v, part| v.map(|v| &v[part])).and_then(Value::as_u64));
+            let hit = n(&["cache_read_input_tokens", "prompt_cache_hit_tokens", "prompt_tokens_details.cached_tokens"]);
+            // Anthropic's input_tokens excludes cache reads and writes; OpenAI's prompt_tokens includes cached ones.
+            let input = n(&["input_tokens"]).or_else(|| n(&["prompt_tokens"]).map(|p| p.saturating_sub(hit.unwrap_or(0))));
+            let set = |field: &mut u64, v: Option<u64>| if let Some(v) = v { *field = (*field).max(v) };
+            set(&mut self.input, input);
+            set(&mut self.output, n(&["output_tokens", "completion_tokens"]));
+            set(&mut self.cache_read, hit);
+            set(&mut self.cache_write, n(&["cache_creation_input_tokens"]));
+        }
+    }
+
+    fn line(&self, model: &str) -> Option<String> {
+        if *self == Usage::default() { return None; }
+        let prompt = self.input + self.cache_read + self.cache_write;
+        let hit = if prompt > 0 { self.cache_read * 100 / prompt } else { 0 };
+        Some(format!("llm usage {model}: input={} cache_read={} cache_write={} output={} hit={hit}%", self.input, self.cache_read, self.cache_write, self.output))
+    }
+}
+
 fn api_error(status: u16, body: &str) -> anyhow::Error {
     let msg = serde_json::from_str::<Value>(body)
         .ok()
@@ -336,12 +411,13 @@ pub async fn chat_with_thinking(
     } else {
         initial_thinking_ctrl(&p.base_url, &p.model, thinking_mode)
     };
-    let mut budget = if thinking_mode == "high" {
-        max_tokens.max(65_536)
-    } else {
-        max_tokens.max(32_768)
+    let mut budget = match thinking_mode {
+        "high" => max_tokens.max(65_536),
+        "off" => max_tokens,
+        _ => max_tokens.max(32_768),
     };
     let mut omit_max_tokens = false;
+    let mut stream_usage = !anthropic && wants_stream_usage(&p.base_url);
 
     for attempt in 0..3 {
         let mut tries = 0;
@@ -355,7 +431,7 @@ pub async fn chat_with_thinking(
                 let mut body = json!({
                     "model": p.model,
                     "max_tokens": budget,
-                    "system": system,
+                    "system": anthropic_system(&p.model, system),
                     "messages": msgs,
                     "stream": true
                 });
@@ -375,6 +451,9 @@ pub async fn chat_with_thinking(
                         .map(|m| json!({"role": m.role, "content": m.content})),
                 );
                 let mut body = json!({ "model": p.model, "messages": msgs, "stream": true });
+                if stream_usage {
+                    body["stream_options"] = json!({ "include_usage": true });
+                }
                 if !omit_max_tokens {
                     body[if completion_tokens {
                         "max_completion_tokens"
@@ -417,6 +496,10 @@ pub async fn chat_with_thinking(
             let body = res.text().await.unwrap_or_default();
             let l = body.to_lowercase();
             if matches!(status.as_u16(), 400 | 422) && tries < 6 {
+                if stream_usage && l.contains("stream_options") {
+                    stream_usage = false;
+                    continue;
+                }
                 if !anthropic && !completion_tokens && l.contains("max_completion_tokens") {
                     completion_tokens = true;
                     continue;
@@ -476,6 +559,7 @@ pub async fn chat_with_thinking(
         let (mut thought, mut cut, mut streamed) = (false, false, false);
         let mut raw = String::new();
         let mut stream_err: Option<anyhow::Error> = None;
+        let mut usage = Usage::default();
         while let Some(chunk) = stream.next().await {
             if cancel.load(Ordering::Relaxed) {
                 return Err(anyhow!("已停止"));
@@ -498,6 +582,7 @@ pub async fn chat_with_thinking(
                 let Ok(v) = serde_json::from_str::<Value>(data) else {
                     continue;
                 };
+                usage.absorb(&v);
                 let piece = if anthropic {
                     if v["delta"]["thinking"].is_string() {
                         thought = true;
@@ -549,6 +634,7 @@ pub async fn chat_with_thinking(
         if stream_err.is_none() && !streamed {
             let rest = lines.rest();
             let v: Value = serde_json::from_str(format!("{raw}{rest}").trim()).unwrap_or(Value::Null);
+            usage.absorb(&v);
             if let Some(e) = v["error"]["message"].as_str() {
                 if is_reasoning_exhausted_error(e) && attempt < 2 && !cancel.load(Ordering::Relaxed) {
                     stream_err = Some(anyhow!("模型服务出错：{e}"));
@@ -580,6 +666,9 @@ pub async fn chat_with_thinking(
             Some(err) => Err(err),
             None => finish(full, thought || think.saw, cut),
         };
+        if let Some(line) = usage.line(&p.model) {
+            eprintln!("{line}");
+        }
         match outcome {
             Ok(out) => return Ok(out),
             Err(err)
@@ -703,6 +792,50 @@ mod reply_tests {
         assert_eq!(text_of(&json!([{ "type": "text", "text": "你" }, { "type": "image_url" }, { "text": "好" }])).unwrap(), "你好");
         assert!(finish(String::new(), true, false).unwrap_err().to_string().contains("思考"));
         assert_eq!(finish("  \n答".into(), false, false).unwrap(), "答");
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    #[test]
+    fn anthropic_stream_usage() {
+        let mut u = Usage::default();
+        u.absorb(&json!({"type":"message_start","message":{"usage":{"input_tokens":12,"cache_creation_input_tokens":0,"cache_read_input_tokens":2048,"output_tokens":1}}}));
+        u.absorb(&json!({"type":"content_block_delta","delta":{"text":"你好"}}));
+        u.absorb(&json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":321}}));
+        assert_eq!(u, Usage { input: 12, output: 321, cache_read: 2048, cache_write: 0 });
+        assert_eq!(u.line("claude-opus-5-5").unwrap(), "llm usage claude-opus-5-5: input=12 cache_read=2048 cache_write=0 output=321 hit=99%");
+        let mut w = Usage::default();
+        w.absorb(&json!({"type":"message_start","message":{"usage":{"input_tokens":5,"cache_creation_input_tokens":1500}}}));
+        assert_eq!(w.cache_write, 1500);
+    }
+    #[test]
+    fn deepseek_and_openai_usage() {
+        let mut d = Usage::default();
+        d.absorb(&json!({"choices":[{"delta":{"content":"x"}}],"usage":null}));
+        assert_eq!(d, Usage::default());
+        d.absorb(&json!({"choices":[],"usage":{"prompt_tokens":3000,"completion_tokens":400,"prompt_cache_hit_tokens":2560,"prompt_cache_miss_tokens":440}}));
+        assert_eq!(d, Usage { input: 440, output: 400, cache_read: 2560, cache_write: 0 });
+        let mut o = Usage::default();
+        o.absorb(&json!({"usage":{"prompt_tokens":2000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":1792}}}));
+        assert_eq!(o, Usage { input: 208, output: 50, cache_read: 1792, cache_write: 0 });
+        assert!(Usage::default().line("m").is_none());
+    }
+    #[test]
+    fn system_breakpoint_only_when_long_enough() {
+        let short = "rules ".repeat(100);
+        assert!(anthropic_system("claude-opus-5-5", &short).is_string());
+        let long = "rules ".repeat(400); // 2400 chars ≥ 512 × 4
+        let v = anthropic_system("claude-opus-5-5", &long);
+        assert_eq!(v[0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(v[0]["text"], long.as_str());
+        assert!(anthropic_system("claude-haiku-4-5", &long).is_string());
+        assert!(anthropic_system("some-relay-alias", &long).is_string());
+        assert_eq!(cache_min_tokens("claude-sonnet-5"), 1024);
+        assert_eq!(cache_min_tokens("claude-sonnet-5-5"), 512);
+        assert_eq!(cache_min_tokens("claude-opus-4-7"), 2048);
+        assert!(wants_stream_usage("https://api.deepseek.com/v1") && !wants_stream_usage("http://127.0.0.1:11434/v1"));
     }
 }
 

@@ -594,7 +594,7 @@ pub async fn translate_episode(
     db::set_blob(&ctx.db.lock(), episode_id, "zh", &serde_json::to_string(&items)?)?;
     if !keep_old && items.iter().all(|x| x.is_some()) && matches!(target, "zh-CN" | "zh-TW") {
         let model = if engine == "llm" { resolved.as_ref().map(|r| r.provider.model.as_str()).unwrap_or("") } else { "" };
-        let _ = ops::share_translation(ctx, episode_id, engine, model, Some(target)).await;
+        let _ = ops::share_translation(ctx, episode_id, engine, model, Some(target), None, None).await;
     }
     let translated = items.iter().filter(|x| x.is_some()).count();
     Ok(TranslateReport { episode_id: episode_id.into(), engine: label, total: items.len(), translated, failed, items })
@@ -725,7 +725,7 @@ pub async fn generate_guide(
     }
     let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let t = db::get_transcript(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("没有字幕"))?;
-    let resolved = settings::resolve_chat_provider(ctx, provider_override, model_override)?;
+    let resolved = settings::resolve_guide_provider(ctx, provider_override, model_override)?;
     if !settings::provider_ready(&resolved) {
         return Err(anyhow!("请先在设置里连接 AI 模型"));
     }
@@ -829,7 +829,7 @@ pub async fn generate_portrait(
             }
         }
     }
-    let resolved = settings::resolve_chat_provider(ctx, provider_override, model_override)?;
+    let resolved = settings::resolve_default_provider(ctx, provider_override, model_override)?;
     if !settings::provider_ready(&resolved) {
         return Err(anyhow!("请先在设置里连接 AI 模型"));
     }

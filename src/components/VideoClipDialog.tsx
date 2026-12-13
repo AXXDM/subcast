@@ -18,7 +18,7 @@ import { polishSubtitlesWithAi, replaceInText, stripFillerWords } from "../lib/c
 import { ASR_SERVICES } from "../lib/settings";
 import { buildClipCues, canvasToPngBase64, clipGeometry, computeUniformCueBox, fromOldLayout, renderCueBand, renderStaticOverlay, type CardBg, type CardCrop, type ClipAspect, type ClipFit, type ClipLayout, type ClipVisualConfig, type SubStyleId } from "../lib/videoClipCanvas";
 import { type CoverFontId } from "../lib/webfonts";
-import { renderCoverCanvas, subjectCenterX, type CoverAspect, type CoverTemplateId } from "../lib/videoCoverCanvas";
+import { renderCoverCanvas, renderCoverWithLayout, subjectCenterX, type CoverAspect, type CoverBoxes, type CoverOffsets, type CoverSlotId, type CoverTemplateId } from "../lib/videoCoverCanvas";
 import { type SubContent } from "../lib/subexport";
 import { isZh } from "../lib/zh";
 import { triggerVideoCache } from "../lib/offline";
@@ -137,11 +137,10 @@ function highlightSubMatch(text: string, query: string) {
 /** Cover typefaces: the style's own, system faces, and open-licence faces loaded when picked. */
 const COVER_FONTS: [CoverFontId, string][] = [
   ["", tk("字体：跟随样式")],
-  ["noto-sans", tk("思源黑体")],
-  ["noto-serif", tk("思源宋体")],
   ["wenkai", tk("霞鹜文楷")],
+  ["noto-serif", tk("思源宋体")],
+  ["noto-sans", tk("思源黑体")],
   ["sans", tk("苹方 / 系统黑体")],
-  ["serif", tk("系统宋体")],
 ];
 /** Highlight colours for the cover toolbar ("" = each style's own). */
 const ACCENTS = ["", "#ffd23f", "#ff5a36", "#22c55e", "#3b82f6", "#ec4899"];
@@ -257,6 +256,12 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
   const [coverKicker, setCoverKicker] = useState(() => showDisplay || t("播客高光"));
   const [selectedFrame, setSelectedFrame] = useState<number | null>(null);
   const [coverPreviewUrl, setCoverPreviewUrl] = useState<string | null>(null);
+  const [coverOffsets, setCoverOffsets] = useState<CoverOffsets>({});
+  const [coverBoxes, setCoverBoxes] = useState<CoverBoxes>({});
+  const coverStageRef = useRef<HTMLDivElement>(null);
+  const coverDragRef = useRef<{ slot: CoverSlotId; startX: number; startY: number; origX: number; origY: number; w: number; h: number } | null>(null);
+  const [draggingCoverSlot, setDraggingCoverSlot] = useState<CoverSlotId | null>(null);
+  const [coverSnapX, setCoverSnapX] = useState(false);
 
   const [shareCopy, setShareCopy] = useState(() => clip.shareCopy);
   const [articleCopy, setArticleCopy] = useState(() => clip.articleCopy || "");
@@ -619,10 +624,15 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
   const activeCoverBackdrop = (prepared?.frames[activeFrameIdx]) || posterBackdrop || null;
   const videoCoverAspect: CoverAspect = geo.W > geo.H ? "16:9" : aspect === "9:16" || (aspect === "source" && geo.H / geo.W > 1.5) ? "9:16" : aspect === "1:1" ? "1:1" : "3:4";
   const effectiveCoverAspect: CoverAspect = coverAspectPv === "auto" ? videoCoverAspect : coverAspectPv;
+  const hasCoverOffsets = Object.values(coverOffsets).some((o) => o && (Math.abs(o.x) > 0.001 || Math.abs(o.y) > 0.001));
+
+  useEffect(() => {
+    setCoverOffsets({});
+  }, [coverTpl, effectiveCoverAspect]);
 
   useEffect(() => {
     let live = true;
-    void renderCoverCanvas({
+    void renderCoverWithLayout({
       template: coverTpl,
       aspect: effectiveCoverAspect,
       hookTitle: coverHook,
@@ -631,12 +641,17 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
       showName: showDisplay,
       durationSec: keptDur / speed,
       backdropUrl: activeCoverBackdrop,
-      brand: brandText, ...coverStyle, cropBottom: prepared?.hasBurnedSubtitles ? 0.2 : 0,
-    }).then((c) => {
-      if (live) setCoverPreviewUrl(c.toDataURL("image/png"));
+      brand: brandText,
+      ...coverStyle,
+      offsets: coverOffsets,
+      cropBottom: prepared?.hasBurnedSubtitles ? 0.2 : 0,
+    }).then(({ canvas, boxes }) => {
+      if (!live) return;
+      setCoverPreviewUrl(canvas.toDataURL("image/png"));
+      setCoverBoxes(boxes);
     }).catch(() => {});
     return () => { live = false; };
-  }, [coverTpl, effectiveCoverAspect, coverHook, coverSub, coverKicker, showDisplay, keptDur, speed, activeCoverBackdrop, brandText, coverAccent, coverFont, coverScale, coverTracking]);
+  }, [coverTpl, effectiveCoverAspect, coverHook, coverSub, coverKicker, showDisplay, keptDur, speed, activeCoverBackdrop, brandText, coverAccent, coverFont, coverScale, coverTracking, coverOffsets]);
 
   // Real previews of every style with this clip's words and picture (only while the cover tab is open).
   const [tplThumbs, setTplThumbs] = useState<Partial<Record<CoverTemplateId, string>>>({});
@@ -792,7 +807,7 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
   useEffect(() => {
     if (autoFilled.current || (!target.autoPolish && clip.articleCopy) || !clipLineIdx.length) return;
     autoFilled.current = true;
-    void llmReady("chat").then((ok) => { if (ok) void runAiPolish(true); });
+    void llmReady("default").then((ok) => { if (ok) void runAiPolish(true); });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Re-transcribe only this clip with a local or cloud ASR model and replace its subtitles. */
@@ -976,16 +991,20 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
 
   const copyCoverImage = async (aspectOverride?: CoverAspect) => {
     try {
+      const targetAspect = aspectOverride ?? effectiveCoverAspect;
       const c = await renderCoverCanvas({
         template: coverTpl,
-        aspect: aspectOverride ?? effectiveCoverAspect,
+        aspect: targetAspect,
         hookTitle: coverHook,
         subTitle: coverSub,
         kicker: coverKicker,
         showName: showDisplay,
         durationSec: keptDur / speed,
         backdropUrl: activeCoverBackdrop,
-      brand: brandText, ...coverStyle, cropBottom: prepared?.hasBurnedSubtitles ? 0.2 : 0,
+        brand: brandText,
+        ...coverStyle,
+        ...(targetAspect === effectiveCoverAspect ? { offsets: coverOffsets } : {}),
+        cropBottom: prepared?.hasBurnedSubtitles ? 0.2 : 0,
       });
       const blob = await new Promise<Blob | null>((r) => c.toBlob(r, "image/png"));
       if (!blob) throw new Error("blob");
@@ -1009,7 +1028,10 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
         showName: showDisplay,
         durationSec: keptDur / speed,
         backdropUrl: activeCoverBackdrop,
-      brand: brandText, ...coverStyle, cropBottom: prepared?.hasBurnedSubtitles ? 0.2 : 0,
+        brand: brandText,
+        ...coverStyle,
+        ...(targetAspect === effectiveCoverAspect ? { offsets: coverOffsets } : {}),
+        cropBottom: prepared?.hasBurnedSubtitles ? 0.2 : 0,
       });
       const safeTitle = (title.trim() || ep.title).replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").trim().slice(0, 50);
       const name = `${safeTitle || t("SubCast 切片")}-${t("封面")}-${targetAspect.replace(":", "x")}`;
@@ -1129,7 +1151,10 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
           showName: showDisplay,
           durationSec: exportDur / speed,
           backdropUrl: backdropForExport,
-          brand: brandText, ...coverStyle, cropBottom: prep.hasBurnedSubtitles ? 0.2 : 0,
+          brand: brandText,
+          ...coverStyle,
+          ...(mainAspect === effectiveCoverAspect ? { offsets: coverOffsets } : {}),
+          cropBottom: prep.hasBurnedSubtitles ? 0.2 : 0,
         });
         coverPng = canvasToPngBase64(coverCanvas);
       }
@@ -1412,7 +1437,9 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
           const c = await renderCoverCanvas({
             template: coverTpl, aspect: mainAspect, hookTitle: itemHook, subTitle: itemSub, kicker: coverKicker,
             showName: showDisplay, durationSec: exportDur / speed, backdropUrl: backdropForExport, brand: brandText,
-            ...coverStyle, cropBottom: hasBurned ? 0.2 : 0,
+            ...coverStyle,
+            ...(mainAspect === effectiveCoverAspect ? { offsets: coverOffsets } : {}),
+            cropBottom: hasBurned ? 0.2 : 0,
           });
           coverPng = canvasToPngBase64(c);
         }
@@ -1619,11 +1646,90 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
           </div>
 
           {pvView === "cover" ? (
-            <div className={`vclip-cover-stage aspect-${effectiveCoverAspect.replace(":", "-")}`}>
-              {coverPreviewUrl
-                ? <img src={coverPreviewUrl} alt={t("封面预览")} className="vclip-cover-img" />
-                : <div className="poster-wait"><Loader2 size={16} className="spin" /> {t("正在生成封面…")}</div>}
-            </div>
+            <>
+              <div ref={coverStageRef} className={`vclip-cover-stage aspect-${effectiveCoverAspect.replace(":", "-")}`}>
+                {coverPreviewUrl ? (
+                  <>
+                    <img src={coverPreviewUrl} alt={t("封面预览")} className="vclip-cover-img" draggable={false} />
+                    <div className="vclip-cover-overlay">
+                      {coverSnapX && <div className="vclip-cover-snap-x" aria-hidden />}
+                      {(Object.keys(coverBoxes) as CoverSlotId[]).map((slot) => {
+                        const box = coverBoxes[slot];
+                        if (!box) return null;
+                        const label = slot === "kicker" ? t("眉标") : slot === "title" ? t("大字标题") : slot === "sub" ? t("副标题") : t("页脚");
+                        const active = draggingCoverSlot === slot;
+                        return (
+                          <div
+                            key={slot}
+                            role="slider"
+                            tabIndex={0}
+                            aria-label={label}
+                            aria-valuetext={`${Math.round((coverOffsets[slot]?.x ?? 0) * 100)}%, ${Math.round((coverOffsets[slot]?.y ?? 0) * 100)}%`}
+                            className={`vclip-cover-handle${active ? " dragging" : ""}`}
+                            style={{ left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.w * 100}%`, height: `${box.h * 100}%` }}
+                            onPointerDown={(e) => {
+                              e.preventDefault();
+                              const rect = coverStageRef.current?.getBoundingClientRect();
+                              if (!rect || rect.width <= 0 || rect.height <= 0) return;
+                              const cur = coverOffsets[slot];
+                              coverDragRef.current = {
+                                slot,
+                                startX: e.clientX,
+                                startY: e.clientY,
+                                origX: cur?.x ?? 0,
+                                origY: cur?.y ?? 0,
+                                w: rect.width,
+                                h: rect.height,
+                              };
+                              setDraggingCoverSlot(slot);
+                              setCoverSnapX(false);
+                              e.currentTarget.setPointerCapture(e.pointerId);
+                            }}
+                            onPointerMove={(e) => {
+                              const d = coverDragRef.current;
+                              if (!d || d.slot !== slot) return;
+                              const clamp = (v: number) => Math.max(-0.45, Math.min(0.45, v));
+                              const rawX = clamp(d.origX + (e.clientX - d.startX) / Math.max(1, d.w));
+                              const rawY = clamp(d.origY + (e.clientY - d.startY) / Math.max(1, d.h));
+                              const snapped = Math.abs(rawX) < 0.014;
+                              setCoverSnapX(snapped);
+                              setCoverOffsets((prev) => ({ ...prev, [slot]: { x: snapped ? 0 : rawX, y: rawY } }));
+                            }}
+                            onPointerUp={() => {
+                              coverDragRef.current = null;
+                              setDraggingCoverSlot(null);
+                              setCoverSnapX(false);
+                            }}
+                            onPointerCancel={() => {
+                              coverDragRef.current = null;
+                              setDraggingCoverSlot(null);
+                              setCoverSnapX(false);
+                            }}
+                            onDoubleClick={() => {
+                              setCoverOffsets((prev) => {
+                                const next = { ...prev };
+                                delete next[slot];
+                                return next;
+                              });
+                            }}
+                          >
+                            <span className="vclip-cover-handle-tag">{label}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                ) : (
+                  <div className="poster-wait"><Loader2 size={16} className="spin" /> {t("正在生成封面…")}</div>
+                )}
+              </div>
+              <div className="vclip-cover-hint">
+                <span className="small muted">{t("预览图上可直接拖动文字调位置，双击复原")}</span>
+                {hasCoverOffsets && (
+                  <button type="button" className="link-btn small" onClick={() => setCoverOffsets({})}>{t("重置位置")}</button>
+                )}
+              </div>
+            </>
           ) : (
             <div ref={stageRef} className={`vclip-stage ${geo.W > geo.H ? "is-land" : "is-port"} ${stageBgClass}`} style={stageStyle}>
               {card && cardBg === "blur" && posterBackdrop && (
@@ -1675,7 +1781,7 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
                         className={`vclip-yt${ytShown ? " on" : ""}`}
                         title={t("预览")}
                         style={ytFrameStyle}
-                        onLoad={() => ytRef.current?.contentWindow?.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), "*")}
+                        onLoad={() => ytRef.current?.contentWindow?.postMessage(JSON.stringify({ event: "listening", id: "subcast-clip-preview", channel: "widget" }), "*")}
                         allow="autoplay; encrypted-media"
                         src={`https://www.youtube.com/embed/${ep.videoId}?start=${Math.floor(clipStart)}&end=${Math.ceil(clipEnd)}&autoplay=1&mute=1&controls=0&playsinline=1&rel=0&modestbranding=1&loop=1&playlist=${ep.videoId}&disablekb=1&iv_load_policy=3&cc_load_policy=0&enablejsapi=1&origin=${encodeURIComponent(location.origin)}`}
                       />
@@ -2248,13 +2354,13 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
               <section className="vclip-sec">
                 <div className="vclip-sec-head">
                   <span className="vclip-label">{t("封面视觉模板")}</span>
-                  <span className="small muted">{t("用【】包住关键词自动高亮")}</span>
+                  <span className="small muted">{t("支持回车换行 · 【】包住词高亮")}</span>
                 </div>
                 <div className="vclip-tpl-grid">
                   {COVER_TEMPLATES.map((tpl) => (
                     <button key={tpl.id} type="button" className={`vclip-tpl-btn ${coverTpl === tpl.id ? "on" : ""}`} onClick={() => setCoverTpl(tpl.id)}>
                       <span className="vclip-tpl-swatch">
-                        {tplThumbs[tpl.id] ? <img src={tplThumbs[tpl.id]} alt="" /> : <Loader2 size={12} className="spin muted" />}
+                        {tplThumbs[tpl.id] ? <img src={tplThumbs[tpl.id]} alt="" draggable={false} /> : <Loader2 size={12} className="spin muted" />}
                       </span>
                       <span>{t(tpl.name)}</span>
                     </button>
@@ -2263,7 +2369,21 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
                 <div className="vclip-fields">
                   <div className="vclip-field">
                     <span>{t("大字标题")}</span>
-                    <TextField value={coverHook} onValue={(v) => { coverTouched.current = true; setCoverHook(v); }} clearable placeholder={t("封面大字标题，如：未来三年，【会提问的人】胜出")} aria-label={t("大字标题")} />
+                    <div className="vclip-hook-wrap">
+                      <textarea
+                        className="vclip-hook-area"
+                        rows={2}
+                        value={coverHook}
+                        onChange={(e) => { coverTouched.current = true; setCoverHook(e.target.value); }}
+                        placeholder={t("封面大字标题，支持回车换行，用【】高亮关键词")}
+                        aria-label={t("大字标题")}
+                      />
+                      {coverHook && (
+                        <button type="button" className="vclip-hook-clear" aria-label={t("清空")} onClick={() => { coverTouched.current = true; setCoverHook(""); }}>
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div className="vclip-field">
                     <span>{t("副标题")}</span>
@@ -2281,8 +2401,10 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
                     </select>
                     <div className="vclip-swatches" role="radiogroup" aria-label={t("高亮色")}>
                       {ACCENTS.map((c) => (
-                        <button key={c || "auto"} type="button" role="radio" aria-checked={coverAccent === c} className={`sw${coverAccent === c ? " on" : ""}${c ? "" : " auto"}`}
-                          style={c ? { background: c } : undefined} title={c ? c : t("跟随样式")} onClick={() => setCoverAccent(c)} />
+                        <Tooltip key={c || "auto"} label={c ? c : t("跟随样式")}>
+                          <button type="button" role="radio" aria-checked={coverAccent === c} aria-label={c ? c : t("跟随样式")} className={`sw${coverAccent === c ? " on" : ""}${c ? "" : " auto"}`}
+                            style={c ? { background: c } : undefined} onClick={() => setCoverAccent(c)} />
+                        </Tooltip>
                       ))}
                     </div>
                     <button type="button" className={`link-btn small${coverAdvanced ? " on" : ""}`} aria-expanded={coverAdvanced} onClick={() => setCoverAdvanced(!coverAdvanced)}>{t("高级")}</button>
@@ -2309,16 +2431,16 @@ function VideoClipDialogBody({ target }: { target: ClipModalTarget }) {
                 {prepared?.frames.length ? (
                   <div className="vclip-frames">
                     {prepared.frames.map((src, idx) => (
-                      <button
-                        key={idx}
-                        type="button"
-                        className={`vclip-frame-btn ${activeFrameIdx === idx ? "on" : ""}`}
-                        onClick={() => setSelectedFrame(idx)}
-                        title={idx === prepared.bestFrame ? t("AI 自动优选最清晰帧") : undefined}
-                      >
-                        <img src={src} alt="" />
-                        {idx === prepared.bestFrame && <span className="vclip-frame-best">{t("推荐")}</span>}
-                      </button>
+                      <Tooltip key={idx} label={idx === prepared.bestFrame ? t("AI 自动优选最清晰帧") : ""} disabled={idx !== prepared.bestFrame}>
+                        <button
+                          type="button"
+                          className={`vclip-frame-btn ${activeFrameIdx === idx ? "on" : ""}`}
+                          onClick={() => setSelectedFrame(idx)}
+                        >
+                          <img src={src} alt="" draggable={false} />
+                          {idx === prepared.bestFrame && <span className="vclip-frame-best">{t("推荐")}</span>}
+                        </button>
+                      </Tooltip>
                     ))}
                   </div>
                 ) : (

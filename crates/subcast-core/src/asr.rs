@@ -1023,11 +1023,33 @@ pub async fn youtube_stream_url(ytdlp: &Path, video_id: &str, hls: bool, fresh: 
     // An address is reused until 20 minutes before YouTube's own expiry (about 6 hours), across restarts.
     let key = format!("{video_id}|{hls}");
     if !fresh { if let Some(url) = streams::get(&key) { return Ok(url); } }
-    let (hls_url, mp4_url) = with_bot_fallback(|extra| async move { stream_once(ytdlp, video_id, hls, &extra).await }).await?;
-    if let Some(ref u) = hls_url { streams::put(&format!("{video_id}|true"), u); }
-    if let Some(ref u) = mp4_url { streams::put(&format!("{video_id}|false"), u); }
-    if hls { hls_url.or(mp4_url) } else { mp4_url }
-        .ok_or_else(|| anyhow!("这个视频没有可直接播放的格式"))
+    let resolved = with_bot_fallback(|extra| async move { stream_once(ytdlp, video_id, &extra).await }).await?;
+    if let Some(ref u) = resolved.hls { streams::put(&format!("{video_id}|true"), u); }
+    if let Some(ref u) = resolved.mp4 { streams::put(&format!("{video_id}|false"), u); }
+    if let Some(ref u) = resolved.audio { streams::put(&format!("{video_id}|audio"), u); }
+    let picked = if hls { resolved.hls.or(resolved.mp4) } else { resolved.mp4 };
+    picked.ok_or_else(|| anyhow!("这个视频没有可直接播放的格式"))
+}
+
+/// An audio-only m4a (AAC) URL from yt-dlp, preferring original-language audio over AI dubs and falling back
+/// to progressive MP4 if no playable m4a is present.
+pub async fn youtube_audio_url(ytdlp: &Path, video_id: &str, fresh: bool) -> Result<String> {
+    let key = format!("{video_id}|audio");
+    if !fresh { if let Some(url) = streams::get(&key) { return Ok(url); } }
+    let resolved = with_bot_fallback(|extra| async move { stream_once(ytdlp, video_id, &extra).await }).await?;
+    if let Some(ref u) = resolved.hls { streams::put(&format!("{video_id}|true"), u); }
+    if let Some(ref u) = resolved.mp4 { streams::put(&format!("{video_id}|false"), u); }
+    let chosen = match (resolved.audio, resolved.mp4) {
+        (Some(a), Some(m)) => {
+            if crate::youtube::audio_url_playable(&a, &[]).await { Some(a) } else { Some(m) }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(m)) => Some(m),
+        (None, None) => None,
+    }
+    .ok_or_else(|| anyhow!("这个视频没有可直接播放的格式"))?;
+    streams::put(&key, &chosen);
+    Ok(chosen)
 }
 
 /// Each video's length (seconds) as yt-dlp last reported it, for episodes whose feed gave none.
@@ -1128,7 +1150,30 @@ fn pick_streams(formats: &[serde_json::Value]) -> (Option<String>, Option<String
     (hls, mp4)
 }
 
-async fn stream_once(ytdlp: &Path, video_id: &str, hls: bool, extra: &[String]) -> Result<(Option<String>, Option<String>)> {
+struct ResolvedStreams {
+    hls: Option<String>,
+    mp4: Option<String>,
+    audio: Option<String>,
+}
+
+fn pick_audio_stream(formats: &[serde_json::Value]) -> Option<String> {
+    formats
+        .iter()
+        .filter(|f| {
+            f["vcodec"].as_str() == Some("none")
+                && f["acodec"].as_str().is_some_and(|a| a != "none" && (a.starts_with("mp4a") || f["ext"].as_str() == Some("m4a")))
+                && f["protocol"].as_str() == Some("https")
+                && f["url"].as_str().is_some_and(|u| u.starts_with("https://"))
+        })
+        .max_by_key(|f| {
+            let non_drc = !f["format_id"].as_str().is_some_and(|id| id.ends_with("-drc"));
+            let abr = (f["abr"].as_f64().unwrap_or(0.0) * 10.0) as i64;
+            (audio_rank(f), abr, non_drc)
+        })
+        .and_then(|f| f["url"].as_str().map(str::to_string))
+}
+
+async fn stream_once(ytdlp: &Path, video_id: &str, extra: &[String]) -> Result<ResolvedStreams> {
     warm_ytdlp(ytdlp).await;
     let mut cmd = ytdlp_command(ytdlp);
     cmd.args(["-j", "--no-playlist", "--no-warnings"]).args(extra);
@@ -1139,12 +1184,12 @@ async fn stream_once(ytdlp: &Path, video_id: &str, hls: bool, extra: &[String]) 
     })?;
     if let Some(d) = info["duration"].as_f64().filter(|d| *d > 0.0) { DURATIONS.lock().insert(video_id.to_string(), d); }
     let formats = info["formats"].as_array().cloned().unwrap_or_default();
-    let (hls_url, mp4_url) = pick_streams(&formats);
-    let wanted = if hls { hls_url.as_ref().or(mp4_url.as_ref()) } else { mp4_url.as_ref() };
-    if wanted.is_none() {
+    let (hls, mp4) = pick_streams(&formats);
+    let audio = pick_audio_stream(&formats);
+    if hls.is_none() && mp4.is_none() && audio.is_none() {
         return Err(anyhow!("这个视频没有可直接播放的格式"));
     }
-    Ok((hls_url, mp4_url))
+    Ok(ResolvedStreams { hls, mp4, audio })
 }
 
 fn collect_ytdlp_tracks(obj: Option<&serde_json::Map<String, serde_json::Value>>, auto: bool, out: &mut Vec<crate::youtube::Track>) {
@@ -1425,6 +1470,8 @@ pub struct AsrContext {
     /// Silero VAD for CrispASR (`--vad -vm`): slices start where speech starts, and music or silence between
     /// them is skipped. None: CrispASR's fixed 30 s slices (the energy VAD in vad.rs still picks the chunks).
     pub vad_model: Option<PathBuf>,
+    /// Qwen3-ForcedAligner (wordalign.rs): sentences timed by real word times. None: the speech-energy estimate.
+    pub aligner: Option<crate::wordalign::Aligner>,
 }
 
 // ---- Silero VAD ------------------------------------------------------------------------------------
@@ -1456,10 +1503,52 @@ pub async fn ensure_silero(data: &Path) -> Option<PathBuf> {
 }
 
 async fn run_crispasr_one(bin: &Path, model: &Path, wav: &Path, offset: f64, samples: Option<&[f32]>, language: &str, ctx: &AsrContext, cancel: Arc<AtomicBool>, mut on_progress: impl FnMut(f64)) -> Result<Vec<Segment>> {
+    // With the aligner, CrispASR also times every word (`-am`, words in the full JSON). Should that run fail,
+    // the same slice runs again without it: the aligner never costs a transcription.
+    let aligner = ctx.aligner.as_ref().map(|a| a.model.as_path()).filter(|p| p.is_file());
+    let v = match aligner {
+        Some(am) => match crispasr_json(bin, model, wav, language, ctx, Some(am), &cancel, &mut on_progress).await {
+            Ok(v) => v,
+            Err(_) if cancel.load(Ordering::Relaxed) => return Err(anyhow!("已取消")),
+            Err(e) => {
+                eprintln!("[wordalign] Qwen3-ASR with aligner failed, retrying without: {e:#}");
+                crispasr_json(bin, model, wav, language, ctx, None, &cancel, &mut on_progress).await?
+            }
+        },
+        None => crispasr_json(bin, model, wav, language, ctx, None, &cancel, &mut on_progress).await?,
+    };
+    let mut segs = Vec::new();
+    for t in v["transcription"].as_array().into_iter().flatten() {
+        let start = t["offsets"]["from"].as_f64().unwrap_or(0.0) / 1000.0;
+        let end = t["offsets"]["to"].as_f64().unwrap_or(0.0) / 1000.0;
+        let text = t["text"].as_str().unwrap_or("").trim();
+        if text.is_empty() { continue; }
+        let words = crate::wordalign::words_from_item(t, offset);
+        if let Some(timed) = crate::wordalign::sentences_from_words(text, &words) {
+            segs.extend(timed);
+            continue;
+        }
+        if let Some(pcm) = samples {
+            let s_idx = ((start * 16_000.0).floor() as usize).min(pcm.len());
+            let e_idx = ((end * 16_000.0).ceil() as usize).min(pcm.len());
+            if e_idx > s_idx + 800 {
+                segs.extend(crate::vad::align_sentences_to_audio(text, offset + start, offset + end, &pcm[s_idx..e_idx], 16_000));
+                continue;
+            }
+        }
+        segs.extend(crate::transcript::split_timed(text, offset + start, offset + end));
+    }
+    Ok(segs)
+}
+
+/// One CrispASR run over a WAV: its JSON output (full JSON, with word times, when `aligner` is given).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn crispasr_json(bin: &Path, model: &Path, wav: &Path, language: &str, ctx: &AsrContext, aligner: Option<&Path>, cancel: &AtomicBool, on_progress: &mut impl FnMut(f64)) -> Result<serde_json::Value> {
     let out = wav.with_extension("");
     if cfg!(windows) { place_runtime(bin); }
     let mut cmd = tokio::process::Command::new(bin);
-    cmd.arg("-m").arg(model).arg("-f").arg(wav).args(["-oj", "-np", "-pp"]).arg("-of").arg(&out);
+    cmd.arg("-m").arg(model).arg("-f").arg(wav).args([if aligner.is_some() { "-ojf" } else { "-oj" }, "-np", "-pp"]).arg("-of").arg(&out);
+    if let Some(am) = aligner { cmd.arg("-am").arg(am); }
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
     cmd.args(["-t", &threads.to_string()]);
     if language == "auto" { cmd.args(["-l", "auto", "--lid-backend", "off"]); } else { cmd.args(["-l", language]); }
@@ -1499,29 +1588,43 @@ async fn run_crispasr_one(bin: &Path, model: &Path, wav: &Path, offset: f64, sam
     }
     let v: serde_json::Value = serde_json::from_str(&tokio::fs::read_to_string(&json_path).await?)?;
     let _ = tokio::fs::remove_file(&json_path).await;
-    let mut segs = Vec::new();
-    for t in v["transcription"].as_array().into_iter().flatten() {
-        let start = t["offsets"]["from"].as_f64().unwrap_or(0.0) / 1000.0;
-        let end = t["offsets"]["to"].as_f64().unwrap_or(0.0) / 1000.0;
-        let text = t["text"].as_str().unwrap_or("").trim();
-        if text.is_empty() { continue; }
-        if let Some(pcm) = samples {
-            let s_idx = ((start * 16_000.0).floor() as usize).min(pcm.len());
-            let e_idx = ((end * 16_000.0).ceil() as usize).min(pcm.len());
-            if e_idx > s_idx + 800 {
-                segs.extend(crate::vad::align_sentences_to_audio(text, offset + start, offset + end, &pcm[s_idx..e_idx], 16_000));
-                continue;
-            }
-        }
-        segs.extend(crate::transcript::split_timed(text, offset + start, offset + end));
-    }
-    Ok(segs)
+    Ok(v)
 }
 
 pub async fn run_crispasr(bin: &Path, model: &Path, wav: &Path, language: &str, ctx: &AsrContext, cancel: Arc<AtomicBool>, on_progress: impl FnMut(f64)) -> Result<Vec<Segment>> {
     let wav_clone = wav.to_path_buf();
     let samples = tokio::task::spawn_blocking(move || decode_16k_mono(&wav_clone).ok()).await.ok().flatten();
     run_crispasr_one(bin, model, wav, 0.0, samples.as_deref(), language, ctx, cancel, on_progress).await
+}
+
+fn crisp_stream_chunks(samples: &[f32]) -> Vec<(f64, f64, usize, usize)> {
+    let total_secs = samples.len() as f64 / 16_000.0;
+    let mut chunks: Vec<(f64, f64, usize, usize)> = if total_secs <= 60.0 {
+        crate::vad::split_audio_chunks(samples, 16_000, 35.0, 60.0)
+    } else if let Some(&(s0, e0, si0, ei0)) = crate::vad::split_audio_chunks(samples, 16_000, 35.0, 50.0).first() {
+        let mut all = vec![(s0, e0, si0, ei0)];
+        let mut cursor_idx = ei0;
+        let mut cursor_sec = e0;
+        if samples.len().saturating_sub(cursor_idx) > 180 * 16_000 {
+            if let Some(&(s1, e1, si1, ei1)) = crate::vad::split_audio_chunks(&samples[cursor_idx..], 16_000, 120.0, 150.0).first() {
+                all.push((cursor_sec + s1, cursor_sec + e1, cursor_idx + si1, cursor_idx + ei1));
+                cursor_idx += ei1;
+                cursor_sec += e1;
+            }
+        }
+        if cursor_idx < samples.len() {
+            for (rs, re, rsi, rei) in crate::vad::split_audio_chunks(&samples[cursor_idx..], 16_000, 300.0, 360.0) {
+                all.push((cursor_sec + rs, cursor_sec + re, cursor_idx + rsi, cursor_idx + rei));
+            }
+        }
+        all
+    } else {
+        vec![]
+    };
+    if chunks.is_empty() && !samples.is_empty() {
+        chunks.push((0.0, total_secs, 0, samples.len()));
+    }
+    chunks
 }
 
 /// Streams Qwen3-ASR over VAD-bounded chunks from in-memory 16k PCM (zero double WAV decode, fast ~4s TTFT).
@@ -1536,27 +1639,8 @@ pub async fn run_crispasr_stream(
     mut on_progress: impl FnMut(f64),
     mut on_segment: impl FnMut(Segment),
 ) -> Result<Vec<Segment>> {
-    let total_secs = samples.len() as f64 / 16_000.0;
-    let mut chunks: Vec<(f64, f64, usize, usize)> = if total_secs <= 60.0 {
-        crate::vad::split_audio_chunks(samples, 16_000, 35.0, 60.0)
-    } else {
-        let first = crate::vad::split_audio_chunks(samples, 16_000, 35.0, 50.0);
-        if let Some(&(s0, e0, si0, ei0)) = first.first() {
-            let mut all = vec![(s0, e0, si0, ei0)];
-            if ei0 < samples.len() {
-                for (rs, re, rsi, rei) in crate::vad::split_audio_chunks(&samples[ei0..], 16_000, 120.0, 165.0) {
-                    all.push((e0 + rs, e0 + re, ei0 + rsi, ei0 + rei));
-                }
-            }
-            all
-        } else {
-            vec![]
-        }
-    };
-    if chunks.is_empty() && !samples.is_empty() {
-        chunks.push((0.0, total_secs, 0, samples.len()));
-    }
-    let total_chunks = chunks.len().max(1) as f64;
+    let chunks = crisp_stream_chunks(samples);
+    let total_samples = samples.len().max(1) as f64;
     let mut out = Vec::new();
     for (ci, (c_start, _c_end, s_idx, e_idx)) in chunks.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) { return Err(anyhow!("已取消")); }
@@ -1565,8 +1649,8 @@ pub async fn run_crispasr_stream(
         let wav_path = chunk_wav.clone();
         let slice_vec = slice.to_vec();
         tokio::task::spawn_blocking(move || write_wav(&wav_path, &slice_vec)).await??;
-        let base_p = ci as f64 / total_chunks;
-        let span_p = 1.0 / total_chunks;
+        let base_p = s_idx as f64 / total_samples;
+        let span_p = e_idx.saturating_sub(s_idx) as f64 / total_samples;
         let segs = run_crispasr_one(
             bin,
             model,
@@ -2013,10 +2097,10 @@ fn collect_whisper_words(state: &whisper_rs::WhisperState, seg_idx: std::ffi::c_
             for (ci, ch) in chars.iter().enumerate() {
                 let cs = s + span * (ci as f64 / chars.len() as f64);
                 let ce = s + span * ((ci + 1) as f64 / chars.len() as f64);
-                words.push(WordTiming { s: cs, e: ce.max(cs + 0.02), w: ch.to_string() });
+                words.push(WordTiming::new(cs, ce.max(cs + 0.02), ch.to_string()));
             }
         } else if has_leading_space || words.is_empty() {
-            words.push(WordTiming { s, e, w: clean.to_string() });
+            words.push(WordTiming::new(s, e, clean.to_string()));
         } else if let Some(last) = words.last_mut() {
             last.w.push_str(clean);
             last.e = last.e.max(e);
@@ -2291,6 +2375,18 @@ mod ytdlp_version_tests {
     }
 
     #[test]
+    fn picks_original_m4a_audio_over_dub_drc_and_webm() {
+        let formats = vec![
+            serde_json::json!({"format_id": "251", "protocol": "https", "ext": "webm", "vcodec": "none", "acodec": "opus", "abr": 160.0, "format_note": "English original", "url": "https://rr1.googlevideo.com/251.webm"}),
+            serde_json::json!({"format_id": "139", "protocol": "https", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.5", "abr": 48.8, "format_note": "English original", "url": "https://rr1.googlevideo.com/139.m4a"}),
+            serde_json::json!({"format_id": "140-drc", "protocol": "https", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129.5, "format_note": "English original, DRC", "url": "https://rr1.googlevideo.com/140-drc.m4a"}),
+            serde_json::json!({"format_id": "140", "protocol": "https", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129.5, "format_note": "English original", "url": "https://rr1.googlevideo.com/140.m4a"}),
+            serde_json::json!({"format_id": "140-dub", "protocol": "https", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 192.0, "format_note": "Spanish dubbed", "url": "https://rr1.googlevideo.com/140-dub.m4a"}),
+        ];
+        assert_eq!(super::pick_audio_stream(&formats).as_deref(), Some("https://rr1.googlevideo.com/140.m4a"));
+    }
+
+    #[test]
     fn parses_ytdlp_download_and_frag_progress() {
         assert!((super::parse_ytdlp_progress("[download]  42.3% of ~ 120.50MiB at 2.10MiB/s ETA 00:32").unwrap() - 0.423).abs() < 1e-6);
         assert!((super::parse_ytdlp_progress("[download] 100% of 10.00MiB in 00:02").unwrap() - 1.0).abs() < 1e-6);
@@ -2348,5 +2444,33 @@ mod ytdlp_version_tests {
         let mut values = Vec::new();
         while let Ok(v) = rx.try_recv() { values.push(v); }
         assert_eq!(values, vec![0.425, 1.0]);
+    }
+}
+
+#[cfg(test)]
+mod crisp_stream_tests {
+    use super::crisp_stream_chunks;
+
+    #[test]
+    fn crisp_stream_chunks_ramps_up_and_covers_long_audio() {
+        let samples: Vec<f32> = (0..55 * 60 * 16_000)
+            .map(|i| {
+                let sec = i / 16_000;
+                let in_pause = matches!(sec, 42 | 175) || (sec >= 475 && (sec - 475) % 300 == 0);
+                if in_pause { 0.0 } else if (i / 16) % 2 == 0 { 0.25 } else { -0.25 }
+            })
+            .collect();
+        let chunks = crisp_stream_chunks(&samples);
+        assert!((9..=14).contains(&chunks.len()), "got {} chunks", chunks.len());
+        assert_eq!(chunks.first().unwrap().2, 0);
+        assert_eq!(chunks.last().unwrap().3, samples.len());
+        for w in chunks.windows(2) {
+            assert!(w[1].2 <= w[0].3 && w[0].3 - w[1].2 <= 1, "bad boundary: {:?} -> {:?}", w[0], w[1]);
+        }
+        assert!(chunks[0].1 - chunks[0].0 <= 55.0);
+        assert!(chunks[1].1 - chunks[1].0 <= 155.0);
+        for c in &chunks[2..] {
+            assert!(c.1 - c.0 <= 365.0);
+        }
     }
 }

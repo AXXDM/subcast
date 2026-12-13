@@ -95,6 +95,17 @@ describe('basics', () => {
     const r = await lookup(keys);
     assert.equal(r.json.segments[0].text, 'hello world next');
   });
+
+  test('word timings and speaker labels are accepted and dropped', async () => {
+    const keys = ['yt:wordsSpkr01'];
+    const body = makeUpload({ keys });
+    body.segments[0].words = [{ s: 0, e: 1, w: 'hi' }];
+    body.segments[0].speaker = 'A';
+    const up = await post(body);
+    assert.equal(up.status, 200, up.text);
+    const r = await lookup(keys);
+    assert.deepEqual(Object.keys(r.json.segments[0]).sort(), ['end', 'start', 'text']);
+  });
 });
 
 describe('episodes and versions', () => {
@@ -296,7 +307,7 @@ describe('validation', () => {
   test('field rules', async () => {
     const cases = [
       ['unknown top-level field', (b) => { b.extra = 1; }, 'unknown_field'],
-      ['unknown segment field', (b) => { b.segments[0].words = []; }, 'unknown_field'],
+      ['unknown segment field', (b) => { b.segments[0].lang = 'en'; }, 'unknown_field'],
       ['unknown client field', (b) => { b.client.ip = 'x'; }, 'unknown_field'],
       ['end before start', (b) => { b.segments[1].end = b.segments[1].start - 1; }],
       ['segments going backwards', (b) => { b.segments[5].start = 1; b.segments[5].end = 2; }],
@@ -613,7 +624,7 @@ describe('schema migration', () => {
     const store = new Store(dir);
     const cols = store.db.prepare('PRAGMA table_info(versions)').all().map((c) => c.name);
     for (const c of ['audio_bytes', 'audio_etag', 'audio_secs', 'fp_algo', 'fp']) assert.ok(cols.includes(c), c);
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 4);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 5);
     store.close();
     const reopened = new Store(dir);
     reopened.close();
@@ -650,7 +661,7 @@ describe('schema migration', () => {
     old.close();
 
     const store = new Store(dir);
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 4);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 5);
     assert.equal(store.guide(['yt:migV2ToV301'], 'zh-CN'), null);
     assert.equal(store.guide(['yt:migV2ToV301'], 'zh-TW').lang, 'zh-TW');
     assert.equal(store.lookup(['yt:migV2ToV301'], 'zh-CN'), null);
@@ -779,5 +790,115 @@ describe('language isolation (zh-CN vs zh-TW vs en/ja)', () => {
     assert.notEqual(upCn.json.id, upTw.json.id);
     assert.equal((await request(srv.port, 'GET', `/api/v1/transcripts?key=${keys[0]}&lang=zh-CN`)).json.id, upCn.json.id);
     assert.equal((await request(srv.port, 'GET', `/api/v1/transcripts?key=${keys[0]}&lang=zh-TW`)).json.id, upTw.json.id);
+  });
+
+  test('refined tier upgrades fast translation without downgrade, keeping languages isolated', async () => {
+    const keys = ['yt:tierUpgrad1'];
+    const fast = makeUpload({ keys, seed: 700, translation: 'llm', installId: install() });
+    fast.translation.tier = 'fast';
+    fast.translation.promptVersion = 2;
+    fast.translation.items = fast.segments.map((_, i) => `简体快翻 第 ${i} 句。`);
+    const u1 = await post(fast);
+    assert.equal(u1.status, 200, u1.text);
+
+    const g1 = await request(srv.port, 'GET', `/api/v1/transcripts?key=${keys[0]}&lang=zh-CN`);
+    assert.equal(g1.json.translation.tier, 'fast');
+    assert.equal(g1.json.translation.promptVersion, 2);
+
+    // Another install uploads refined translation -> GET returns refined.
+    const refined = makeUpload({ keys, seed: 700, translation: 'llm', installId: install() });
+    refined.translation.tier = 'refined';
+    refined.translation.promptVersion = 2;
+    refined.translation.items = refined.segments.map((_, i) => `简体精修 第 ${i} 句。`);
+    const u2 = await post(refined);
+    assert.equal(u2.status, 200, u2.text);
+    assert.equal(u2.json.id, u1.json.id);
+
+    const g2 = await request(srv.port, 'GET', `/api/v1/transcripts?key=${keys[0]}&lang=zh-CN`);
+    assert.equal(g2.json.translation.tier, 'refined');
+    assert.match(g2.json.translation.items[0], /简体精修/);
+    assert.notEqual(g1.headers.etag, g2.headers.etag);
+
+    // A late fast upload must NEVER downgrade refined.
+    const lateFast = makeUpload({ keys, seed: 700, translation: 'llm', installId: install() });
+    lateFast.translation.tier = 'fast';
+    lateFast.translation.promptVersion = 3;
+    lateFast.translation.items = lateFast.segments.map((_, i) => `后来快翻 第 ${i} 句。`);
+    await post(lateFast);
+    const g3 = await request(srv.port, 'GET', `/api/v1/transcripts?key=${keys[0]}&lang=zh-CN`);
+    assert.equal(g3.json.translation.tier, 'refined');
+    assert.match(g3.json.translation.items[0], /简体精修/);
+
+    // zh-TW refined stays isolated from zh-CN.
+    const twRefined = makeUpload({ keys, seed: 700, translation: 'llm', installId: install() });
+    twRefined.translation.lang = 'zh-TW';
+    twRefined.translation.tier = 'refined';
+    twRefined.translation.promptVersion = 2;
+    twRefined.translation.items = twRefined.segments.map((_, i) => `繁體精修與軟體測試 第 ${i} 句。`);
+    await post(twRefined);
+    const gTw = await request(srv.port, 'GET', `/api/v1/transcripts?key=${keys[0]}&lang=zh-TW`);
+    assert.equal(gTw.json.translation.lang, 'zh-TW');
+    assert.equal(gTw.json.translation.tier, 'refined');
+    assert.match(gTw.json.translation.items[0], /繁體精修/);
+  });
+
+  test('articles endpoint stores, isolates by lang, keeps first, and lets author replace', async () => {
+    const keys = ['yt:articleTst1'];
+    const i1 = install();
+    const i2 = install();
+    const cnText = '# 深度精读\n\n' + '这是一篇关于人工智能与软件工程深度解析的中文长文，包含详细观点与实例。'.repeat(12);
+    const r1 = await request(srv.port, 'POST', '/api/v1/articles', {
+      json: { keys, title: 'Ep', show: 'Show', lang: 'zh-CN', model: 'deepseek-flash', text: cnText, client: { app: 'subcast', version: '0.3.22', install: i1 } },
+    });
+    assert.equal(r1.status, 200, r1.text);
+    assert.equal(r1.json.action, 'stored');
+
+    // Different install cannot overwrite.
+    const r2 = await request(srv.port, 'POST', '/api/v1/articles', {
+      json: { keys, title: 'Ep', show: 'Show', lang: 'zh-CN', model: 'other', text: cnText + '新增', client: { app: 'subcast', version: '0.3.22', install: i2 } },
+    });
+    assert.equal(r2.json.action, 'kept');
+
+    // Same install can replace.
+    const r3 = await request(srv.port, 'POST', '/api/v1/articles', {
+      json: { keys, title: 'Ep', show: 'Show', lang: 'zh-CN', model: 'deepseek-v4', text: cnText + '修订版', client: { app: 'subcast', version: '0.3.22', install: i1 } },
+    });
+    assert.equal(r3.json.action, 'replaced');
+
+    const gCn = await request(srv.port, 'GET', `/api/v1/articles?key=${keys[0]}&lang=zh-CN`);
+    assert.equal(gCn.status, 200);
+    assert.match(gCn.json.text, /修订版/);
+    assert.equal((await request(srv.port, 'GET', `/api/v1/articles?key=${keys[0]}&lang=zh-TW`)).status, 404);
+  });
+
+  test('chapters endpoint stores, isolates by lang, keeps first, and lets author replace', async () => {
+    const keys = ['yt:chaptTest01'];
+    const i1 = install();
+    const i2 = install();
+    const cnChapters = [
+      { start: 0, title: '开场与嘉宾背景介绍' },
+      { start: 185.5, title: '多智能体越狱实验细节' },
+    ];
+    const r1 = await request(srv.port, 'POST', '/api/v1/chapters', {
+      json: { keys, title: 'Ep', show: 'Show', lang: 'zh-CN', model: 'deepseek-chat', chapters: cnChapters, client: { app: 'subcast', version: '0.3.22', install: i1 } },
+    });
+    assert.equal(r1.status, 200, r1.text);
+    assert.equal(r1.json.action, 'stored');
+
+    const r2 = await request(srv.port, 'POST', '/api/v1/chapters', {
+      json: { keys, title: 'Ep', show: 'Show', lang: 'zh-CN', model: 'other', chapters: [...cnChapters, { start: 400, title: '新增章节' }], client: { app: 'subcast', version: '0.3.22', install: i2 } },
+    });
+    assert.equal(r2.json.action, 'kept');
+
+    const r3 = await request(srv.port, 'POST', '/api/v1/chapters', {
+      json: { keys, title: 'Ep', show: 'Show', lang: 'zh-CN', model: 'deepseek-v4', chapters: [...cnChapters, { start: 400, title: '补充章节总结' }], client: { app: 'subcast', version: '0.3.22', install: i1 } },
+    });
+    assert.equal(r3.json.action, 'replaced');
+
+    const gCn = await request(srv.port, 'GET', `/api/v1/chapters?key=${keys[0]}&lang=zh-CN`);
+    assert.equal(gCn.status, 200);
+    assert.equal(gCn.json.chapters.length, 3);
+    assert.equal(gCn.json.chapters[2].title, '补充章节总结');
+    assert.equal((await request(srv.port, 'GET', `/api/v1/chapters?key=${keys[0]}&lang=en`)).status, 404);
   });
 });

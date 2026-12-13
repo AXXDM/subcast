@@ -27,10 +27,10 @@ export function AddDialog() {
   const close = () => set({ addOpen: false });
   // Split around the placeholder so "RSS" can stay bold wherever the translation puts it.
   const rss = t("任意播客 {rss} 地址", { rss: "\u0000" }).split("\u0000");
-  const add = async (value: string) => {
+  const add = async (value: string, title?: string) => {
     setError(null); setAdding(value); setBusy(true);
     try {
-      const r = await api.addSubscription(value);
+      const r = await api.addSubscription(value, title ? { title } : undefined);
       close();
       if (r.show) {
         recordFeatureUsed("searchSubscribe");
@@ -73,7 +73,7 @@ export function AddDialog() {
   return (
     <Modal title={t("添加节目")} onClose={close} head={head}>
       {tab === "cloud" ? <QuarkPanel onDone={close} /> : tab === "import" ? <ImportPanel onDone={close} /> : tab === "search" ? (
-        <form className="add-form" onSubmit={(e) => { e.preventDefault(); if (pastedLink) void add(curatedInputForLink(q.trim())); else if (results?.[0] && !findSubscribedShow(results[0], shows)) void add(results[0].feedUrl); }}>
+        <form className="add-form" onSubmit={(e) => { e.preventDefault(); if (pastedLink) void add(curatedInputForLink(q.trim())); else if (results?.[0] && !findSubscribedShow(results[0], shows)) void add(results[0].feedUrl, results[0].title); }}>
           <div className="add-search">
             {pastedLink ? <Link2 size={16} /> : <Search size={16} />}
             <input autoFocus autoCapitalize="off" autoCorrect="off" spellCheck={false} value={q} onChange={(e) => setQ(e.target.value)} placeholder={t("输入节目名，比如 Lex Fridman、张小珺")} />
@@ -92,7 +92,7 @@ export function AddDialog() {
                 close();
                 const existing = findSubscribedShow(r, shows);
                 go(existing ? { kind: "show", id: existing.id } : { kind: "channel", input: r.feedUrl });
-              }} onSubscribe={() => void add(r.feedUrl)} />
+              }} onSubscribe={() => void add(r.feedUrl, r.title)} />
             ))}
           </div>
         </form>

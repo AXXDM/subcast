@@ -6,7 +6,7 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import { HttpError } from './validate.js';
 import { computeSketch, similarity, sketchFromBlob, sketchToBuffer } from './textsim.js';
 import {
-  DUPLICATE_THRESHOLD, MAX_VERSIONS, REPORT_WEIGHTS, compareRank, engineWeight, median, qualityWeight, scoreOf,
+  DUPLICATE_THRESHOLD, MAX_VERSIONS, REPORT_WEIGHTS, compareRank, engineWeight, median, qualityWeight, scoreOf, tierWeight,
 } from './score.js';
 import { normalizeGuideLang, resolveChineseLang } from './lang.js';
 
@@ -94,6 +94,28 @@ CREATE TABLE IF NOT EXISTS sync_episodes (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (space_id, ep_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS articles (
+  episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  install_hash TEXT NOT NULL,
+  lang TEXT NOT NULL,
+  model TEXT NOT NULL,
+  text BLOB NOT NULL,
+  chars INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (episode_id, lang)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS chapters (
+  episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  install_hash TEXT NOT NULL,
+  lang TEXT NOT NULL,
+  model TEXT NOT NULL,
+  items BLOB NOT NULL,
+  count INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (episode_id, lang)
+) WITHOUT ROWID;
 `;
 
 // Schema changes after the first release: MIGRATIONS[n] takes a database from user_version n to n + 1.
@@ -121,8 +143,9 @@ const MIGRATIONS = {
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (space_id, ep_id)
       ) WITHOUT ROWID;`,
+  4: migrateV4ToV5,
 };
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 const isZhLang = (l) => l === 'zh-CN' || l === 'zh-TW';
 
@@ -190,9 +213,62 @@ function migrateV2ToV3(db) {
   db.exec('DROP TABLE guides; ALTER TABLE guides_v3 RENAME TO guides;');
 }
 
+function migrateV4ToV5(db) {
+  db.exec(`
+    ALTER TABLE versions ADD COLUMN tr_tier TEXT;
+    UPDATE versions SET tr_tier = CASE
+      WHEN tr_engine = 'google' THEN 'google'
+      WHEN tr_engine IS NOT NULL THEN 'fast'
+      ELSE NULL
+    END;
+    CREATE TABLE version_translations_v5 (
+      version_id TEXT NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
+      lang TEXT NOT NULL,
+      tier TEXT NOT NULL DEFAULT 'fast',
+      engine TEXT NOT NULL,
+      model TEXT NOT NULL DEFAULT '',
+      prompt_version INTEGER NOT NULL DEFAULT 1,
+      ratio REAL NOT NULL DEFAULT 0,
+      items BLOB NOT NULL,
+      reports INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (version_id, lang, tier)
+    ) WITHOUT ROWID;
+    INSERT INTO version_translations_v5 (version_id, lang, tier, engine, model, prompt_version, ratio, items, reports, updated_at)
+    SELECT version_id, lang,
+      CASE WHEN engine = 'google' THEN 'google' ELSE 'fast' END,
+      engine, model, 1, ratio, items, 0, updated_at
+    FROM version_translations;
+    DROP TABLE version_translations;
+    ALTER TABLE version_translations_v5 RENAME TO version_translations;
+    CREATE TABLE IF NOT EXISTS articles (
+      episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+      install_hash TEXT NOT NULL,
+      lang TEXT NOT NULL,
+      model TEXT NOT NULL,
+      text BLOB NOT NULL,
+      chars INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (episode_id, lang)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS chapters (
+      episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+      install_hash TEXT NOT NULL,
+      lang TEXT NOT NULL,
+      model TEXT NOT NULL,
+      items BLOB NOT NULL,
+      count INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (episode_id, lang)
+    ) WITHOUT ROWID;
+  `);
+}
+
 
 const META_COLUMNS = `id, episode_id, install_hash, source, model, language, duration, max_end, seg_count, quality, sketch,
-  tr_engine, tr_ratio, votes, report_weight, score, created_at, fp IS NOT NULL AS has_fp`;
+  tr_engine, tr_tier, tr_ratio, votes, report_weight, score, created_at, fp IS NOT NULL AS has_fp`;
 
 function loadSalt(dataDir) {
   const file = join(dataDir, 'salt');
@@ -236,6 +312,7 @@ function toMeta(row) {
     quality: row.quality,
     sketch: row.sketch ? sketchFromBlob(row.sketch) : null,
     trEngine: row.tr_engine,
+    trTier: row.tr_tier,
     trRatio: row.tr_ratio,
     votes: row.votes,
     reportWeight: row.report_weight,
@@ -278,6 +355,8 @@ export class Store {
       moveKeys: p('UPDATE episode_keys SET episode_id = ? WHERE episode_id = ?'),
       moveVersions: p('UPDATE versions SET episode_id = ? WHERE episode_id = ?'),
       moveGuide: p('UPDATE OR IGNORE guides SET episode_id = ? WHERE episode_id = ?'),
+      moveArticle: p('UPDATE OR IGNORE articles SET episode_id = ? WHERE episode_id = ?'),
+      moveChapters: p('UPDATE OR IGNORE chapters SET episode_id = ? WHERE episode_id = ?'),
       guideFor: p(`SELECT g.lang, g.model, g.text, g.created_at FROM guides g
         WHERE g.episode_id IN (SELECT episode_id FROM episode_keys WHERE key IN (?, ?, ?, ?)) AND g.lang = ?
         ORDER BY g.created_at LIMIT 1`),
@@ -285,24 +364,43 @@ export class Store {
       putGuide: p(`INSERT INTO guides (episode_id, install_hash, lang, model, text, chars, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(episode_id, lang) DO UPDATE SET install_hash = excluded.install_hash, lang = excluded.lang, model = excluded.model,
         text = excluded.text, chars = excluded.chars, updated_at = excluded.updated_at`),
+      articleFor: p(`SELECT a.lang, a.model, a.text, a.created_at FROM articles a
+        WHERE a.episode_id IN (SELECT episode_id FROM episode_keys WHERE key IN (?, ?, ?, ?)) AND a.lang = ?
+        ORDER BY a.created_at LIMIT 1`),
+      articleOf: p('SELECT install_hash FROM articles WHERE episode_id = ? AND lang = ?'),
+      putArticle: p(`INSERT INTO articles (episode_id, install_hash, lang, model, text, chars, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(episode_id, lang) DO UPDATE SET install_hash = excluded.install_hash, lang = excluded.lang, model = excluded.model,
+        text = excluded.text, chars = excluded.chars, updated_at = excluded.updated_at`),
+      chaptersFor: p(`SELECT c.lang, c.model, c.items, c.created_at FROM chapters c
+        WHERE c.episode_id IN (SELECT episode_id FROM episode_keys WHERE key IN (?, ?, ?, ?)) AND c.lang = ?
+        ORDER BY c.created_at LIMIT 1`),
+      chaptersOf: p('SELECT install_hash FROM chapters WHERE episode_id = ? AND lang = ?'),
+      putChapters: p(`INSERT INTO chapters (episode_id, install_hash, lang, model, items, count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(episode_id, lang) DO UPDATE SET install_hash = excluded.install_hash, lang = excluded.lang, model = excluded.model,
+        items = excluded.items, count = excluded.count, updated_at = excluded.updated_at`),
       insertKey: p('INSERT OR IGNORE INTO episode_keys (key, episode_id) VALUES (?, ?)'),
       versionsMeta: p(`SELECT ${META_COLUMNS} FROM versions WHERE episode_id = ?`),
       versionMeta: p(`SELECT ${META_COLUMNS} FROM versions WHERE id = ?`),
       insertVersion: p(`INSERT INTO versions (id, episode_id, install_hash, source, model, language, duration, max_end,
-        seg_count, quality, segments, sketch, tr_lang, tr_engine, tr_model, tr_ratio, translation, client_version,
+        seg_count, quality, segments, sketch, tr_lang, tr_engine, tr_tier, tr_model, tr_ratio, translation, client_version,
         created_at, updated_at, audio_bytes, audio_etag, audio_secs, fp_algo, fp)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
       replaceContent: p(`UPDATE versions SET source = ?, model = ?, language = ?, duration = ?, max_end = ?, seg_count = ?,
-        quality = ?, segments = ?, sketch = ?, tr_lang = ?, tr_engine = ?, tr_model = ?, tr_ratio = ?, translation = ?,
+        quality = ?, segments = ?, sketch = ?, tr_lang = ?, tr_engine = ?, tr_tier = ?, tr_model = ?, tr_ratio = ?, translation = ?,
         updated_at = ?, audio_bytes = ?, audio_etag = ?, audio_secs = ?, fp_algo = ?, fp = ? WHERE id = ?`),
       fingerprint: p('SELECT fp_algo, fp, audio_secs, updated_at FROM versions WHERE id = ? AND fp IS NOT NULL'),
-      replaceTranslation: p(`UPDATE versions SET tr_lang = ?, tr_engine = ?, tr_model = ?, tr_ratio = ?, translation = ?,
+      replaceTranslation: p(`UPDATE versions SET tr_lang = ?, tr_engine = ?, tr_tier = ?, tr_model = ?, tr_ratio = ?, translation = ?,
         updated_at = ? WHERE id = ?`),
-      getTranslation: p('SELECT lang, engine, model, ratio, items FROM version_translations WHERE version_id = ? AND lang = ?'),
-      listTranslations: p('SELECT lang, engine, model, ratio, items FROM version_translations WHERE version_id = ?'),
-      upsertTranslation: p(`INSERT INTO version_translations (version_id, lang, engine, model, ratio, items, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(version_id, lang) DO UPDATE SET engine = excluded.engine, model = excluded.model,
-        ratio = excluded.ratio, items = excluded.items, updated_at = excluded.updated_at`),
+      getBestTranslation: p(`SELECT lang, tier, engine, model, prompt_version, ratio, items, updated_at FROM version_translations
+        WHERE version_id = ? AND lang = ?
+        ORDER BY CASE tier WHEN 'refined' THEN 3 WHEN 'fast' THEN 2 ELSE 1 END DESC, prompt_version DESC, ratio DESC, updated_at DESC
+        LIMIT 1`),
+      getTranslationTier: p('SELECT lang, tier, engine, model, prompt_version, ratio, items, updated_at FROM version_translations WHERE version_id = ? AND lang = ? AND tier = ?'),
+      listTranslations: p('SELECT lang, tier, engine, model, prompt_version, ratio, items, updated_at FROM version_translations WHERE version_id = ?'),
+      upsertTranslation: p(`INSERT INTO version_translations (version_id, lang, tier, engine, model, prompt_version, ratio, items, reports, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        ON CONFLICT(version_id, lang, tier) DO UPDATE SET engine = excluded.engine, model = excluded.model,
+        prompt_version = excluded.prompt_version, ratio = excluded.ratio, items = excluded.items, updated_at = excluded.updated_at`),
       deleteTranslations: p('DELETE FROM version_translations WHERE version_id = ?'),
       deleteVersion: p('DELETE FROM versions WHERE id = ?'),
       setScore: p('UPDATE versions SET votes = ?, score = ?, hidden = ? WHERE id = ?'),
@@ -375,13 +473,14 @@ export class Store {
     const rows = this.q.bestList.all(...k);
     const row = rows.find((r) => !(isZhLang(wantLang) && isZhLang(r.language) && r.language !== wantLang));
     if (!row) return null;
-    const trRow = this.q.getTranslation.get(row.id, wantLang);
+    const trRow = this.q.getBestTranslation.get(row.id, wantLang);
     const versions = this.q.countEpisodeVersions.get(row.episode_id).n;
+    const trTag = trRow ? `${trRow.tier}.${trRow.prompt_version}.${trRow.updated_at}` : 'none';
     return {
-      etag: `"${row.id}.${row.rev}.${wantLang}"`,
+      etag: `"${row.id}.${row.rev}.${wantLang}.${trTag}"`,
       build: () => {
         const translation = trRow
-          ? `{"lang":${JSON.stringify(trRow.lang)},"engine":${JSON.stringify(trRow.engine)},"model":${JSON.stringify(trRow.model || '')},"items":${unz(trRow.items)}}`
+          ? `{"lang":${JSON.stringify(trRow.lang)},"engine":${JSON.stringify(trRow.engine)},"tier":${JSON.stringify(trRow.tier)},"promptVersion":${trRow.prompt_version},"model":${JSON.stringify(trRow.model || '')},"items":${unz(trRow.items)}}`
           : 'null';
         const audio = row.audio_bytes
           ? JSON.stringify({ bytes: row.audio_bytes, etag: row.audio_etag || '', secs: row.audio_secs, fp: !!row.has_fp })
@@ -424,6 +523,8 @@ export class Store {
         this.q.moveKeys.run(episodeId, other);
         this.q.moveVersions.run(episodeId, other);
         this.q.moveGuide.run(episodeId, other);
+        this.q.moveArticle.run(episodeId, other);
+        this.q.moveChapters.run(episodeId, other);
         this.q.deleteEpisode.run(other);
       }
     }
@@ -457,6 +558,44 @@ export class Store {
     return row ? { lang: row.lang, model: row.model, text: unz(row.text), createdAt: row.created_at } : null;
   }
 
+  // 精读长文: one per (episode, lang). The first one stays; the install that wrote it may replace it.
+  uploadArticle(p) {
+    const now = Date.now();
+    const installHash = this.hashInstall(p.client.install);
+    return this.tx(() => {
+      const { episodeId } = this.resolveEpisode(p.keys, { title: p.title, show: p.show, duration: 0 }, now);
+      const have = this.q.articleOf.get(episodeId, p.lang);
+      if (have && have.install_hash !== installHash) return { action: 'kept' };
+      this.q.putArticle.run(episodeId, installHash, p.lang, p.model, gzipSync(Buffer.from(p.text, 'utf8')), p.text.length, now, now);
+      return { action: have ? 'replaced' : 'stored' };
+    });
+  }
+
+  article(keys, lang = 'zh-CN') {
+    const k = [0, 1, 2, 3].map((i) => keys[i] ?? keys[0]);
+    const row = this.q.articleFor.get(...k, lang);
+    return row ? { lang: row.lang, model: row.model, text: unz(row.text), createdAt: row.created_at } : null;
+  }
+
+  // AI chapters: one per (episode, lang). First stored stays; author install may replace.
+  uploadChapters(p) {
+    const now = Date.now();
+    const installHash = this.hashInstall(p.client.install);
+    return this.tx(() => {
+      const { episodeId } = this.resolveEpisode(p.keys, { title: p.title, show: p.show, duration: 0 }, now);
+      const have = this.q.chaptersOf.get(episodeId, p.lang);
+      if (have && have.install_hash !== installHash) return { action: 'kept' };
+      this.q.putChapters.run(episodeId, installHash, p.lang, p.model, gz(Buffer.from(JSON.stringify(p.chapters), 'utf8')), p.chapters.length, now, now);
+      return { action: have ? 'replaced' : 'stored' };
+    });
+  }
+
+  chapters(keys, lang = 'zh-CN') {
+    const k = [0, 1, 2, 3].map((i) => keys[i] ?? keys[0]);
+    const row = this.q.chaptersFor.get(...k, lang);
+    return row ? { lang: row.lang, model: row.model, chapters: JSON.parse(unz(row.items)), createdAt: row.created_at } : null;
+  }
+
   upload(p) {
     const now = Date.now();
     const installHash = this.hashInstall(p.client.install);
@@ -474,6 +613,7 @@ export class Store {
       quality: qualityWeight(p.source, p.model),
       sketch,
       trEngine: tr ? tr.engine : null,
+      trTier: tr ? tr.tier : null,
       trRatio: tr ? tr.ratio : 0,
       votes: 0,
       reportWeight: 0,
@@ -488,11 +628,11 @@ export class Store {
     const insert = (episodeId) => {
       this.q.insertVersion.run(
         cand.id, episodeId, installHash, cand.source, cand.model, cand.language, cand.duration, cand.maxEnd,
-        cand.segCount, cand.quality, segBlob, sketchBlob, tr?.lang ?? null, tr?.engine ?? null, tr?.model ?? null,
+        cand.segCount, cand.quality, segBlob, sketchBlob, tr?.lang ?? null, tr?.engine ?? null, tr?.tier ?? null, tr?.model ?? null,
         cand.trRatio, trBlob, p.client.version, now, now, ...audioCols,
       );
       if (tr) {
-        this.q.upsertTranslation.run(cand.id, tr.lang, tr.engine, tr.model, cand.trRatio, trBlob, now);
+        this.q.upsertTranslation.run(cand.id, tr.lang, tr.tier, tr.engine, tr.model, tr.promptVersion, cand.trRatio, trBlob, now);
       }
     };
 
@@ -524,9 +664,9 @@ export class Store {
         // (its own, the new upload's, or its segments with the new translation) scores highest.
         const base = { ...dup, votes: this.q.countVotes.get(dup.id).n };
         const current = scoreOf(base, ref).score;
-        const asNew = scoreOf({ ...base, quality: cand.quality, maxEnd: cand.maxEnd, trRatio: cand.trRatio, trEngine: cand.trEngine }, ref).score;
+        const asNew = scoreOf({ ...base, quality: cand.quality, maxEnd: cand.maxEnd, trRatio: cand.trRatio, trEngine: cand.trEngine, trTier: cand.trTier }, ref).score;
         const withTr = tr && cand.segCount === dup.segCount
-          ? scoreOf({ ...base, trRatio: cand.trRatio, trEngine: cand.trEngine }, ref).score
+          ? scoreOf({ ...base, trRatio: cand.trRatio, trEngine: cand.trEngine, trTier: cand.trTier }, ref).score
           : -1;
         const EPS = 0.005;
         // Subtitles that carry their audio's fingerprint can be lined up with any cut of the episode, so they take
@@ -534,24 +674,30 @@ export class Store {
         const gainsFp = !!au?.fp && !dup.hasFp;
         if ((asNew > current + EPS || (gainsFp && asNew >= current - EPS)) && asNew >= withTr) {
           this.q.replaceContent.run(cand.source, cand.model, cand.language, cand.duration, cand.maxEnd, cand.segCount,
-            cand.quality, segBlob, sketchBlob, tr?.lang ?? null, tr?.engine ?? null, tr?.model ?? null, cand.trRatio,
+            cand.quality, segBlob, sketchBlob, tr?.lang ?? null, tr?.engine ?? null, tr?.tier ?? null, tr?.model ?? null, cand.trRatio,
             trBlob, now, ...audioCols, dup.id);
           this.q.deleteTranslations.run(dup.id);
           if (tr) {
-            this.q.upsertTranslation.run(dup.id, tr.lang, tr.engine, tr.model, cand.trRatio, trBlob, now);
+            this.q.upsertTranslation.run(dup.id, tr.lang, tr.tier, tr.engine, tr.model, tr.promptVersion, cand.trRatio, trBlob, now);
           }
           action = 'upgraded';
         } else if (tr && cand.segCount === dup.segCount) {
-          const curLangTr = this.q.getTranslation.get(dup.id, tr.lang);
-          const curLangScore = curLangTr ? curLangTr.ratio * engineWeight(curLangTr.engine) : -1;
-          const newLangScore = cand.trRatio * engineWeight(cand.trEngine);
-          if (!curLangTr || newLangScore > curLangScore + EPS) {
-            this.q.upsertTranslation.run(dup.id, tr.lang, tr.engine, tr.model, cand.trRatio, trBlob, now);
+          const curTier = this.q.getTranslationTier.get(dup.id, tr.lang, tr.tier);
+          const shouldUpsert = !curTier
+            || tr.promptVersion > curTier.prompt_version
+            || (tr.promptVersion === curTier.prompt_version && cand.trRatio > curTier.ratio + EPS);
+          if (shouldUpsert) {
+            this.q.upsertTranslation.run(dup.id, tr.lang, tr.tier, tr.engine, tr.model, tr.promptVersion, cand.trRatio, trBlob, now);
             const allTr = this.q.listTranslations.all(dup.id);
-            const primary = allTr.find((x) => x.lang === 'zh-CN')
-              || allTr.sort((a, b) => (b.ratio * engineWeight(b.engine)) - (a.ratio * engineWeight(a.engine)))[0];
+            allTr.sort((a, b) => (
+              ((b.lang === 'zh-CN' ? 1 : 0) - (a.lang === 'zh-CN' ? 1 : 0))
+              || (tierWeight(b.tier, b.engine) * b.ratio - tierWeight(a.tier, a.engine) * a.ratio)
+              || (b.prompt_version - a.prompt_version)
+              || (b.updated_at - a.updated_at)
+            ));
+            const primary = allTr[0];
             if (primary) {
-              this.q.replaceTranslation.run(primary.lang, primary.engine, primary.model, primary.ratio, primary.items, now, dup.id);
+              this.q.replaceTranslation.run(primary.lang, primary.engine, primary.tier, primary.model, primary.ratio, primary.items, now, dup.id);
             }
             action = 'upgraded';
           }

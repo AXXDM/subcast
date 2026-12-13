@@ -385,7 +385,44 @@ pub async fn hls_stream(video_id: &str) -> Option<(String, Option<f64>, Vec<(Str
     Some((hls_url, duration, headers))
 }
 
-/// Fast native InnerTube original audio stream URL for ASR transcription.
+/// Verifies that an audio URL serves full/open-range playback rather than YouTube's 1 MiB PO-token wall
+/// (which returns 206 for tiny prefix probes like `bytes=0-1`, but 403 for `HEAD`, full `GET`, or `Range: bytes=0-`).
+pub async fn audio_url_playable(url: &str, headers: &[(String, String)]) -> bool {
+    let apply = |mut req: reqwest::RequestBuilder| {
+        req = req.header("Accept-Encoding", "identity");
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("user-agent")
+                || k.eq_ignore_ascii_case("origin")
+                || k.eq_ignore_ascii_case("referer")
+            {
+                req = req.header(k.as_str(), v.as_str());
+            }
+        }
+        req
+    };
+    let is_media = |r: &reqwest::Response| {
+        let ct = r
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        !ct.starts_with("text/")
+    };
+    let wait = std::time::Duration::from_secs(6);
+    match tokio::time::timeout(wait, apply(net::client().head(url)).send()).await {
+        Ok(Ok(r)) if r.status().is_success() => return is_media(&r),
+        Ok(Ok(r)) if matches!(r.status().as_u16(), 405 | 501) => {}
+        _ => return false,
+    }
+    // Host rejected HEAD: probe open-ended Range GET and drop the response body immediately.
+    matches!(
+        tokio::time::timeout(wait, apply(net::client().get(url).header("Range", "bytes=0-")).send()).await,
+        Ok(Ok(r)) if r.status().is_success() && is_media(&r)
+    )
+}
+
+/// Fast native InnerTube original audio stream URL for playback and ASR transcription.
 pub async fn adaptive_audio(video_id: &str) -> Option<(String, Vec<(String, String)>)> {
     for (name, version, sdk) in clients() {
         let mut client = json!({ "clientName": name, "clientVersion": version, "hl": "en" });
@@ -415,7 +452,9 @@ pub async fn adaptive_audio(video_id: &str) -> Option<(String, Vec<(String, Stri
                 (is_orig, f["bitrate"].as_u64().unwrap_or(0) as i64)
             });
         if let Some(au) = af.and_then(|f| f["url"].as_str()) {
-            return Some((au.to_string(), headers));
+            if audio_url_playable(au, &headers).await {
+                return Some((au.to_string(), headers));
+            }
         }
     }
     None

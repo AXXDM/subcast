@@ -26,6 +26,7 @@ import { t, useLang } from "../lib/i18n";
 import { compare } from "./Learn";
 import { Seg } from "./ReadingSettings";
 import { Tooltip } from "./Tooltip";
+import { Popover } from "./Popover";
 import { rightSound } from "../lib/sfx";
 
 interface Piece { start: number; end: number; text: string }
@@ -431,18 +432,6 @@ function ShadowPauseControl({ value, onChange }: { value: number; onChange: (sec
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); setOpen(false); } };
-    document.addEventListener("pointerdown", away);
-    window.addEventListener("keydown", esc, true);
-    return () => {
-      document.removeEventListener("pointerdown", away);
-      window.removeEventListener("keydown", esc, true);
-    };
-  }, [open]);
-
   const normalized = normalizeShadowPauseSec(value);
   return (
     <div className="shadow-pause-wrap" ref={box}>
@@ -458,13 +447,20 @@ function ShadowPauseControl({ value, onChange }: { value: number; onChange: (sec
           <span className="num">{normalized > 0 ? `${normalized}s` : t("智能")}</span>
         </button>
       </Tooltip>
-      {open && (
-        <div className="shadow-pause-pop" role="dialog" aria-label={t("定时停顿时长")}>
-          <p className="shadow-pause-pop-title">{t("定时停顿时长")}</p>
-          <ShadowPausePicker value={normalized} onChange={onChange} compact />
-          <p className="muted small shadow-pause-pop-note">{t("智能按原句时长留出约 1.8 倍开口时间（最少 5 秒）；也可固定 2–60 秒。")}</p>
-        </div>
-      )}
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={box}
+        align="right"
+        side="bottom"
+        className="pop-card shadow-pause-pop"
+        role="dialog"
+        ariaLabel={t("定时停顿时长")}
+      >
+        <p className="shadow-pause-pop-title">{t("定时停顿时长")}</p>
+        <ShadowPausePicker value={normalized} onChange={onChange} compact />
+        <p className="muted small shadow-pause-pop-note">{t("智能按原句时长留出约 1.8 倍开口时间（最少 5 秒）；也可固定 2–60 秒。")}</p>
+      </Popover>
     </div>
   );
 }

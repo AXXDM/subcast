@@ -4,7 +4,7 @@ use crate::{db, feeds, import, llm, model::*, net, qiaomu, transcript, translate
 #[cfg(feature = "desktop")]
 use crate::{
     agents, align, asr, asr_context, clip, cloud, hlsproxy, local_tts, offline, shared, speech,
-    videoclip,
+    videoclip, wordalign,
 };
 use anyhow::{anyhow, Result};
 #[cfg(feature = "desktop")]
@@ -408,15 +408,15 @@ pub async fn add_subscription_with_fallback(
         }
     }
 
-    // L4 exact show title lookup fallback (10s lookup + 15s fetch)
+    // L4 exact show title lookup fallback (10s lookup + up to 3 alternatives, 15s fetch each)
     if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(Ok(Some(alt_url))) = tokio::time::timeout(
+        if let Ok(Ok(alts)) = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            feeds::find_show_by_exact_title(t),
+            feeds::find_show_alternatives_by_exact_title(t),
         )
         .await
         {
-            if alt_url.trim() != input.trim() {
+            for alt_url in alts.into_iter().filter(|u| u.trim() != input.trim()).take(3) {
                 if let Ok(Ok(fetched)) = tokio::time::timeout(
                     std::time::Duration::from_secs(15),
                     fetch_input(ctx, &alt_url),
@@ -1320,18 +1320,38 @@ pub async fn youtube_stream(
 }
 
 /// An audio-only address for a YouTube video, for listening without the picture (a video that won't play here,
-/// screen off, >2× speed) when the episode has no podcast audio. InnerTube's original-language m4a first
-/// (~0.5 s, a fraction of the video's bandwidth); else yt-dlp's progressive MP4, whose sound plays the same in
-/// an <audio>. Both go through the loopback proxy: googlevideo sends no CORS header, wants the client's
-/// User-Agent, and the web view may not have SubCast's proxy.
+/// screen off, >2× speed) when the episode has no podcast audio. Reuses a cached yt-dlp audio URL first, then
+/// tries InnerTube's original-language m4a (~0.5 s, verified against YouTube's PO-token 403 wall), and falls
+/// back to yt-dlp's m4a (or progressive MP4). Both go through the loopback proxy: googlevideo sends no CORS
+/// header, wants the client's User-Agent, and the web view may not have SubCast's proxy.
 #[cfg(feature = "desktop")]
-pub async fn youtube_audio_stream(ctx: &CoreCtx, video_id: &str) -> Result<String> {
+pub async fn youtube_audio_stream(ctx: &CoreCtx, video_id: &str, fresh: bool) -> Result<String> {
+    asr::streams::init(&ctx.data);
+    let cache_key = format!("{video_id}|audio");
+    if fresh {
+        asr::streams::forget(&cache_key);
+    } else if let Some(cached) = asr::streams::get(&cache_key) {
+        if youtube::audio_url_playable(&cached, &[]).await {
+            return hlsproxy::proxied(&cached).await;
+        }
+        asr::streams::forget(&cache_key);
+    }
     if let Some((url, headers)) = youtube::adaptive_audio(video_id).await {
         return hlsproxy::proxied_with_headers(&url, &headers).await;
     }
+    let lock = stream_lock(video_id);
+    let _one = lock.lock().await;
+    if !fresh {
+        if let Some(cached) = asr::streams::get(&cache_key) {
+            if youtube::audio_url_playable(&cached, &[]).await {
+                return hlsproxy::proxied(&cached).await;
+            }
+            asr::streams::forget(&cache_key);
+        }
+    }
     let url = asr::with_ytdlp(&ctx.data, |bin| {
         let v = video_id.to_string();
-        async move { asr::youtube_stream_url(&bin, &v, false, false).await }
+        async move { asr::youtube_audio_url(&bin, &v, fresh).await }
     })
     .await?;
     hlsproxy::proxied(&url).await
@@ -1556,6 +1576,12 @@ pub async fn take_shared(ctx: &CoreCtx, ep: &Episode, lang: Option<&str>) -> Opt
         let conn = ctx.db.lock();
         let _ = db::set_blob(&conn, &ep.id, "zh", &serde_json::to_string(&tr.items).unwrap_or_default());
         let _ = db::set_blob(&conn, &ep.id, "zh-engine", "shared");
+        if tr.tier.as_deref() == Some("refined") {
+            let _ = db::set_blob(&conn, &ep.id, "zh-tier", "refined");
+            let _ = db::set_blob(&conn, &ep.id, "zh-prompt-v", &tr.prompt_version.unwrap_or(1).to_string());
+        } else {
+            let _ = db::set_blob(&conn, &ep.id, "zh-tier", "");
+        }
     }
     Some(t)
 }
@@ -1816,7 +1842,10 @@ pub async fn align_audio(
     }
     let has_fp = aref.as_ref().is_some_and(|a| a.fp.is_some() || a.has_fp);
     let installed_model = pick_installed_asr_model(&ctx.data, model);
-    if !has_fp && !force && installed_model.is_none() {
+    // Without a fingerprint only local ASR probes can line the subtitles up. They cost CPU and bandwidth while
+    // the episode plays and push provisional maps that move the subtitles mid-play, for offsets that were a few
+    // tenths of a second in practice: run them only when asked (the "re-align" button, `subcast align --force`).
+    if !has_fp && !force {
         return none("unknown");
     }
     let job = format!("al:{episode_id}");
@@ -1852,8 +1881,8 @@ pub async fn align_audio(
             .or_else(|| transcript_opt.as_ref().and_then(|t| t.segments.last().map(|s| s.end)))
             .unwrap_or(0.0);
 
-        // P1: Try fast playhead-first HTTP Range alignment before downloading the full file when no fingerprint exists.
-        if !has_fp && local.is_none() && secs_est >= 12.0 {
+        // P1 (asked for only): playhead-first HTTP Range probes before downloading the full file when no fingerprint exists.
+        if force && !has_fp && local.is_none() && secs_est >= 12.0 {
             if let (Some(probe_model), Some(t)) = (installed_model.as_deref(), transcript_opt.as_ref()) {
                 if let Ok(Some((remote_bytes, pieces))) = run_staged_probes(ctx, episode_id, Ok(&url), secs_est, 0, playhead, probe_model, t, &cancel, sink).await {
                     if pieces.is_empty() {
@@ -1898,8 +1927,8 @@ pub async fn align_audio(
             }
         }
 
-        // P0: Automatic fallback from missing/failed fingerprint to local ASR probe when an installed model is ready.
-        if pieces.is_empty() {
+        // P0 (asked for only): fall back from a missing or failed fingerprint to local ASR probes.
+        if pieces.is_empty() && force {
             if let (Some(probe_model), Some(t)) = (installed_model.as_deref(), transcript_opt.as_ref()) {
                 if let Some((_, probe_pieces)) = run_staged_probes(ctx, episode_id, Err(&path), secs.max(30.0), bytes, playhead, probe_model, t, &cancel, sink).await? {
                     if !probe_pieces.is_empty() {
@@ -1907,7 +1936,7 @@ pub async fn align_audio(
                         method = Some("probe");
                     }
                 }
-            } else if force && !has_fp {
+            } else if !has_fp {
                 let _ = transcript_opt.ok_or_else(|| anyhow!("没有字幕"))?;
                 return Err(anyhow!("先在「语音识别」里下载一个本机模型，才能自动比对"));
             }
@@ -2085,13 +2114,13 @@ fn build_asr_context(ctx: &CoreCtx, ep: &Episode, language: &str) -> asr::AsrCon
     } else {
         asr_context::Meta::default()
     };
+    // Episode glossary first, then the show glossary (blob "show-ctx" under the show id, see src/lib/showGlossary.ts).
     let hotwords: Vec<String> = if use_notes {
-        db::get_blob(&ctx.db.lock(), &ep.id, "ctx")
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .map(|v| v["terms"].as_array().into_iter().flatten().filter_map(|t| t["src"].as_str().map(str::to_string)).collect())
-            .unwrap_or_default()
+        let conn = ctx.db.lock();
+        let episode_ctx = db::get_blob(&conn, &ep.id, "ctx").ok().flatten();
+        let show_ctx = db::get_blob(&conn, &ep.show_id, "show-ctx").ok().flatten();
+        let about = format!("{}\n{}\n{}", meta.title, meta.show, meta.description);
+        asr_context::hotwords(episode_ctx.as_deref(), show_ctx.as_deref(), &about)
     } else {
         vec![]
     };
@@ -2115,6 +2144,7 @@ fn build_asr_context(ctx: &CoreCtx, ep: &Episode, language: &str) -> asr::AsrCon
         },
         hotwords,
         vad_model: None,
+        aligner: aligner_for(ctx),
     }
 }
 
@@ -2136,6 +2166,8 @@ async fn run_asr_pipeline(
         return Err(anyhow!("请先下载识别模型"));
     }
     emit_asr(sink, &ep.id, "transcribe", 0.0, None, None);
+    // Fetches the aligner in the background for later runs when it is on and missing; this run goes without.
+    aligner_ensure(ctx);
     let asr_ctx = build_asr_context(ctx, ep, language);
 
     let out = if let Some(cfg) = cloud {
@@ -2547,7 +2579,15 @@ pub async fn transcribe_local_file(
 }
 
 #[cfg(feature = "desktop")]
-pub async fn share_translation(ctx: &CoreCtx, episode_id: &str, engine: &str, model: &str, lang: Option<&str>) -> Result<String> {
+pub async fn share_translation(
+    ctx: &CoreCtx,
+    episode_id: &str,
+    engine: &str,
+    model: &str,
+    lang: Option<&str>,
+    tier: Option<&str>,
+    prompt_version: Option<u32>,
+) -> Result<String> {
     let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, lang));
     let (ep, t, items, made_by, share_on, install) = {
         let conn = ctx.db.lock();
@@ -2579,7 +2619,7 @@ pub async fn share_translation(ctx: &CoreCtx, episode_id: &str, engine: &str, mo
         (s, _) if s.starts_with("shared:") => (s.trim_start_matches("shared:").to_string(), String::new()),
         _ => return Ok("skipped".into()),
     };
-    if !matches!(source.as_str(), "whisper" | "qwen3" | "cloud") || items.len() != t.segments.len() {
+    if !matches!(source.as_str(), "whisper" | "qwen3" | "cloud" | "polished") || items.len() != t.segments.len() {
         return Ok("skipped".into());
     }
     let filled = items.iter().filter(|i| i.as_ref().is_some_and(|s| !s.is_empty())).count();
@@ -2607,7 +2647,7 @@ pub async fn share_translation(ctx: &CoreCtx, episode_id: &str, engine: &str, mo
         translation: Some((tr_lang.to_string(), items)),
         audio: audio_ref(ctx, episode_id),
     };
-    shared::upload_with(&keys, meta, &t.segments, engine, model).await
+    shared::upload_with_tier(&keys, meta, &t.segments, engine, model, tier, prompt_version).await
 }
 
 #[cfg(feature = "desktop")]
@@ -2656,6 +2696,117 @@ pub async fn share_guide(ctx: &CoreCtx, episode_id: &str, text: &str, model: &st
     shared::upload_guide(&keys, &ep.title, ep.show_title.as_deref().unwrap_or(""), &guide_lang, model, text, install).await
 }
 
+#[cfg(feature = "desktop")]
+pub async fn shared_article(ctx: &CoreCtx, episode_id: &str, lang: Option<&str>) -> Result<Option<String>> {
+    let ui_lang = preferred_ui_lang(ctx, lang);
+    let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    let Some(text) = shared::lookup_article(&shared::keys(&ep), &ui_lang).await else { return Ok(None) };
+    if matches!(ui_lang.as_str(), "zh-CN" | "zh-TW") {
+        if let Some(actual) = shared::detect_zh_script(&text) {
+            if actual != ui_lang {
+                return Ok(None);
+            }
+        }
+    }
+    let conn = ctx.db.lock();
+    let _ = db::set_blob(&conn, episode_id, "article", &text);
+    let _ = db::set_blob(&conn, episode_id, "article-from", "shared");
+    let _ = db::set_blob(&conn, episode_id, "article-lang", &ui_lang);
+    Ok(Some(text))
+}
+
+#[cfg(feature = "desktop")]
+pub async fn share_article(ctx: &CoreCtx, episode_id: &str, text: &str, model: &str, lang: Option<&str>) -> Result<String> {
+    let ui_lang = preferred_ui_lang(ctx, lang);
+    let article_lang = if matches!(ui_lang.as_str(), "zh-CN" | "zh-TW") {
+        shared::detect_zh_script(text).unwrap_or(&ui_lang).to_string()
+    } else {
+        ui_lang
+    };
+    let (ep, on, install) = {
+        let conn = ctx.db.lock();
+        let ep = db::get_episode(&conn, episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+        let on = db::get_setting(&conn, "app")
+            .ok()
+            .flatten()
+            .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+            .and_then(|s| s["shareTranscripts"].as_bool())
+            .unwrap_or(true);
+        let _ = db::set_blob(&conn, episode_id, "article-from", "");
+        (ep, on, install_id(&conn))
+    };
+    let keys = shared::keys(&ep);
+    if !on || keys.is_empty() {
+        return Ok("skipped".into());
+    }
+    shared::upload_article(&keys, &ep.title, ep.show_title.as_deref().unwrap_or(""), &article_lang, model, text, install).await
+}
+
+#[cfg(feature = "desktop")]
+pub async fn shared_chapters(ctx: &CoreCtx, episode_id: &str, lang: Option<&str>) -> Result<Option<String>> {
+    let ui_lang = preferred_ui_lang(ctx, lang);
+    let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    let Some(chapters) = shared::lookup_chapters(&shared::keys(&ep), &ui_lang).await else {
+        return Ok(None);
+    };
+    if matches!(ui_lang.as_str(), "zh-CN" | "zh-TW") {
+        let joined = chapters.iter().map(|c| c.title.as_str()).collect::<Vec<_>>().join(" ");
+        if let Some(actual) = shared::detect_zh_script(&joined) {
+            if actual != ui_lang {
+                return Ok(None);
+            }
+        }
+    }
+    #[derive(serde::Serialize)]
+    struct StoredChapter<'a> {
+        start: f64,
+        title: &'a str,
+        source: &'static str,
+    }
+    let stored: Vec<StoredChapter<'_>> = chapters
+        .iter()
+        .map(|c| StoredChapter { start: c.start, title: &c.title, source: "ai" })
+        .collect();
+    let json = serde_json::to_string(&stored)?;
+    let conn = ctx.db.lock();
+    let _ = db::set_blob(&conn, episode_id, "ai-chapters", &json);
+    let _ = db::set_blob(&conn, episode_id, "chapters-from", "shared");
+    let _ = db::set_blob(&conn, episode_id, "chapters-lang", &ui_lang);
+    Ok(Some(json))
+}
+
+#[cfg(feature = "desktop")]
+pub async fn share_chapters(ctx: &CoreCtx, episode_id: &str, json: &str, model: &str, lang: Option<&str>) -> Result<String> {
+    let chapters: Vec<shared::SharedChapter> = serde_json::from_str(json)?;
+    if chapters.len() < 2 {
+        return Ok("skipped".into());
+    }
+    let ui_lang = preferred_ui_lang(ctx, lang);
+    let joined = chapters.iter().map(|c| c.title.as_str()).collect::<Vec<_>>().join(" ");
+    let chapters_lang = if matches!(ui_lang.as_str(), "zh-CN" | "zh-TW") {
+        shared::detect_zh_script(&joined).unwrap_or(&ui_lang).to_string()
+    } else {
+        ui_lang
+    };
+    let (ep, on, install) = {
+        let conn = ctx.db.lock();
+        let ep = db::get_episode(&conn, episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+        let on = db::get_setting(&conn, "app")
+            .ok()
+            .flatten()
+            .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+            .and_then(|s| s["shareTranscripts"].as_bool())
+            .unwrap_or(true);
+        let _ = db::set_blob(&conn, episode_id, "chapters-from", "");
+        (ep, on, install_id(&conn))
+    };
+    let keys = shared::keys(&ep);
+    if !on || keys.is_empty() {
+        return Ok("skipped".into());
+    }
+    shared::upload_chapters(&keys, &ep.title, ep.show_title.as_deref().unwrap_or(""), &chapters_lang, model, &chapters, install).await
+}
+
 pub fn install_id(conn: &Connection) -> String {
     if let Ok(Some(id)) = db::get_setting(conn, "install") {
         return id;
@@ -2678,7 +2829,53 @@ pub async fn download_model(ctx: &CoreCtx, id: &str, mirror_first: bool, sink: &
     })
     .await;
     ctx.done_with(&job, &cancel);
+    // A new Qwen3-ASR model brings the aligner along, in the background.
+    if r.is_ok() {
+        aligner_ensure(ctx);
+    }
     r
+}
+
+// ---- forced aligner (wordalign.rs) ---------------------------------------------------------------------
+
+/// The setting `asrAlign` (on unless turned off) and whether anything would use the aligner: a downloaded
+/// Qwen3-ASR model, or DeepSeek recognition. Read from the stored settings, defaults filled in here.
+#[cfg(feature = "desktop")]
+fn aligner_wanted(ctx: &CoreCtx) -> (bool, bool, bool) {
+    let s = get_settings(ctx).unwrap_or(Value::Null);
+    let enabled = s["asrAlign"].as_bool().unwrap_or(true);
+    let has_qwen3 = asr::resolve(&ctx.data, "qwen3-asr").is_some_and(|r| r.path.is_file());
+    let needed = has_qwen3 || s["asrEngine"].as_str() == Some("deepseek");
+    let mirror_first = s["mirrorFirst"].as_bool().unwrap_or(true);
+    (enabled, needed, mirror_first)
+}
+
+/// The aligner for a transcription: only when it is switched on and the model and CrispASR are both there.
+#[cfg(feature = "desktop")]
+pub fn aligner_for(ctx: &CoreCtx) -> Option<wordalign::Aligner> {
+    if !aligner_wanted(ctx).0 {
+        return None;
+    }
+    Some(wordalign::Aligner { model: wordalign::installed(&ctx.data)?, bin: asr::find_crispasr(&ctx.data)?, work: ctx.data.join("work") })
+}
+
+#[cfg(feature = "desktop")]
+pub fn aligner_status(ctx: &CoreCtx) -> wordalign::Status {
+    let (enabled, needed, _) = aligner_wanted(ctx);
+    wordalign::status(&ctx.data, enabled, needed)
+}
+
+/// Brings the download in line with the setting: starts it in the background when the aligner is on, would be
+/// used and is missing; stops it when switched off. Never asks; returns at once. Call it after settings change.
+#[cfg(feature = "desktop")]
+pub fn aligner_ensure(ctx: &CoreCtx) -> wordalign::Status {
+    let (enabled, needed, mirror_first) = aligner_wanted(ctx);
+    if !enabled {
+        wordalign::cancel_download();
+    } else if needed {
+        wordalign::start_download(ctx.data.clone(), mirror_first);
+    }
+    wordalign::status(&ctx.data, enabled, needed)
 }
 
 #[cfg(feature = "desktop")]
@@ -3671,5 +3868,27 @@ mod library_search_tests {
         assert!(hits.len() >= 2, "expected hits across shows: {}", hits.len());
         assert!(hits.iter().any(|h| h.episode.id == "e1"));
         assert!(hits.iter().any(|h| h.episode.id == "e2"));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn youtube_audio_stream_plays_through_loopback_proxy() {
+        let vid = std::env::var("YT_AUDIO_VIDEO").unwrap_or_else(|_| "fdZFcKp4fpA".into());
+        let data = dirs::data_dir().unwrap().join("ai.qiaomu.subcast");
+        let ctx = CoreCtx::open(Some(data)).unwrap();
+        let url = youtube_audio_stream(&ctx, &vid, false).await.unwrap();
+        println!("loopback url: {}", &url[..url.len().min(120)]);
+        assert!(url.starts_with("http://127.0.0.1:"));
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r0 = c.get(&url).header("Range", "bytes=0-1").send().await.unwrap();
+        println!("bytes=0-1 -> {} ct={:?} cr={:?}", r0.status(), r0.headers().get("content-type"), r0.headers().get("content-range"));
+        assert_eq!(r0.status().as_u16(), 206);
+        let r1 = c.get(&url).header("Range", "bytes=0-").send().await.unwrap();
+        println!("bytes=0- -> {} ct={:?} cl={:?} cr={:?}", r1.status(), r1.headers().get("content-type"), r1.headers().get("content-length"), r1.headers().get("content-range"));
+        assert_eq!(r1.status().as_u16(), 206);
+        let r2 = c.get(&url).header("Range", "bytes=20000000-20001023").send().await.unwrap();
+        println!("bytes=20M -> {} cl={:?} cr={:?}", r2.status(), r2.headers().get("content-length"), r2.headers().get("content-range"));
+        assert_eq!(r2.status().as_u16(), 206);
+        assert_eq!(r2.bytes().await.unwrap().len(), 1024);
     }
 }

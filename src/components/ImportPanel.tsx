@@ -436,7 +436,7 @@ export function ImportPanel({ onDone }: { onDone?: () => void }) {
     const key = item.input;
     setAltSearch((prev) => ({ ...prev, [key]: { loading: true } }));
     try {
-      const results = (await api.searchPodcasts(item.title)).slice(0, 3);
+      const results = (await api.searchPodcasts(item.title, /[\u4e00-\u9fff]/.test(item.title) ? "CN" : "US")).slice(0, 3);
       setAltSearch((prev) => ({ ...prev, [key]: { results } }));
     } catch (e) {
       setAltSearch((prev) => ({ ...prev, [key]: { error: errorText(e) } }));

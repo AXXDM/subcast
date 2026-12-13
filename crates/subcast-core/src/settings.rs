@@ -134,10 +134,14 @@ pub fn defaults_json() -> Value {
     m.insert("providers".into(), Value::Object(providers));
     m.insert("cloudAsr".into(), Value::Object(cloud_asr));
     m.insert("ttsServices".into(), Value::Object(tts_services));
-    let kvs: [(&str, Value); 42] = [
-        ("chatProvider", "deepseek".into()),
+    let kvs: &[(&str, Value)] = &[
+        ("defaultProvider", "deepseek".into()),
+        ("defaultModel", "".into()),
+        ("chatProvider", "".into()),
+        ("articleProvider", "".into()),
         ("guideProvider", "".into()),
-        ("translateProvider", "deepseek".into()),
+        ("chaptersProvider", "".into()),
+        ("translateProvider", "".into()),
         ("translateMode", "auto".into()),
         ("onboarded", false.into()),
         ("proxy", "".into()),
@@ -150,13 +154,17 @@ pub fn defaults_json() -> Value {
         ("subtitleMode", "bilingual".into()),
         ("playbackRate", 1.0.into()),
         ("asrEngine", "local".into()),
+        ("asrAlign", true.into()),
         ("ttsEngine", "system".into()),
         ("ttsRate", 1.0.into()),
         ("ttsVoice", "zh_female_vv_uranus_bigtts".into()),
         ("ttsResource", "seed-tts-2.0".into()),
         ("chatModel", "".into()),
+        ("articleModel", "".into()),
         ("guideModel", "".into()),
+        ("chaptersModel", "".into()),
         ("translateModel", "".into()),
+        ("aiConfigUpdatedAt", 0.into()),
         ("chatPrompt", "".into()),
         ("chatPromptOn", true.into()),
         ("quickPrompts", Value::Null),
@@ -179,10 +187,12 @@ pub fn defaults_json() -> Value {
         ("learnAsked", false.into()),
     ];
     for (k, v) in kvs {
-        m.insert(k.into(), v);
+        m.insert((*k).into(), v.clone());
     }
     m.insert("shareTranscripts".into(), true.into());
     m.insert("sync".into(), json!({
+        "cloudEnabled": false,
+        "cloudUrl": "",
         "icloudEnabled": false,
         "icloudDir": "",
         "webdavEnabled": false,
@@ -191,7 +201,9 @@ pub fn defaults_json() -> Value {
         "webdavUsername": "",
         "autoSync": true,
         "syncProgress": true,
-        "syncContent": true
+        "syncContent": true,
+        "syncAiConfig": true,
+        "syncApiKeys": false
     }));
     Value::Object(m)
 }
@@ -353,53 +365,84 @@ pub fn provider_ready(r: &ResolvedProvider) -> bool {
         && (!r.needs_key || llm::get_key(&r.provider.id).is_some_and(|k| !k.is_empty()))
 }
 
-pub fn resolve_chat_provider(ctx: &CoreCtx, id_override: Option<&str>, model_override: Option<&str>) -> Result<ResolvedProvider> {
-    let s = load_effective(ctx)?;
+fn resolve_task_provider(
+    s: &Value,
+    task_provider_key: &str,
+    task_model_key: &str,
+    id_override: Option<&str>,
+    model_override: Option<&str>,
+) -> Option<ResolvedProvider> {
+    let explicit_def = s["defaultProvider"].as_str().filter(|x| !x.is_empty());
+    let def_p = explicit_def
+        .or_else(|| s["chatProvider"].as_str().filter(|x| !x.is_empty()))
+        .unwrap_or("deepseek");
+    let def_m = if explicit_def.is_some() {
+        s["defaultModel"].as_str().filter(|x| !x.is_empty())
+    } else {
+        s["defaultModel"]
+            .as_str()
+            .filter(|x| !x.is_empty())
+            .or_else(|| s["chatModel"].as_str().filter(|x| !x.is_empty()))
+    };
+    let task_p = if task_provider_key.is_empty() {
+        None
+    } else {
+        s[task_provider_key].as_str().filter(|x| !x.is_empty())
+    };
     let id = id_override
         .filter(|x| !x.is_empty())
-        .or_else(|| s["chatProvider"].as_str())
-        .unwrap_or("deepseek");
-    let chat_model = if id_override.is_none() {
-        model_override.filter(|x| !x.is_empty()).or_else(|| s["chatModel"].as_str().filter(|x| !x.is_empty()))
+        .or(task_p)
+        .unwrap_or(def_p);
+    let model = if id_override.is_none() {
+        model_override
+            .filter(|x| !x.is_empty())
+            .or_else(|| {
+                if task_model_key.is_empty() {
+                    None
+                } else {
+                    s[task_model_key].as_str().filter(|x| !x.is_empty())
+                }
+            })
+            .or_else(|| if task_p.is_none() { def_m } else { None })
     } else {
         model_override
     };
-    resolve_id_from_settings(&s, id, chat_model)
+    resolve_id_from_settings(s, id, model)
+}
+
+pub fn resolve_default_provider(ctx: &CoreCtx, id_override: Option<&str>, model_override: Option<&str>) -> Result<ResolvedProvider> {
+    let s = load_effective(ctx)?;
+    resolve_task_provider(&s, "", "", id_override, model_override)
+        .ok_or_else(|| anyhow!("请先在设置里连接 AI 模型"))
+}
+
+pub fn resolve_chat_provider(ctx: &CoreCtx, id_override: Option<&str>, model_override: Option<&str>) -> Result<ResolvedProvider> {
+    let s = load_effective(ctx)?;
+    resolve_task_provider(&s, "chatProvider", "chatModel", id_override, model_override)
+        .ok_or_else(|| anyhow!("请先在设置里连接 AI 模型"))
+}
+
+pub fn resolve_article_provider(ctx: &CoreCtx, id_override: Option<&str>, model_override: Option<&str>) -> Result<ResolvedProvider> {
+    let s = load_effective(ctx)?;
+    resolve_task_provider(&s, "articleProvider", "articleModel", id_override, model_override)
         .ok_or_else(|| anyhow!("请先在设置里连接 AI 模型"))
 }
 
 pub fn resolve_guide_provider(ctx: &CoreCtx, id_override: Option<&str>, model_override: Option<&str>) -> Result<ResolvedProvider> {
     let s = load_effective(ctx)?;
-    let guide_p = s["guideProvider"].as_str().filter(|x| !x.is_empty());
-    let id = id_override
-        .filter(|x| !x.is_empty())
-        .or(guide_p)
-        .or_else(|| s["chatProvider"].as_str())
-        .unwrap_or("deepseek");
-    let guide_model = if id_override.is_none() {
-        model_override
-            .filter(|x| !x.is_empty())
-            .or_else(|| s["guideModel"].as_str().filter(|x| !x.is_empty()))
-            .or_else(|| if guide_p.is_none() { s["chatModel"].as_str().filter(|x| !x.is_empty()) } else { None })
-    } else {
-        model_override
-    };
-    resolve_id_from_settings(&s, id, guide_model)
+    resolve_task_provider(&s, "guideProvider", "guideModel", id_override, model_override)
+        .ok_or_else(|| anyhow!("请先在设置里连接 AI 模型"))
+}
+
+pub fn resolve_chapters_provider(ctx: &CoreCtx, id_override: Option<&str>, model_override: Option<&str>) -> Result<ResolvedProvider> {
+    let s = load_effective(ctx)?;
+    resolve_task_provider(&s, "chaptersProvider", "chaptersModel", id_override, model_override)
         .ok_or_else(|| anyhow!("请先在设置里连接 AI 模型"))
 }
 
 pub fn resolve_translate_provider(ctx: &CoreCtx, id_override: Option<&str>, model_override: Option<&str>) -> Option<ResolvedProvider> {
     let s = load_effective(ctx).ok()?;
-    let id = id_override
-        .filter(|x| !x.is_empty())
-        .or_else(|| s["translateProvider"].as_str())
-        .unwrap_or("deepseek");
-    let tr_model = if id_override.is_none() {
-        model_override.filter(|x| !x.is_empty()).or_else(|| s["translateModel"].as_str().filter(|x| !x.is_empty()))
-    } else {
-        model_override
-    };
-    resolve_id_from_settings(&s, id, tr_model)
+    resolve_task_provider(&s, "translateProvider", "translateModel", id_override, model_override)
 }
 
 #[cfg(feature = "desktop")]

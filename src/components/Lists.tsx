@@ -19,6 +19,7 @@ import { SkeletonFeed } from "./Skeleton";
 import { EmptyState, FlatLineArt, HeadphonesArt, NightNote, TrayArt } from "./Illustrations";
 import { MonthFilter, useMonthFilter } from "./MonthFilter";
 import { addNextInQueue, addToQueue, clearQueue, playAll, useLibrary } from "../lib/library";
+import { Popover } from "./Popover";
 import { Tooltip } from "./Tooltip";
 import { recommend, type Recommendation } from "../lib/recommend";
 import { isInProgress, isWatched, markShowAllWatched, markWatched, useEpisodeWatch, useWatched } from "../lib/watched";
@@ -641,15 +642,6 @@ function ShowPlaybackPopover({ showId }: { showId: string }) {
   const curRate = showRates?.[showId];
   const curSkip = showSkips?.[showId] ?? {};
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); setOpen(false); } };
-    document.addEventListener("pointerdown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => { document.removeEventListener("pointerdown", onDown); document.removeEventListener("keydown", onKey); };
-  }, [open]);
-
   const setRate = (val: string) => {
     const next = { ...(showRates ?? {}) };
     if (!val) delete next[showId];
@@ -672,9 +664,18 @@ function ShowPlaybackPopover({ showId }: { showId: string }) {
       <button type="button" className={`btn ghost sm ${active ? "on" : ""}`} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         <SlidersHorizontal size={13} /> {t("播放偏好")}
       </button>
-      {open && (
-        <div className="pop-card show-prefs-pop" role="dialog" aria-label={t("单节目播放偏好")}>
-          <p className="pop-title">{t("单节目播放偏好")}</p>
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={box}
+        align="left"
+        side="bottom"
+        gap={6}
+        className="pop-card show-prefs-pop"
+        role="dialog"
+        ariaLabel={t("单节目播放偏好")}
+      >
+        <p className="pop-title">{t("单节目播放偏好")}</p>
           <div className="sp-block">
             <span className="sp-label">{t("专属倍速")}</span>
             <div className="sp-pills">
@@ -706,8 +707,7 @@ function ShowPlaybackPopover({ showId }: { showId: string }) {
               ))}
             </div>
           </div>
-        </div>
-      )}
+      </Popover>
     </div>
   );
 }
@@ -728,14 +728,6 @@ export function ShowView({ id }: { id: string }) {
   const [showOrig, setShowOrig] = useState(false);
   const [menu, setMenu] = useState(false);
   const menuBox = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!menu) return;
-    const away = (e: PointerEvent) => { if (!menuBox.current?.contains(e.target as Node)) setMenu(false); };
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); setMenu(false); } };
-    document.addEventListener("pointerdown", away);
-    window.addEventListener("keydown", esc, true);
-    return () => { document.removeEventListener("pointerdown", away); window.removeEventListener("keydown", esc, true); };
-  }, [menu]);
   const [renaming, setRenaming] = useState(false);
   const [aliasDraft, setAliasDraft] = useState("");
   const names = useShowName(show?.title ?? "", id);
@@ -901,13 +893,20 @@ export function ShowView({ id }: { id: string }) {
             <ShowPlaybackPopover showId={id} />
             <div className="menu-wrap" ref={menuBox}>
               <button className="btn ghost sm" onClick={() => setMenu(!menu)} aria-haspopup="menu" aria-expanded={menu}><MoreHorizontal size={14} /> {t("更多")}</button>
-              {menu && (
-                <div className="menu" role="menu">
-                  <button role="menuitem" onClick={startRename}><Pencil size={14} /> {t("重命名…")}</button>
-                  <button role="menuitem" disabled={unwatchedCount === 0} onClick={markAll}><CheckCircle2 size={14} /> {t("全部标为已看")}</button>
-                  <button role="menuitem" className="danger" onClick={remove}>{t("取消订阅")}</button>
-                </div>
-              )}
+              <Popover
+                open={menu}
+                onClose={() => setMenu(false)}
+                anchorRef={menuBox}
+                align="left"
+                side="bottom"
+                gap={6}
+                className="menu"
+                role="menu"
+              >
+                <button role="menuitem" onClick={startRename}><Pencil size={14} /> {t("重命名…")}</button>
+                <button role="menuitem" disabled={unwatchedCount === 0} onClick={markAll}><CheckCircle2 size={14} /> {t("全部标为已看")}</button>
+                <button role="menuitem" className="danger" onClick={remove}>{t("取消订阅")}</button>
+              </Popover>
             </div>
             {ytPromo && links.youtube && <AlsoOn feedUrl={show.feedUrl} />}
           </div>

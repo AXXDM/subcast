@@ -4,7 +4,7 @@
 //!     app-level `favorites`/`notes`, and `contentIndex` (per-episode content hashes).
 //!   - `episodes/<episode_id>.json`: incremental per-episode AI & reading blobs (summary, deep-read,
 //!     article, chat, chat-archive, highlights, notes-zh), fetched/uploaded only when hashes differ.
-use crate::{db, llm, net, ops, settings, CoreCtx, Show};
+use crate::{ai_sync, db, llm, net, ops, settings, CoreCtx, Show};
 use anyhow::{anyhow, Result};
 use once_cell::sync::Lazy;
 use reqwest::Method;
@@ -54,6 +54,12 @@ pub struct SyncConfig {
     pub sync_progress: bool,
     #[serde(default = "default_true")]
     pub sync_content: bool,
+    /// AI settings (providers, task models, prompts) travel in `ai-config.json` (ai_sync.rs).
+    #[serde(default = "default_true")]
+    pub sync_ai_config: bool,
+    /// API keys travel too, on every transport: encrypted on Cloud Sync, plain text in the iCloud / WebDAV file.
+    #[serde(default)]
+    pub sync_api_keys: bool,
 }
 
 fn default_webdav_path() -> String {
@@ -1346,6 +1352,169 @@ impl SyncStorage<'_> {
     }
 }
 
+impl SyncStorage<'_> {
+    async fn read_ai_config(&self) -> Result<Option<ai_sync::AiConfig>> {
+        let raw = match self {
+            SyncStorage::Cloud { base_url, keys } => {
+                let url = format!("{base_url}/api/v1/sync/{}/episodes/{}", keys.space_id, ai_sync::CLOUD_SLOT);
+                match cloud_get_bytes(&url, &keys.auth_token).await? {
+                    Some(wire) => Some(decrypt_cloud_blob(&keys.enc_key, &cloud_episode_aad(&keys.space_id, ai_sync::CLOUD_SLOT), &wire)?),
+                    None => None,
+                }
+            }
+            SyncStorage::ICloud { dir } => read_icloud_file(dir, ai_sync::FILE_NAME).await?,
+            SyncStorage::WebDav { base_dir_url, user, pass, .. } => {
+                webdav_get_text(&format!("{base_dir_url}/{}", ai_sync::FILE_NAME), user, pass).await?
+            }
+        };
+        let Some(text) = raw else { return Ok(None) };
+        serde_json::from_str::<ai_sync::AiConfig>(&text).map(Some).map_err(|_| anyhow!("同步文件格式无效"))
+    }
+
+    async fn write_ai_config(&mut self, cfg: &ai_sync::AiConfig) -> Result<()> {
+        match self {
+            SyncStorage::Cloud { base_url, keys } => {
+                let wire = encrypt_cloud_blob(&keys.enc_key, &cloud_episode_aad(&keys.space_id, ai_sync::CLOUD_SLOT), &serde_json::to_vec(cfg)?)?;
+                let url = format!("{base_url}/api/v1/sync/{}/episodes/{}", keys.space_id, ai_sync::CLOUD_SLOT);
+                cloud_put_bytes(&url, &keys.auth_token, wire).await
+            }
+            SyncStorage::ICloud { dir } => write_icloud_file(dir, ai_sync::FILE_NAME, &serde_json::to_vec_pretty(cfg)?),
+            SyncStorage::WebDav { root_dirs, base_dir_url, user, pass, .. } => {
+                webdav_ensure_dirs(root_dirs, user, pass).await?;
+                let file_url = format!("{base_dir_url}/{}", ai_sync::FILE_NAME);
+                let tmp_url = format!("{file_url}.tmp");
+                webdav_put_atomic(&file_url, &tmp_url, user, pass, serde_json::to_vec_pretty(cfg)?).await
+            }
+        }
+    }
+}
+
+// ---- AI config: this device's side of ai_sync.rs ------------------------------------------------------
+
+/// When each API key was last set or cleared (`_sync/api-key-ts`), for per-key last-writer-wins.
+fn read_api_key_timestamps(ctx: &CoreCtx) -> BTreeMap<String, i64> {
+    db::get_blob(&ctx.db.lock(), "_sync", "api-key-ts").ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn write_api_key_timestamps(ctx: &CoreCtx, map: &BTreeMap<String, i64>) {
+    if let Ok(json) = serde_json::to_string(map) {
+        let _ = db::set_blob(&ctx.db.lock(), "_sync", "api-key-ts", &json);
+    }
+}
+
+/// Records that an API key was set or cleared now (the `set_api_key` command calls it).
+pub fn record_api_key_timestamp(ctx: &CoreCtx, account: &str) {
+    let account = account.trim();
+    if !ai_sync::is_synced_key_account(account) {
+        return;
+    }
+    let mut map = read_api_key_timestamps(ctx);
+    map.insert(account.to_string(), crate::now_ms());
+    write_api_key_timestamps(ctx, &map);
+}
+
+/// Keychain accounts worth syncing here: providers that need a key and run anywhere, cloud ASR and TTS.
+fn key_accounts(eff: &serde_json::Value, ts: &BTreeMap<String, i64>) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = ts.keys().cloned().collect();
+    for p in settings::PROVIDER_PRESETS.iter().filter(|p| p.needs_key && p.protocol != "cli" && p.group != "local") {
+        out.insert(p.id.to_string());
+    }
+    let ids = |section: &str| eff[section].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>()).unwrap_or_default();
+    for (id, def) in ids("providers") {
+        if def["needsKey"].as_bool() != Some(false) && !ai_sync::is_local_only_provider(&id, Some(&def)) {
+            out.insert(id);
+        }
+    }
+    for (prefix, section) in [("asr", "cloudAsr"), ("tts", "ttsServices")] {
+        for (id, def) in ids(section) {
+            if def["needsKey"].as_bool() != Some(false) && !ai_sync::is_local_only_provider(&id, Some(&def)) {
+                out.insert(format!("{prefix}.{id}"));
+            }
+        }
+    }
+    out.retain(|a| ai_sync::is_synced_key_account(a) && !ai_sync::is_local_only_provider(a, None));
+    out
+}
+
+fn build_local_ai_config(ctx: &CoreCtx, eff: &serde_json::Value, with_keys: bool) -> ai_sync::AiConfig {
+    let stamped = eff["aiConfigUpdatedAt"].as_i64().unwrap_or(0);
+    // Never edited (no stamp): only settings that differ from the defaults say anything, at the oldest time, so a
+    // fresh install neither uploads its defaults nor wins over another device.
+    let shared = ai_sync::shared_settings(eff);
+    let defaults = ai_sync::shared_settings(&settings::defaults_json());
+    let shared = if stamped > 0 || shared != defaults { shared } else { BTreeMap::new() };
+    let mut keys = BTreeMap::new();
+    if with_keys {
+        let ts = read_api_key_timestamps(ctx);
+        for acc in key_accounts(eff, &ts) {
+            let at = ts.get(&acc).copied().unwrap_or(0);
+            match llm::get_key(&acc).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+                Some(v) => {
+                    keys.insert(acc, ai_sync::SecretEntry { value: Some(v), updated_at: at.max(1), deleted_at: None });
+                }
+                // Cleared here after it was set: a tombstone, so other devices drop it too.
+                None if at > 0 => {
+                    keys.insert(acc, ai_sync::SecretEntry { value: None, updated_at: at, deleted_at: Some(at) });
+                }
+                None => {}
+            }
+        }
+    }
+    ai_sync::AiConfig {
+        version: ai_sync::VERSION,
+        updated_at: crate::now_ms(),
+        device_id: ops::install_id(&ctx.db.lock()),
+        settings_updated_at: if stamped > 0 { stamped } else if shared.is_empty() { 0 } else { 1 },
+        settings: shared,
+        keys,
+    }
+}
+
+/// One AI-config round on a transport. `with_keys`: this device sends and takes API keys (`syncApiKeys`).
+/// Returns (settings or keys changed here, uploaded).
+async fn sync_ai_config(ctx: &CoreCtx, storage: &mut SyncStorage<'_>, eff: &serde_json::Value, with_keys: bool) -> Result<(bool, bool)> {
+    let local = build_local_ai_config(ctx, eff, with_keys);
+    let remote = storage.read_ai_config().await?;
+    let merged = ai_sync::merge(&local, remote.as_ref(), crate::now_ms());
+    let mut changed = false;
+
+    if merged.settings_updated_at > local.settings_updated_at || (local.settings.is_empty() && !merged.settings.is_empty()) {
+        let mut stored = ops::get_settings(ctx)?;
+        if stored.is_null() {
+            stored = serde_json::json!({});
+        }
+        if let Some(obj) = stored.as_object_mut() {
+            changed = ai_sync::apply_settings(obj, &merged.settings, ai_sync::SHARED_KEYS);
+            obj.insert("aiConfigUpdatedAt".into(), merged.settings_updated_at.into());
+            ops::set_settings(ctx, &stored)?;
+        }
+    }
+
+    if with_keys {
+        let mut ts = read_api_key_timestamps(ctx);
+        for (acc, entry) in &merged.keys {
+            if local.keys.get(acc) == Some(entry) || ai_sync::is_local_only_provider(acc, None) {
+                continue;
+            }
+            let value = if entry.is_deleted() { "" } else { entry.value.as_deref().unwrap_or("") };
+            if llm::set_key(acc, value).is_ok() {
+                ts.insert(acc.clone(), entry.updated_at.max(entry.deleted_at.unwrap_or(0)));
+                changed = true;
+            }
+        }
+        write_api_key_timestamps(ctx, &ts);
+    }
+
+    let upload = match remote.as_ref() {
+        Some(r) => !ai_sync::same_content(r, &merged),
+        None => !merged.settings.is_empty() || !merged.keys.is_empty(),
+    };
+    if upload {
+        storage.write_ai_config(&merged).await?;
+    }
+    Ok((changed, upload))
+}
+
 // ---- Local state & orchestrator ---------------------------------------------------------------------
 
 fn read_config(ctx: &CoreCtx) -> Result<(SyncConfig, serde_json::Value)> {
@@ -1874,6 +2043,11 @@ async fn run_backend_with_cloud_override(
                 if needs_write {
                     write_cloud_snapshot(&base_url, &keys, &merged).await?;
                 }
+                let (ai_changed, ai_uploaded) = if cfg.sync_ai_config {
+                    sync_ai_config(ctx, &mut SyncStorage::Cloud { base_url: &base_url, keys: &keys }, eff, cfg.sync_api_keys).await?
+                } else {
+                    (false, false)
+                };
                 Ok((
                     BackendSyncSummary {
                         backend: "cloud".into(),
@@ -1882,10 +2056,10 @@ async fn run_backend_with_cloud_override(
                         removed_shows: removed,
                         updated_episodes: eps,
                         updated_content,
-                        uploaded: needs_write,
+                        uploaded: needs_write || ai_uploaded,
                         error: None,
                     },
-                    settings_changed,
+                    settings_changed || ai_changed,
                     app_blobs_changed || updated_content > 0,
                 ))
             }
@@ -1931,6 +2105,11 @@ async fn run_backend_with_cloud_override(
                 if needs_write {
                     write_icloud_snapshot(&dir, &merged)?;
                 }
+                let (ai_changed, ai_uploaded) = if cfg.sync_ai_config {
+                    sync_ai_config(ctx, &mut SyncStorage::ICloud { dir: &dir }, eff, cfg.sync_api_keys).await?
+                } else {
+                    (false, false)
+                };
                 Ok((
                     BackendSyncSummary {
                         backend: "icloud".into(),
@@ -1939,10 +2118,10 @@ async fn run_backend_with_cloud_override(
                         removed_shows: removed,
                         updated_episodes: eps,
                         updated_content,
-                        uploaded: needs_write,
+                        uploaded: needs_write || ai_uploaded,
                         error: None,
                     },
-                    settings_changed,
+                    settings_changed || ai_changed,
                     app_blobs_changed || updated_content > 0,
                 ))
             }
@@ -1988,6 +2167,12 @@ async fn run_backend_with_cloud_override(
                 if needs_write {
                     write_webdav_snapshot(&cfg.webdav_url, &cfg.webdav_path, &user, &pass, &merged).await?;
                 }
+                let (ai_changed, ai_uploaded) = if cfg.sync_ai_config {
+                    let mut storage = SyncStorage::WebDav { root_dirs: &root_dirs, base_dir_url: &base_dir_url, user: &user, pass: &pass, episodes_dir_ready: false };
+                    sync_ai_config(ctx, &mut storage, eff, cfg.sync_api_keys).await?
+                } else {
+                    (false, false)
+                };
                 Ok((
                     BackendSyncSummary {
                         backend: "webdav".into(),
@@ -1996,10 +2181,10 @@ async fn run_backend_with_cloud_override(
                         removed_shows: removed,
                         updated_episodes: eps,
                         updated_content,
-                        uploaded: needs_write,
+                        uploaded: needs_write || ai_uploaded,
                         error: None,
                     },
-                    settings_changed,
+                    settings_changed || ai_changed,
                     app_blobs_changed || updated_content > 0,
                 ))
             }
@@ -2426,6 +2611,50 @@ mod tests {
         write_webdav_snapshot(&base_url, "/SubCast", "alice", "secret", &snap2).await.unwrap();
         let loaded2 = read_webdav_snapshot(&base_url, "/SubCast", "alice", "secret").await.unwrap().unwrap();
         assert!(snapshots_content_equal(&snap2, &loaded2));
+    }
+
+    #[tokio::test]
+    async fn ai_config_travels_without_local_providers() {
+        let base = std::env::temp_dir().join(format!("subcast-ai-sync-test-{}", uuid::Uuid::new_v4()));
+        let sync_dir = base.join("icloud");
+        std::fs::create_dir_all(&sync_dir).unwrap();
+        let sync = serde_json::json!({ "icloudEnabled": true, "icloudDir": sync_dir.to_string_lossy(), "syncAiConfig": true });
+
+        let a = CoreCtx::open(Some(base.join("a"))).unwrap();
+        ops::set_settings(&a, &serde_json::json!({
+            "sync": sync,
+            "aiConfigUpdatedAt": 2000,
+            "chatProvider": "agent:claude",
+            "translateProvider": "relay",
+            "providers": {
+                "agent:claude": { "protocol": "cli" },
+                "relay": { "protocol": "openai", "baseUrl": "https://relay.example.com/v1", "model": "m1" },
+                "ollama": { "protocol": "openai", "baseUrl": "http://localhost:11434/v1" }
+            }
+        })).unwrap();
+        let report = sync_run(&a, Some("icloud")).await.unwrap();
+        assert!(report.results[0].error.is_none(), "{:?}", report.results[0].error);
+        let raw = std::fs::read_to_string(sync_dir.join(ai_sync::FILE_NAME)).unwrap();
+        let file: ai_sync::AiConfig = serde_json::from_str(&raw).unwrap();
+        assert!(file.keys.is_empty(), "key sync is off on this device");
+        assert!(!raw.contains("agent:claude") && !raw.contains("localhost"));
+        assert_eq!(file.settings["translateProvider"], "relay");
+
+        let b = CoreCtx::open(Some(base.join("b"))).unwrap();
+        ops::set_settings(&b, &serde_json::json!({
+            "sync": sync,
+            "aiConfigUpdatedAt": 1000,
+            "chatProvider": "anthropic",
+            "translateProvider": "deepseek"
+        })).unwrap();
+        let report = sync_run(&b, Some("icloud")).await.unwrap();
+        assert!(report.results[0].error.is_none(), "{:?}", report.results[0].error);
+        let got = ops::get_settings(&b).unwrap();
+        assert_eq!(got["translateProvider"], "relay");
+        assert_eq!(got["providers"]["relay"]["model"], "m1");
+        assert_eq!(got["chatProvider"], "anthropic", "the newer copy left chat out: this device keeps its own");
+        assert_eq!(got["aiConfigUpdatedAt"], 2000);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

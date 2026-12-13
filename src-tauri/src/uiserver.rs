@@ -4,9 +4,10 @@
 //! `tauri://`. If a listener thread stops unexpectedly or the initial page load fails to report ready
 //! (e.g. sleep/wake or firewall hiccup), this module rebinds the socket and reloads the window.
 
+use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
@@ -21,6 +22,26 @@ static ADDRS: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
 static SERVERS: Mutex<Vec<Arc<tiny_http::Server>>> = Mutex::new(Vec::new());
 static GEN: AtomicU64 = AtomicU64::new(0);
 static APP: OnceLock<(AppHandle, ota::Active)> = OnceLock::new();
+static PRINT_PAGES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Stages one-shot HTML for PDF rendering and returns its `(token, localhost URL)` when the UI server is active.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn stage_print_html(html: String) -> Option<(String, tauri::Url)> {
+    let port = PORT.load(Ordering::SeqCst);
+    if port == 0 {
+        return None;
+    }
+    let token = uuid::Uuid::new_v4().to_string();
+    PRINT_PAGES.lock().unwrap().insert(token.clone(), html);
+    let url = format!("http://localhost:{port}/__pdf/{token}").parse().ok()?;
+    Some((token, url))
+}
+
+/// Drops a staged print HTML entry if it was never fetched (e.g. on timeout or navigation failure).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn drop_print_html(token: &str) {
+    PRINT_PAGES.lock().unwrap().remove(token);
+}
 
 fn candidates(range_start: u16, count: u16, preferred: u16) -> impl Iterator<Item = u16> {
     std::iter::once(preferred).chain((range_start..range_start + count).filter(move |p| *p != preferred))
@@ -115,6 +136,25 @@ fn ensure() -> bool {
         std::thread::spawn(move || {
             for req in server.incoming_requests() {
                 let path = req.url().split(['?', '#']).next().unwrap_or("/").to_string();
+                if let Some(token) = path.strip_prefix("/__pdf/") {
+                    let html = PRINT_PAGES.lock().unwrap().remove(token);
+                    let Some(html) = html else {
+                        let _ = req.respond(tiny_http::Response::empty(404));
+                        continue;
+                    };
+                    let mut resp = tiny_http::Response::from_data(html.into_bytes());
+                    for (k, v) in [
+                        ("Content-Type", "text/html; charset=utf-8"),
+                        ("Cache-Control", "no-store"),
+                        ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'"),
+                    ] {
+                        if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+                            resp.add_header(h);
+                        }
+                    }
+                    let _ = req.respond(resp);
+                    continue;
+                }
                 if path == "/__yt-login" {
                     let mut resp = tiny_http::Response::from_data(crate::ytlogin::SPLASH_HTML.as_bytes().to_vec());
                     for (k, v) in [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-store")] {

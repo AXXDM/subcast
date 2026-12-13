@@ -558,7 +558,7 @@ export async function runHighlights(
 ): Promise<HighlightBundle | null> {
   if (useHighlights.getState().loading[ep.id]) return null;
   const settings = useStore.getState().settings;
-  const provider = providerFor(settings, "chat");
+  const provider = providerFor(settings, "default");
   const prevBundle = useHighlights.getState().bundles[ep.id] ?? null;
   useHighlights.setState((s) => ({
     bundles: { ...s.bundles, [ep.id]: null },
@@ -572,7 +572,7 @@ export async function runHighlights(
   const modelLabel = `${provider?.name ?? ""} · ${provider?.model ?? ""}`;
   try {
     if (!segments.length) throw new Error(t("需要先有字幕才能提取高光"));
-    const ready = await llmReady("chat");
+    const ready = await llmReady("default");
     if (!ready || !provider?.model) {
       const err = Object.assign(new Error(t("请先在设置里连接 AI 模型")), { setup: true });
       throw err;
@@ -679,8 +679,8 @@ export async function polishClipCopy(opts: {
 }): Promise<PolishedClipCopy> {
   const { ep, segments, zh, startIdx, endIdx, signal } = opts;
   const ranges = opts.ranges?.length ? opts.ranges : [{ startIdx, endIdx }];
-  const ready = await llmReady("chat");
-  const provider = providerFor(useStore.getState().settings, "chat");
+  const ready = await llmReady("default");
+  const provider = providerFor(useStore.getState().settings, "default");
   if (!ready || !provider?.model) {
     throw Object.assign(new Error(t("请先在设置里连接 AI 模型")), { setup: true });
   }

@@ -68,6 +68,8 @@ export interface Episode {
   duration?: number;
   audioUrl?: string;
   videoId?: string;
+  /** Original YouTube video ID kept while playing its temporary audio-only stream (for silent expiry renewal). */
+  sourceVideoId?: string;
   link?: string;
   cover?: string;
   notes?: string;
@@ -106,6 +108,8 @@ export interface WordTiming { s: number; e: number; w: string }
 export interface Segment { start: number; end: number; text: string; words?: WordTiming[]; /** Who speaks, when the source says so. */ speaker?: string }
 export interface Transcript { episodeId: string; source: string; language: string; segments: Segment[] }
 export interface SearchResult { title: string; author: string; cover?: string; feedUrl: string; genre?: string; episodes?: number; /** "youtube" for a YouTube channel; absent for an Apple Podcasts show. */ source?: "youtube" }
+/** The forced aligner's download state (wordalign.rs); `enabled` is the setting `asrAlign`. */
+export interface AlignerStatus { enabled: boolean; state: "ready" | "downloading" | "failed" | "missing" | "unneeded"; received: number; total?: number | null; error?: string | null; sizeMb: number }
 export interface ModelInfo { id: string; name: string; sizeMb: number; note: string; installed: boolean; /** Another app's copy, used in place (no download). */ from?: string | null }
 export interface Provider { id: string; name: string; protocol: "openai" | "anthropic" | "cli"; baseUrl: string; model: string; needsKey: boolean; keyUrl?: string; models?: string[]; group?: "relay" | "provider" | "local" | "cli" }
 export interface CloudAsr { id: string; name: string; note: string; protocol: "doubao" | "openai" | "deepseek"; baseUrl: string; model: string; models: string[]; keyUrl?: string; needsKey: boolean; chunkSecs?: number }
@@ -213,9 +217,18 @@ export const api = {
   /** A 导读 someone shared (saved as this episode's own when found). */
   sharedGuide: (episodeId: string, lang = uiLang()) => invoke<string | null>("shared_guide", { episodeId, lang }),
   shareGuide: (episodeId: string, text: string, model: string, lang = uiLang()) => invoke<string>("share_guide", { episodeId, text, model, lang }),
+  /** An AI 精读长文 someone shared (saved as this episode's own when found). */
+  sharedArticle: (episodeId: string, lang = uiLang()) => invoke<string | null>("shared_article", { episodeId, lang }),
+  shareArticle: (episodeId: string, text: string, model: string, lang = uiLang()) => invoke<string>("share_article", { episodeId, text, model, lang }),
+  /** AI chapters someone shared for this episode (saved as `ai-chapters` when found). */
+  sharedChapters: (episodeId: string, lang = uiLang()) => invoke<string | null>("shared_chapters", { episodeId, lang }),
+  shareChapters: (episodeId: string, json: string, model: string, lang = uiLang()) => invoke<string>("share_chapters", { episodeId, json, model, lang }),
   asrElsewhere: () => invoke<{ app: string; format: string }[]>("asr_elsewhere"),
   rescanModels: () => invoke<void>("rescan_models"),
   downloadModel: (id: string, mirrorFirst: boolean) => invoke<void>("download_model", { id, mirrorFirst }),
+  alignerStatus: () => invoke<AlignerStatus>("aligner_status"),
+  /** Starts or stops the background aligner download to match the setting. */
+  alignerEnsure: () => invoke<AlignerStatus>("aligner_ensure"),
   deleteModel: (id: string) => invoke<void>("delete_model", { id }),
   getBlob: (episodeId: string, kind: string) => invoke<string | null>("get_blob", { episodeId, kind }),
   setBlob: async (episodeId: string, kind: string, data: string) => {
@@ -234,6 +247,7 @@ export const api = {
   saveText: (path: string, text: string) => invoke<void>("save_text", { path, text }),
   /** Writes a Markdown note into the chosen library folder; returns the path it saved to. */
   saveToLibrary: (folder: string, name: string, markdown: string) => invoke<string>("save_to_library", { folder, name, markdown }),
+  exportPdf: (path: string, title: string, html: string) => invoke<void>("export_pdf", { path, title, html }),
   /** Writes an Anki package; resolves to how many notes carry their sentence audio. */
   exportAnki: (path: string, deck: string, model: string, notes: AnkiNote[]) => invoke<number>("export_anki", { path, deck, model, notes }),
   cachedShow: (input: string) => invoke<{ show: Show; episodes: Episode[]; fetchedAt: number } | null>("cached_show", { input }),
@@ -244,13 +258,18 @@ export const api = {
   ttsSynthesize: (req: TtsRequest) => invoke<TtsResult>("tts_synthesize", { req }),
   ttsSystemVoices: () => invoke<SystemVoice[]>("tts_system_voices"),
   clearTtsCache: () => invoke<void>("clear_tts_cache"),
+  /** AI 配音: one sentence re-voiced in Chinese, the original sentence as voice reference (dub.rs). */
+  dubLine: (req: { episodeId: string; start: number; end: number; prompt: string; model?: string }) => invoke<TtsResult>("dub_line", { req }),
+  dubTest: (model?: string) => invoke<TtsResult>("dub_test", { model }),
+  clearDubCache: () => invoke<void>("clear_dub_cache"),
   localTtsStatus: () => invoke<LocalTtsStatus>("local_tts_status"),
   localTtsInstall: (id: string, mirrorFirst: boolean) => invoke<void>("local_tts_install", { id, mirrorFirst }),
   localTtsDelete: (id: string) => invoke<void>("local_tts_delete", { id }),
   networkCheck: () => invoke<{ checks: NetCheck[]; webviewProxy: string }>("network_check"),
   youtubeStream: (videoId: string, mode: "native-hls" | "proxy-hls" | "mp4", fresh = false) => invoke<{ url: string; kind: "hls" | "mp4"; duration?: number | null; expiresAt?: number | null }>("youtube_stream", { videoId, mode, fresh }),
   uiReady: () => invoke<{ shell: string; build: number | null }>("ui_ready"),
-  shareTranslation: (episodeId: string, engine: string, model: string, lang = uiLang()) => invoke<string>("share_translation", { episodeId, engine, model, lang }),
+  shareTranslation: (episodeId: string, engine: string, model: string, lang = uiLang(), tier?: string, promptVersion?: number) =>
+    invoke<string>("share_translation", { episodeId, engine, model, lang, tier, promptVersion }),
   exportOpml: () => invoke<string>("export_opml"),
   uiCheck: () => invoke<string>("ui_check"),
   refreshConfig: () => invoke<void>("refresh_config"),
@@ -293,7 +312,7 @@ export const api = {
   /** Loopback HTTP address for a cached video: WKWebView plays it with sound, unlike asset://. */
   localMediaUrl: (path: string) => invoke<string>("local_media_url", { path }),
   /** Audio-only loopback address for a YouTube video with no podcast audio. */
-  youtubeAudioStream: (videoId: string) => invoke<string>("youtube_audio_stream", { videoId }),
+  youtubeAudioStream: (videoId: string, fresh = false) => invoke<string>("youtube_audio_stream", { videoId, fresh }),
   /** Shares YouTube captions an LLM polished (source "polished"); "" when sharing is off. */
   sharePolished: (episodeId: string, model: string) => invoke<string>("share_polished", { episodeId, model }),
   /** The whole audio cache, or one episode's cached audio. */

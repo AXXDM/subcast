@@ -106,7 +106,7 @@ export async function alignCurrent(force = false) {
     st.set({ align: { id: ep.id, status: "working", map: e.payload.map, path: cur?.path ?? null, localBytes: e.payload.map.playBytes || cur?.localBytes || 0 } });
   }).catch(() => null);
   try {
-    // Subtitles without audio fingerprints use sparse playhead-first local ASR probes + VAD refinement silently when ready.
+    // Without an audio fingerprint, local ASR probes run only when `force` asks for them (ops.rs align_audio).
     const r = await api.alignAudio(ep.id, force, s.settings.asrModel, s.rawTime ?? s.time ?? 0);
     if (useStore.getState().current?.id !== ep.id) return;
     useStore.getState().set({ align: { id: ep.id, ...r } });

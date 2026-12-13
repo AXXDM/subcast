@@ -4,6 +4,7 @@ import { generateAiChapters } from "./ai";
 import { api, type Episode, type Provider, type Segment } from "./api";
 import { resolveEpisodeAiContext } from "./episodeContext";
 import { notesText, parseClock } from "./format";
+import { lang as uiLang } from "./i18n";
 import { scheduleAutoSync } from "./sync";
 
 export interface Chapter {
@@ -18,6 +19,9 @@ interface ChaptersStore {
 }
 
 export const useChapters = create<ChaptersStore>(() => ({ byEpisode: {}, busy: {} }));
+
+const sharedChecked = new Set<string>();
+const localGenEpoch = new Map<string, number>();
 
 const TS_LINE_RE = /^\s*(?:\[(\d{1,2}:\d{2}(?::\d{2})?)\]|\((\d{1,2}:\d{2}(?::\d{2})?)\)|(\d{1,2}:\d{2}(?::\d{2})?))\s*[-–—·:\s]*(.+)$/;
 
@@ -42,7 +46,7 @@ export function parseChaptersFromNotes(htmlOrText?: string, durationSec?: number
   return raw.length >= 2 ? raw : [];
 }
 
-/** Loads chapters for an episode: AI-saved chapters take priority only if notes lacked chapters, or user generated AI chapters explicitly. */
+/** Loads chapters: local AI chapters > shared community chapters > shownotes timestamps. */
 export async function loadEpisodeChapters(ep: Episode): Promise<Chapter[]> {
   const fromNotes = parseChaptersFromNotes(ep.notes, ep.duration);
   try {
@@ -56,13 +60,31 @@ export async function loadEpisodeChapters(ep: Episode): Promise<Chapter[]> {
       }
     }
   } catch {
-    // Ignore corrupt chapter cache and use shownotes chapters.
+    // Ignore corrupt chapter cache and use shownotes / shared chapters.
   }
   useChapters.setState((s) => ({ byEpisode: { ...s.byEpisode, [ep.id]: fromNotes } }));
+
+  const checkKey = `${ep.id}|${uiLang()}`;
+  if (!sharedChecked.has(checkKey)) {
+    sharedChecked.add(checkKey);
+    const epochBefore = localGenEpoch.get(ep.id) ?? 0;
+    void api.sharedChapters(ep.id).then((sharedRaw) => {
+      if (!sharedRaw || (localGenEpoch.get(ep.id) ?? 0) !== epochBefore) return;
+      try {
+        const parsed = JSON.parse(sharedRaw) as Chapter[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const tagged = parsed.map((c) => ({ ...c, source: "ai" as const }));
+          useChapters.setState((s) => ({ byEpisode: { ...s.byEpisode, [ep.id]: tagged } }));
+        }
+      } catch {
+        // Ignore malformed payload.
+      }
+    }).catch(() => {});
+  }
   return fromNotes;
 }
 
-/** Generates chapters via LLM from the episode's transcript / context and saves to SQLite. */
+/** Generates chapters via LLM from the episode's transcript / context, saves to SQLite, and shares anonymously. */
 export async function generateAndSaveChapters(opts: {
   ep: Episode;
   provider: Provider;
@@ -70,6 +92,7 @@ export async function generateAndSaveChapters(opts: {
   translation?: (string | null)[];
 }): Promise<Chapter[]> {
   const { ep, provider, segments, translation } = opts;
+  localGenEpoch.set(ep.id, (localGenEpoch.get(ep.id) ?? 0) + 1);
   useChapters.setState((s) => ({ busy: { ...s.busy, [ep.id]: true } }));
   try {
     const ctx = await resolveEpisodeAiContext(ep, segments, translation);
@@ -82,9 +105,11 @@ export async function generateAndSaveChapters(opts: {
       duration: ep.duration,
     });
     const tagged = list.map((c) => ({ ...c, source: "ai" as const }));
-    await api.setBlob(ep.id, "ai-chapters", JSON.stringify(tagged));
+    const json = JSON.stringify(tagged);
+    await api.setBlob(ep.id, "ai-chapters", json);
     scheduleAutoSync();
     useChapters.setState((s) => ({ byEpisode: { ...s.byEpisode, [ep.id]: tagged } }));
+    void api.shareChapters(ep.id, json, provider.model).catch(() => {});
     return tagged;
   } finally {
     useChapters.setState((s) => ({ busy: { ...s.busy, [ep.id]: false } }));

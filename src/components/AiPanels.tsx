@@ -1,40 +1,56 @@
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, ChevronDown, Loader2, RefreshCw, Settings2, Square, SquarePen } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, ArrowUp, Check, ChevronDown, Copy, Loader2, Settings2, Square, SquarePen } from "lucide-react";
 import { api, errorText, rawErrorText, type ChatMessage, type Episode } from "../lib/api";
-import { askEpisode, summaryPrompt, transcriptForModel, writeArticle } from "../lib/ai";
+import { clock, date, duration } from "../lib/format";
+import { askEpisode, summaryPrompt, transcriptForModel, withShowNotes, writeArticle } from "../lib/ai";
 import { resolveEpisodeAiContext, type EpisodeAiContext } from "../lib/episodeContext";
+import { saveMarkdownFile } from "../lib/exportMd";
+import { markdownToPrintHtml, savePdfDocument } from "../lib/exportPdf";
+import { episodePlatformLinks } from "../lib/sourceLinks";
 import { recordFeatureUsed } from "../lib/launchTips";
 import { t, tk, useLang } from "../lib/i18n";
-import { quickPrompts } from "../lib/settings";
+import { quickPrompts, type AiTask } from "../lib/settings";
 import { ChatPrefsDialog, ModelPicker, PromptMenu, promptIcon, shortModel } from "./ChatTools";
 import { llmReady, useJobs } from "../lib/jobs";
 import { warmAgent } from "../lib/agents";
-import { providerFor, seekSoon, useStore } from "../store";
+import { defaultProviderId, providerFor, seekSoon, useStore } from "../store";
 import { useClipTools } from "../lib/clipTools";
 import { Markdown } from "./Markdown";
-import { AnswerActions, CopyMenu, HistoryMenu, QuestionActions, type ArchivedChat } from "./ChatActions";
+import { ArticleMoreMenu } from "./ArticleActions";
+import { AnswerActions, CopyMenu, HistoryMenu, QuestionActions, exportChat, type ArchivedChat } from "./ChatActions";
 import { ReadAloud } from "./ReadAloud";
+import { ReadAlongControls, ReadAlongProgress, useReadAlongPage } from "./ReadAlong";
 import { ReadPrefsButton } from "./ReadPrefs";
+import { useReadAlong } from "../lib/readAlong";
+import { markElementSentences } from "../lib/sentences";
+import { Tooltip } from "./Tooltip";
+import { POSTER_FONTS, loadCss } from "../lib/poster";
 import { AskArt, NightNote, PageArt, PlugArt } from "./Illustrations";
 import { createManualClip, rangeFromClock } from "../lib/highlights";
 import { openVideoClipDialog } from "./VideoClipDialog";
 
 /** Whether a model is connected for the requested AI use; re-checked whenever settings change or the settings window closes. */
-export function useConnected(use: "chat" | "guide" = "chat") {
-  const { chatProvider, chatModel, guideProvider, guideModel, providers } = useStore(useShallow((s) => ({
+export function useConnected(use: AiTask = "chat") {
+  const { defaultProvider, defaultModel, chatProvider, chatModel, articleProvider, articleModel, guideProvider, guideModel, chaptersProvider, chaptersModel, providers } = useStore(useShallow((s) => ({
+    defaultProvider: s.settings.defaultProvider,
+    defaultModel: s.settings.defaultModel,
     chatProvider: s.settings.chatProvider,
     chatModel: s.settings.chatModel,
+    articleProvider: s.settings.articleProvider,
+    articleModel: s.settings.articleModel,
     guideProvider: s.settings.guideProvider,
     guideModel: s.settings.guideModel,
+    chaptersProvider: s.settings.chaptersProvider,
+    chaptersModel: s.settings.chaptersModel,
     providers: s.settings.providers,
   })));
   const open = useStore((s) => s.settingsOpen);
   const [ok, setOk] = useState<boolean | null>(null);
   useEffect(() => {
     if (!open) void llmReady(use).then(setOk);
-  }, [use, chatProvider, chatModel, guideProvider, guideModel, providers, open]);
+  }, [use, defaultProvider, defaultModel, chatProvider, chatModel, articleProvider, articleModel, guideProvider, guideModel, chaptersProvider, chaptersModel, providers, open]);
   return ok;
 }
 
@@ -42,8 +58,8 @@ export function ConnectCard({ what }: { what: string }) {
   const [later, setLater] = useState(false);
   const connect = () => {
     const s = useStore.getState();
-    void s.saveSettings({ chatProvider: s.settings.chatProvider || "deepseek" });
-    s.openSettings("model");
+    void s.saveSettings({ defaultProvider: defaultProviderId(s.settings) });
+    s.openSettings("ai");
   };
   if (later) {
     return (
@@ -66,22 +82,28 @@ export function ConnectCard({ what }: { what: string }) {
   );
 }
 
-function useReady(ep: Episode, use: "chat" | "guide" = "chat") {
+function useReady(ep: Episode, use: AiTask = "chat") {
   const transcript = useJobs((s) => s.transcripts[ep.id]);
   const translation = useJobs((s) => s.translations[ep.id]);
-  const { chatProvider, chatModel, guideProvider, guideModel, providers } = useStore(useShallow((s) => ({
+  const aiSettings = useStore(useShallow((s) => ({
+    defaultProvider: s.settings.defaultProvider,
+    defaultModel: s.settings.defaultModel,
     chatProvider: s.settings.chatProvider,
     chatModel: s.settings.chatModel,
+    articleProvider: s.settings.articleProvider,
+    articleModel: s.settings.articleModel,
     guideProvider: s.settings.guideProvider,
     guideModel: s.settings.guideModel,
+    chaptersProvider: s.settings.chaptersProvider,
+    chaptersModel: s.settings.chaptersModel,
+    translateProvider: s.settings.translateProvider,
+    translateModel: s.settings.translateModel,
     providers: s.settings.providers,
   })));
-  const provider = useMemo(() => {
-    const gid = use === "guide" ? (guideProvider || chatProvider) : chatProvider;
-    const p = providers[gid];
-    const m = use === "guide" ? (guideModel || (!guideProvider ? chatModel : "")) : chatModel;
-    return p && m ? { ...p, model: m } : p;
-  }, [use, providers, chatProvider, chatModel, guideProvider, guideModel]);
+  const provider = useMemo(
+    () => providerFor({ ...useStore.getState().settings, ...aiSettings }, use),
+    [use, aiSettings],
+  );
   const [fallbackCtx, setFallbackCtx] = useState<EpisodeAiContext | null>(null);
   useEffect(() => {
     let live = true;
@@ -90,11 +112,22 @@ function useReady(ep: Episode, use: "chat" | "guide" = "chat") {
     return () => { live = false; };
   }, [ep.id, ep.deep, ep.notes, transcript]);
 
+  // Show notes name the hosts and guests: the transcript has no speaker labels and often misspells names.
+  const useNotes = useStore((s) => s.settings.useShowNotes);
+  const [notes, setNotes] = useState("");
+  useEffect(() => {
+    let live = true;
+    setNotes("");
+    if (!useNotes) return;
+    void api.fullNotes(ep.id).catch(() => null).then((n) => { if (live) setNotes(n ?? ep.notes ?? ""); });
+    return () => { live = false; };
+  }, [ep.id, ep.notes, useNotes]);
+
   const hasContext = !!(transcript?.segments.length || (fallbackCtx?.contextBlock && fallbackCtx.contextBlock.length > 0));
   const isOfficial = !transcript?.segments.length && !!fallbackCtx?.isOfficial;
   const context = () =>
     transcript?.segments.length
-      ? transcriptForModel(transcript.segments, translation?.items)
+      ? withShowNotes(notes, transcriptForModel(transcript.segments, translation?.items))
       : (fallbackCtx?.contextBlock ?? "");
   // Errors that the settings window fixes carry `setup`, so the panel can offer a way there whatever the language.
   const setupError = (message: string) => Object.assign(new Error(message), { setup: true });
@@ -163,9 +196,22 @@ export function ChatPanel({ ep }: { ep: Episode }) {
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [archive, setArchive] = useState<ArchivedChat[]>([]);
   const [atBottom, setAtBottom] = useState(true);
+  const [copiedChat, setCopiedChat] = useState(false);
+  const copyChatTimer = useRef<number | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const end = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => () => { if (copyChatTimer.current != null) window.clearTimeout(copyChatTimer.current); }, []);
+  useEffect(() => { setCopiedChat(false); }, [ep.id]);
+  const copyChat = () => {
+    if (!messages.length) return;
+    void navigator.clipboard.writeText(exportChat(messages, ep)).then(() => {
+      setCopiedChat(true);
+      if (copyChatTimer.current != null) window.clearTimeout(copyChatTimer.current);
+      copyChatTimer.current = window.setTimeout(() => setCopiedChat(false), 1400);
+      useStore.getState().notify(t("已复制对话"));
+    }).catch(() => useStore.getState().notify(t("复制失败，请重试")));
+  };
   // The four the listener uses most (the first four by default) are shown; the rest open with "More".
   const [allPrompts, setAllPrompts] = useState(false);
   const prompts = useMemo(() => byUse(quickPrompts({ quickPrompts: savedPrompts }).filter((p) => p.enabled)), [savedPrompts]);
@@ -341,6 +387,13 @@ export function ChatPanel({ ep }: { ep: Episode }) {
           <ModelPicker disabled={connected === false} />
           <PromptMenu onPick={(b) => void send(b)} onManage={() => setPrefsOpen(true)} disabled={blocked || streaming != null} />
           <span className="spacer" />
+          {messages.length > 0 && streaming == null && (
+            <Tooltip label={copiedChat ? t("已复制") : t("复制当前对话")}>
+              <button type="button" className="icon-btn sm" aria-label={t("复制当前对话")} onClick={copyChat}>
+                {copiedChat ? <Check size={14} className="copy-check-svg" /> : <Copy size={14} />}
+              </button>
+            </Tooltip>
+          )}
           <HistoryMenu archive={archive} ep={ep} current={messages} onRestore={restore} onDelete={(id) => saveArchive(archive.filter((x) => x.id !== id))} />
           {messages.length > 0 && streaming == null && <button type="button" className="btn ghost sm new-chat" title={t("开始新对话，当前对话存进历史")} onClick={newChat}><SquarePen size={14} /> {t("新对话")}</button>}
           {streaming != null
@@ -458,6 +511,7 @@ export function SummaryPanel({ ep }: { ep: Episode }) {
     );
   }
   if (!text && checking) return <div className="panel-empty" role="status"><PageArt /><p className="muted"><Loader2 size={14} className="spin" /> {t("正在查找别人分享的导读…")}</p></div>;
+  const activeModelLabel = [provider ? t(provider.name) : "", provider?.model ? shortModel(provider.model) : ""].filter(Boolean).join(" · ");
   if (!text) {
     return (
       <div className="panel-empty">
@@ -465,31 +519,57 @@ export function SummaryPanel({ ep }: { ep: Episode }) {
         <p className="es-title">{t("一键中文导读")}</p>
         <p className="muted">{t("一句话总结、时间线、核心观点、原话和推荐片段，都带时间戳。")}</p>
         {error && <p className="error-text">{error}</p>}
-        {error && needsSetup && <button className="btn" onClick={() => useStore.getState().openSettings("model")}>{t("去设置")}</button>}
+        {error && needsSetup && <button className="btn" onClick={() => useStore.getState().openSettings("ai")}>{t("去设置")}</button>}
         <button className="btn primary" onClick={run} disabled={!hasContext || streaming != null}>{streaming != null ? t("正在生成…") : t("生成导读")}</button>
+        {activeModelLabel && (
+          <button type="button" className="link-btn small" onClick={() => useStore.getState().openSettings("ai")}>
+            {t("当前模型：{model} · 更换", { model: activeModelLabel })}
+          </button>
+        )}
         {!hasContext && <p className="muted small">{t("字幕准备好后可以生成。")}</p>}
       </div>
     );
   }
-  const fallbackModel = [provider ? t(provider.name) : "", provider?.model ? shortModel(provider.model) : ""].filter(Boolean).join(" · ");
-  const byLabel = job?.shared ? t("来自共享导读，没有花你的额度") : (job?.model || fallbackModel);
+  const byLabel = job?.shared ? t("来自共享导读，没有花你的额度") : (job?.model || activeModelLabel);
   const readGuideText = () => text.replace(/\[\d{1,2}:\d{2}(?::\d{2})?(?:\s*[-–~至]\s*\d{1,2}:\d{2}(?::\d{2})?)?\]/g, "").replace(/[#*`>]/g, "").trim();
+  const sourceUrl = ep.videoId ? `https://www.youtube.com/watch?v=${ep.videoId}` : (ep.link || episodePlatformLinks(ep)[0]?.url);
+  const exportGuidePdf = async () => {
+    const meta = [ep.showTitle ?? "", ep.published ? date(ep.published) : "", ep.duration ? duration(ep.duration) : "", t("AI 导读")].filter(Boolean);
+    await savePdfDocument({
+      defaultName: `${ep.title} - ${t("导读")}`,
+      title: ep.title,
+      meta,
+      sourceUrl,
+      bodyHtml: markdownToPrintHtml(text),
+    });
+  };
+  const exportGuideMd = () => {
+    void saveMarkdownFile(`${ep.title} - ${t("导读")}`, `# ${ep.title}\n\n${text}`).catch((e) => useStore.getState().notify(errorText(e)));
+  };
   return (
     <div className="summary">
+      <div className="summary-head">
+        {streaming != null ? (
+          <>
+            <span className="muted small summary-by live"><Loader2 size={12} className="spin" /> {t("正在生成…")}</span>
+            <button type="button" className="btn ghost sm" onClick={stop}><Square size={12} fill="currentColor" /> {t("停止")}</button>
+          </>
+        ) : (
+          <>
+            <span className="muted small summary-by">{byLabel}</span>
+            <ReadAloud text={readGuideText} title={t("朗读导读")} />
+            <CopyMenu text={text} ep={ep} />
+            <ArticleMoreMenu
+              onExportPdf={exportGuidePdf}
+              onExportMd={exportGuideMd}
+              onRewrite={run}
+              rewriteLabel={t("重写")}
+              rewriteHint={activeModelLabel || undefined}
+            />
+          </>
+        )}
+      </div>
       <Markdown text={text} onSeek={seek} onClip={clipRange} />
-      {streaming != null ? (
-        <div className="summary-foot">
-          <span className="muted small"><Loader2 size={12} className="spin" /> {t("正在生成…")}</span>
-          <button className="btn ghost sm" onClick={stop}><Square size={12} fill="currentColor" /> {t("停止")}</button>
-        </div>
-      ) : (
-        <div className="summary-foot">
-          <span className="muted small clamp1">{byLabel}</span>
-          <ReadAloud text={readGuideText} title={t("朗读导读")} />
-          <CopyMenu text={text} ep={ep} />
-          <button className="btn ghost sm" onClick={run}><RefreshCw size={13} /> {t("重新生成")}</button>
-        </div>
-      )}
       {error && (
         <div className="row-actions">
           <p className="error-text">{error}</p>
@@ -500,73 +580,249 @@ export function SummaryPanel({ ep }: { ep: Episode }) {
   );
 }
 
-interface ArticleJob { article?: string | null; streaming: string | null; error: string | null; needsSetup: boolean; model?: string }
+type ArticleStage = "shared" | "preparing" | "thinking" | "writing";
+interface ArticleJob {
+  article?: string | null;
+  streaming: string | null;
+  error: string | null;
+  needsSetup: boolean;
+  model?: string;
+  stage?: ArticleStage;
+  startedAt?: number;
+  inputChars?: number;
+}
 const useArticles = create<Record<string, ArticleJob>>(() => ({}));
 const articleAborts = new Map<string, AbortController>();
 const putArticle = (id: string, p: Partial<ArticleJob>) => useArticles.setState((s) => ({ [id]: { ...(s[id] ?? { streaming: null, error: null, needsSetup: false }), ...p } }));
 
+function useElapsedSec(active: boolean, startedAt?: number): number {
+  const [sec, setSec] = useState(() => (active && startedAt ? Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) : 0));
+  useEffect(() => {
+    if (!active || !startedAt) { setSec(0); return; }
+    const update = () => setSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    update();
+    const id = window.setInterval(update, 1000);
+    return () => window.clearInterval(id);
+  }, [active, startedAt]);
+  return sec;
+}
+
+function formatInputChars(n: number): string {
+  if (n <= 0) return "";
+  if (n >= 10000) return t("约 {n} 万字", { n: (n / 10000).toFixed(1) });
+  return t("约 {n} 字", { n: n.toLocaleString() });
+}
+
+function ArticleWaitCard({
+  stage,
+  modelLabel,
+  inputChars,
+  startedAt,
+  onStop,
+}: {
+  stage: ArticleStage;
+  modelLabel: string;
+  inputChars: number;
+  startedAt: number;
+  onStop: () => void;
+}) {
+  const elapsedSec = useElapsedSec(true, startedAt);
+  const inputLabel = formatInputChars(inputChars);
+  const headline = stage === "shared"
+    ? t("先翻翻社区书架，看看有没有现成精读…")
+    : stage === "preparing"
+      ? t("正在打包整期文稿，装订成编辑部案卷…")
+      : elapsedSec < 8
+        ? t("主编已接稿，正在通读整期内容…")
+        : elapsedSec < 18
+          ? t("正在划重点、拧干口水话，搭文章骨架…")
+          : elapsedSec < 32
+            ? t("正在打捞嘉宾金句，核对双语与时间戳…")
+            : t("长文正在深度推敲中，首字很快落纸…");
+
+  const activeStep = stage === "shared" || stage === "preparing"
+    ? 0
+    : elapsedSec < 6
+      ? 0
+      : elapsedSec < 15
+        ? 1
+        : elapsedSec < 26
+          ? 2
+          : 3;
+
+  const steps = [
+    inputLabel ? t("通读 {chars} 文稿，筛出真正有含金量的段落", { chars: inputLabel }) : t("通读整期文稿，筛出真正有含金量的段落"),
+    t("提炼核心论点与反直觉转折，理清叙事主线"),
+    t("精选高光原话，补齐中英对照与跳转时间戳"),
+    t("打磨标题与开篇钩子，准备逐段成稿"),
+  ];
+
+  const tip = elapsedSec >= 25
+    ? t("素材较长或模型正在深度思考，放心切回字幕继续听，写好随时来看。")
+    : t("可以先切去听节目或看字幕，后台写完会自动保存。");
+
+  return (
+    <div className="panel-empty guide-wait article-wait" role="status">
+      <PageArt writing />
+      <p className="es-title">{headline}</p>
+      <div className="aw-meta">
+        {modelLabel && <span className="aw-chip">{modelLabel}</span>}
+        {inputLabel && <span className="aw-chip">{t("读入 {chars}", { chars: inputLabel })}</span>}
+        <span className="aw-chip">{t("已用时 {time}", { time: clock(elapsedSec) })}</span>
+      </div>
+      <div className="aw-steps" aria-hidden>
+        {steps.map((label, idx) => {
+          const state = idx < activeStep ? "done" : idx === activeStep ? "active" : "pending";
+          return (
+            <div key={idx} className={`aw-step ${state}`}>
+              <span className="aw-step-mark">
+                {state === "done" ? <Check size={12} strokeWidth={2.5} /> : <span className="aw-dot" />}
+              </span>
+              <span>{label}</span>
+            </div>
+          );
+        })}
+      </div>
+      <p className="muted aw-tip">{tip}</p>
+      <button className="btn ghost sm" onClick={onStop}><Square size={12} fill="currentColor" /> {t("停止")}</button>
+    </div>
+  );
+}
+
+function ArticleLiveBadge({ chars, startedAt }: { chars: number; startedAt?: number }) {
+  const elapsedSec = useElapsedSec(true, startedAt);
+  return (
+    <span className="aw-live-badge" role="status">
+      <span className="aw-dot" aria-hidden />
+      <span>{t("正在落笔 · {n} 字 · {time}", { n: chars.toLocaleString(), time: clock(elapsedSec) })}</span>
+    </span>
+  );
+}
+
 /** Generates or displays an AI long-form deep-read article when the episode lacks a curated 乔木精读 article. */
 export function ArticlePanel({ ep }: { ep: Episode }) {
-  const { hasContext, isOfficial, provider, context, check } = useReady(ep, "guide");
-  const connected = useConnected("guide");
+  const { hasContext, isOfficial, provider, context, check } = useReady(ep, "article");
+  const connected = useConnected("article");
   const seek = useSeek(ep);
   const job = useArticles((s) => s[ep.id]);
   const article = job?.article ?? null;
   const streaming = job?.streaming ?? null;
   const error = job?.error ?? null;
   const needsSetup = !!job?.needsSetup;
+  const uiLang = useLang((s) => s.lang);
+  const owner = `article:${ep.id}`;
+  const articleRef = useRef<HTMLElement>(null);
+  const mdHostRef = useRef<HTMLDivElement>(null);
+  const [sentences, setSentences] = useState<string[]>([]);
+  const reading = useReadAlongPage(owner, articleRef);
+  const readingHere = useReadAlong((s) => s.owner === owner);
+  const text = streaming ?? article;
+  const mdKey = streaming != null ? `live:${ep.id}` : `done:${ep.id}:${uiLang}:${text ?? ""}`;
+
+  useEffect(() => {
+    for (const id of ["serif", "kai"] as const) {
+      const f = POSTER_FONTS.find((x) => x.id === id);
+      if (f?.css) void loadCss(f.css).catch(() => {});
+    }
+  }, []);
 
   useEffect(() => {
     if (useArticles.getState()[ep.id]?.streaming != null) return;
-    void api.getBlob(ep.id, "article").then((v) => {
+    void (async () => {
+      const [v, from, savedLang] = await Promise.all([
+        api.getBlob(ep.id, "article"),
+        api.getBlob(ep.id, "article-from"),
+        api.getBlob(ep.id, "article-lang"),
+      ]);
       if (useArticles.getState()[ep.id]?.streaming != null) return;
-      putArticle(ep.id, { article: v ?? null });
-    });
-  }, [ep.id]);
+      if (v && (from !== "shared" || !savedLang || savedLang === uiLang)) {
+        putArticle(ep.id, { article: v });
+        return;
+      }
+      putArticle(ep.id, { article: null });
+      const hit = await api.sharedArticle(ep.id, uiLang).catch(() => null);
+      if (useArticles.getState()[ep.id]?.streaming != null) return;
+      if (hit) putArticle(ep.id, { article: hit });
+    })();
+  }, [ep.id, uiLang]);
+
+  useLayoutEffect(() => {
+    if (streaming != null || !text || !mdHostRef.current) {
+      setSentences([]);
+      return;
+    }
+    setSentences(markElementSentences(mdHostRef.current));
+  }, [streaming, text, ep.id, uiLang]);
 
   const run = async () => {
     if (useArticles.getState()[ep.id]?.streaming != null) return;
-    putArticle(ep.id, { error: null, needsSetup: false });
+    const startedAt = Date.now();
+    const modelLabel = [provider ? t(provider.name) : "", provider?.model ? shortModel(provider.model) : ""].filter(Boolean).join(" · ");
+    putArticle(ep.id, {
+      error: null,
+      needsSetup: false,
+      streaming: "",
+      stage: !article ? "shared" : "preparing",
+      startedAt,
+      model: modelLabel,
+    });
     const ctl = new AbortController();
     articleAborts.set(ep.id, ctl);
     try {
+      if (!article) {
+        const hit = await api.sharedArticle(ep.id, uiLang).catch(() => null);
+        if (ctl.signal.aborted) return;
+        if (hit) {
+          putArticle(ep.id, { article: hit });
+          return;
+        }
+      }
+      putArticle(ep.id, { stage: "preparing" });
       await check();
-      const modelLabel = [provider ? t(provider.name) : "", provider?.model ? shortModel(provider.model) : ""].filter(Boolean).join(" · ");
-      putArticle(ep.id, { streaming: "" });
+      const ctxText = context();
+      const inputChars = Math.min(ctxText.length, 300_000);
+      putArticle(ep.id, { stage: "thinking", inputChars, model: modelLabel });
       const text = await writeArticle({
         provider: provider!,
         title: ep.title,
         show: ep.showTitle ?? "",
-        contextBlock: context(),
+        contextBlock: ctxText,
         isOfficial,
-        onDelta: (d) => putArticle(ep.id, { streaming: d }),
+        onDelta: (d) => putArticle(ep.id, { streaming: d, stage: d ? "writing" : "thinking" }),
         signal: ctl.signal,
       });
       const out = text.trim() ? text : (useArticles.getState()[ep.id]?.streaming ?? "");
       if (!out.trim()) throw new Error(t("模型没有返回内容，请重试或换一个模型"));
       putArticle(ep.id, { article: out, model: modelLabel });
       await api.setBlob(ep.id, "article", out);
+      void api.setBlob(ep.id, "article-from", "local");
+      void api.setBlob(ep.id, "article-lang", uiLang);
+      void api.shareArticle(ep.id, out, `${provider!.name} · ${provider!.model}`, uiLang).catch(() => {});
     } catch (e) {
       if (!ctl.signal.aborted) {
         putArticle(ep.id, { error: errorText(e), needsSetup: Boolean((e as { setup?: boolean })?.setup) || /设置|API Key/.test(rawErrorText(e)) });
       }
     } finally {
       articleAborts.delete(ep.id);
-      putArticle(ep.id, { streaming: null });
+      putArticle(ep.id, { streaming: null, stage: undefined, startedAt: undefined });
     }
   };
   const stop = () => articleAborts.get(ep.id)?.abort();
-  const text = streaming ?? article;
+  const activeModelLabel = [provider ? t(provider.name) : "", provider?.model ? shortModel(provider.model) : ""].filter(Boolean).join(" · ");
   const readClean = () => (text ?? "").replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]/g, "").replace(/[#*`>]/g, "").trim();
+  const chars = text ? readClean().replace(/\s+/g, "").length : 0;
+  const mins = Math.max(1, Math.round(chars / 420));
 
   if (!text && connected === false) return <div className="panel-empty"><ConnectCard what={tk("AI 精读长文")} /></div>;
   if (!text && streaming != null) {
     return (
-      <div className="panel-empty guide-wait" role="status">
-        <PageArt writing />
-        <p className="es-title">{t("正在撰写深度解读长文…")}</p>
-        <button className="btn ghost sm" onClick={stop}><Square size={12} fill="currentColor" /> {t("停止")}</button>
-      </div>
+      <ArticleWaitCard
+        stage={job?.stage ?? "thinking"}
+        modelLabel={job?.model || activeModelLabel}
+        inputChars={job?.inputChars ?? 0}
+        startedAt={job?.startedAt ?? Date.now()}
+        onStop={stop}
+      />
     );
   }
   if (!text) {
@@ -576,32 +832,92 @@ export function ArticlePanel({ ep }: { ep: Episode }) {
         <p className="es-title">{t("AI 深度解读长文")}</p>
         <p className="muted">{t("把整期对话改写成杂志级深度长文，适合沉浸阅读。")}</p>
         {error && <p className="error-text">{error}</p>}
-        {error && needsSetup && <button className="btn" onClick={() => useStore.getState().openSettings("model")}>{t("去设置")}</button>}
+        {error && needsSetup && <button className="btn" onClick={() => useStore.getState().openSettings("ai")}>{t("去设置")}</button>}
         <button className="btn primary" onClick={run} disabled={!hasContext}>{t("生成精读长文")}</button>
+        {activeModelLabel && (
+          <button type="button" className="link-btn small" onClick={() => useStore.getState().openSettings("ai")}>
+            {t("当前模型：{model} · 更换", { model: activeModelLabel })}
+          </button>
+        )}
         {!hasContext && <p className="muted small">{t("字幕或官方文稿准备好后可以生成。")}</p>}
       </div>
     );
   }
 
+  const firstLine = (text ?? "").split("\n")[0] ?? "";
+  const h1Title = /^#\s+/.test(firstLine) ? firstLine.replace(/^#\s+/, "").trim() : "";
+  const sourceUrl = ep.videoId ? `https://www.youtube.com/watch?v=${ep.videoId}` : (ep.link || episodePlatformLinks(ep)[0]?.url);
+  const exportArticlePdf = async () => {
+    if (!text) return;
+    const meta = [
+      ep.showTitle ?? "",
+      ep.published ? date(ep.published) : "",
+      chars > 0 ? t("约 {m} 分钟阅读", { m: mins }) : "",
+      chars > 0 ? t("{n} 字", { n: chars.toLocaleString() }) : "",
+    ].filter(Boolean);
+    await savePdfDocument({
+      defaultName: h1Title || `${ep.title} - ${t("精读")}`,
+      title: h1Title || ep.title,
+      meta,
+      sourceUrl,
+      bodyHtml: markdownToPrintHtml(text, { editorial: true, stripFirstH1: !!h1Title }),
+    });
+  };
+  const exportArticleMd = () => {
+    if (!text) return;
+    void saveMarkdownFile(h1Title || `${ep.title} - ${t("精读")}`, text).catch((e) => useStore.getState().notify(errorText(e)));
+  };
+
   return (
     <div className="deep-read">
-      <div className="deep-head">
-        <span className="deep-badge">{t("AI 精读")}</span>
-        <span className="spacer" />
-        <ReadPrefsButton />
-        {streaming == null && <ReadAloud text={readClean} title={t("朗读精读")} />}
-        {streaming == null && <CopyMenu text={text} ep={ep} />}
-        {streaming != null
-          ? <button className="btn ghost sm" onClick={stop}><Square size={12} fill="currentColor" /> {t("停止")}</button>
-          : <button className="btn ghost sm" onClick={run}><RefreshCw size={13} /> {t("重新生成")}</button>}
+      <div className={`deep-head ${readingHere ? "ra-on" : ""}`}>
+        {streaming != null ? (
+          <>
+            <ArticleLiveBadge chars={chars} startedAt={job?.startedAt} />
+            <span className="spacer" />
+            <ReadPrefsButton />
+            <button className="btn ghost sm" onClick={stop}><Square size={12} fill="currentColor" /> {t("停止")}</button>
+          </>
+        ) : (
+          <>
+            <ReadAlongControls owner={owner} sentences={sentences} />
+            <span className="spacer" />
+            <ReadPrefsButton />
+            {!readingHere && <CopyMenu text={text} ep={ep} />}
+            <ArticleMoreMenu
+              onExportPdf={exportArticlePdf}
+              onExportMd={exportArticleMd}
+              onRewrite={run}
+              rewriteLabel={t("重写")}
+              rewriteHint={activeModelLabel || undefined}
+            />
+            <ReadAlongProgress owner={owner} sentences={sentences} />
+          </>
+        )}
       </div>
-      <div className="deep-body read-surface">
-        <Markdown text={text} onSeek={seek} />
-      </div>
+      <article ref={articleRef} className="deep-body editorial read-surface" onClick={(e) => { reading.onClick(e); }}>
+        {chars > 0 && (
+          <div className="ed-masthead">
+            {ep.showTitle && <span>{ep.showTitle}</span>}
+            <span>{t("约 {m} 分钟阅读", { m: mins })}</span>
+            <span>{t("{n} 字", { n: chars.toLocaleString() })}</span>
+          </div>
+        )}
+        <div ref={mdHostRef} key={mdKey}>
+          <Markdown editorial text={text} onSeek={seek} />
+        </div>
+        {streaming != null && (
+          <div className="aw-live-foot" role="status">
+            <span className="aw-dot" aria-hidden />
+            <span>{t("正在继续撰写中，可边读边等，切走标签页也会在后台完成…")}</span>
+          </div>
+        )}
+      </article>
+      {reading.backToReading}
       {error && (
         <div className="row-actions">
           <p className="error-text">{error}</p>
-          {needsSetup && <button className="btn sm" onClick={() => useStore.getState().openSettings("model")}>{t("去设置")}</button>}
+          {needsSetup && <button className="btn sm" onClick={() => useStore.getState().openSettings("ai")}>{t("去设置")}</button>}
         </div>
       )}
     </div>

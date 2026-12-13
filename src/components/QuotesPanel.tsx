@@ -2,7 +2,7 @@
 // two-pass AI quote mining with live progress, and personal saved highlights.
 import { useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { Bookmark, BookmarkCheck, Copy, Image as ImageIcon, Loader2, MessageSquareText, Play, Plus, RefreshCw, Sparkles, Square, Trash2 } from "lucide-react";
+import { Bookmark, BookmarkCheck, Check, Copy, Image as ImageIcon, Loader2, MessageSquareText, Play, Plus, RefreshCw, Sparkles, Square, Trash2 } from "lucide-react";
 import { errorText, type Episode, type Segment } from "../lib/api";
 import { clock } from "../lib/format";
 import { t, tk } from "../lib/i18n";
@@ -35,9 +35,20 @@ export function QuotesPanel({
   const allNotes = useNotes((s) => s.items);
   const epNotes = allNotes.filter((n) => n.episodeId === ep.id);
   const [langView, setLangView] = useState<"both" | "zh" | "orig">("both");
+  const [copiedAll, setCopiedAll] = useState(false);
+  const [copiedNotes, setCopiedNotes] = useState(false);
+  const copiedAllTimer = useRef<number | null>(null);
+  const copiedNotesTimer = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
+  useEffect(() => () => {
+    if (copiedAllTimer.current != null) window.clearTimeout(copiedAllTimer.current);
+    if (copiedNotesTimer.current != null) window.clearTimeout(copiedNotesTimer.current);
+  }, []);
+
   useEffect(() => {
+    setCopiedAll(false);
+    setCopiedNotes(false);
     void loadEpisodeQuotes(ep.id);
     return () => abortRef.current?.abort();
   }, [ep.id]);
@@ -47,9 +58,9 @@ export function QuotesPanel({
   const hasBilingual = quotes.some((q) => q.orig && q.orig !== q.zh);
 
   const generate = async (more = false) => {
-    const provider = providerFor(settings, "chat");
+    const provider = providerFor(settings, "default");
     if (!provider?.model) {
-      openSettings("model");
+      openSettings("ai");
       return;
     }
     abortRef.current?.abort();
@@ -90,8 +101,43 @@ export function QuotesPanel({
 
   const copyQuote = async (zh: string, orig?: string, ts?: number) => {
     const parts = [zh, orig && orig !== zh ? orig : "", typeof ts === "number" ? `[${clock(ts)}]` : ""].filter(Boolean);
-    await navigator.clipboard.writeText(parts.join("\n"));
-    notify(t("已复制金句"));
+    try {
+      await navigator.clipboard.writeText(parts.join("\n"));
+      notify(t("已复制金句"));
+    } catch {
+      notify(t("复制失败，请重试"));
+    }
+  };
+
+  const copyAllQuotes = () => {
+    if (!quotes.length) return;
+    const blocks = quotes.map((q) => {
+      const showZh = langView !== "orig" || !q.orig;
+      const showOrig = !!(q.orig && q.orig !== q.zh && langView !== "zh");
+      const first = `${showZh ? q.zh : q.orig!}${typeof q.start === "number" ? ` [${clock(q.start)}]` : ""}`;
+      const meta = [q.speaker, q.note].filter(Boolean).join(" · ");
+      return [first, showZh && showOrig ? q.orig : "", meta ? `— ${meta}` : ""].filter(Boolean).join("\n");
+    });
+    void navigator.clipboard.writeText(`# ${ep.title}\n\n${blocks.join("\n\n")}`).then(() => {
+      setCopiedAll(true);
+      if (copiedAllTimer.current != null) window.clearTimeout(copiedAllTimer.current);
+      copiedAllTimer.current = window.setTimeout(() => setCopiedAll(false), 1400);
+      notify(t("已复制全部金句"));
+    }).catch(() => notify(t("复制失败，请重试")));
+  };
+
+  const copyAllNotes = () => {
+    if (!epNotes.length) return;
+    const blocks = epNotes.map((n) => {
+      const first = `${n.zh}${typeof n.time === "number" ? ` [${clock(n.time)}]` : ""}`;
+      return [first, n.orig && n.orig !== n.zh ? n.orig : "", n.summary ? `— ${n.summary}` : ""].filter(Boolean).join("\n");
+    });
+    void navigator.clipboard.writeText(`# ${ep.title}\n\n${blocks.join("\n\n")}`).then(() => {
+      setCopiedNotes(true);
+      if (copiedNotesTimer.current != null) window.clearTimeout(copiedNotesTimer.current);
+      copiedNotesTimer.current = window.setTimeout(() => setCopiedNotes(false), 1400);
+      notify(t("已复制收藏金句"));
+    }).catch(() => notify(t("复制失败，请重试")));
   };
 
   if (!quotes.length && !epNotes.length && connected === false) {
@@ -182,6 +228,11 @@ export function QuotesPanel({
               <span className="muted small">{t("精选 {n} 句", { n: quotes.length })}</span>
             )}
             <div className="qp-head-right">
+              <Tooltip label={copiedAll ? t("已复制") : t("复制全部金句")}>
+                <button type="button" className="icon-btn sm" aria-label={t("复制全部金句")} onClick={copyAllQuotes}>
+                  {copiedAll ? <Check size={13} className="copy-check-svg" /> : <Copy size={13} />}
+                </button>
+              </Tooltip>
               <button type="button" className="btn ghost sm" disabled={busy || !hasContext} onClick={() => void generate(true)}>
                 {busy ? <Loader2 size={13} className="spin" /> : <Plus size={13} />} {t("再挖一批")}
               </button>
@@ -262,7 +313,14 @@ export function QuotesPanel({
 
       {epNotes.length > 0 && (
         <div className="qp-saved-sec">
-          <h4 className="qp-subhead">{t("本集已收藏 ({n})", { n: epNotes.length })}</h4>
+          <div className="qp-subhead-row">
+            <h4 className="qp-subhead">{t("本集已收藏 ({n})", { n: epNotes.length })}</h4>
+            <Tooltip label={copiedNotes ? t("已复制") : t("复制已收藏金句")}>
+              <button type="button" className="icon-btn sm" aria-label={t("复制已收藏金句")} onClick={copyAllNotes}>
+                {copiedNotes ? <Check size={13} className="copy-check-svg" /> : <Copy size={13} />}
+              </button>
+            </Tooltip>
+          </div>
           <div className="qp-list">
             {epNotes.map((n) => (
               <article key={n.id} className="quote-card saved">

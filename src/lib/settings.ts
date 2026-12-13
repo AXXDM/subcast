@@ -4,6 +4,7 @@ import { t, tk, type LangSetting } from "./i18n";
 export type TtsProtocol = TtsRequest["protocol"];
 export type ThemeSetting = "auto" | "light" | "dark";
 export type SubtitleOrder = "zh-first" | "orig-first";
+export type AiTask = "default" | "chat" | "article" | "guide" | "chapters" | "translate";
 export type LaunchTipFeature = "searchSubscribe" | "bilingualSub" | "aiQa" | "saveWord" | "exportClip";
 export interface LaunchTipsState {
   index: number;
@@ -23,6 +24,10 @@ export interface SyncSettings {
   autoSync: boolean;
   syncProgress: boolean;
   syncContent: boolean;
+  /** Sync non-secret AI routing & cloud provider metadata across devices. */
+  syncAiConfig: boolean;
+  /** Opt-in: sync cloud API keys exclusively over E2EE Cloud Sync (never iCloud/WebDAV). */
+  syncApiKeys: boolean;
 }
 export interface TtsVoice { id: string; name: string }
 export interface TtsService {
@@ -43,10 +48,75 @@ export interface TtsService {
   sharedKeyHint?: string;
 }
 
+/** AI 配音 (Seed-Audio 1.5 on 火山方舟): re-voices a foreign episode in Chinese in each speaker's own voice. */
+export type DubStyle = "chat" | "host" | "story" | "calm";
+export type DubEmotion = "follow" | "subtle" | "vivid";
+export type DubNames = "zh" | "en";
+export interface DubConfig {
+  /** Model id or Ark endpoint id. */
+  model: string;
+  /** Rewrite the translation into spoken Chinese before voicing it (off: speak the subtitle translation as is). */
+  rewrite: boolean;
+  /** How the dub talks, how much feeling it carries, how it says names: the presets the prompt is built from. */
+  style: DubStyle;
+  emotion: DubEmotion;
+  names: DubNames;
+  /** Ask for the original sentence's length ({dur}), so the dub keeps pace and rarely holds the episode. */
+  fit: boolean;
+  /** On: `prompt` replaces the presets entirely. */
+  custom: boolean;
+  /** The user's own prompt for one sentence; {line} is the Chinese line, {emo} its delivery note, {dur} its length. */
+  prompt: string;
+  /** Sentences voiced at once (Ark allows 5 per account and model). */
+  jobs: number;
+}
+
+export const DUB_MODEL = "doubao-seed-audio-1-5-261128";
+// i18n-ignore-start (prompt pieces for the model)
+/** Fixed: one voice (the reference's), clean audio, the line and nothing else. Each call voices one sentence from that
+ *  sentence's own audio, so "one speaker" is per sentence: the episode keeps every speaker's voice. */
+const DUB_BASE = "只需要人声，无背景音乐、音效和环境声，开头结尾不留空白。"
+  + "全程只有一个人说话，音色严格使用 @音频1，保留原本的嗓音质感和音高，不要混入别人的声音。";
+const DUB_STYLE: Record<DubStyle, string> = {
+  chat: "像在录音棚里跟搭档聊天：口语化、松弛，有自然的轻重缓急、换气和停顿。",
+  host: "像专业主持人在节目里讲述：吐字清楚、节奏稳，有交流感，但不要播音腔。",
+  story: "像在给朋友讲一件有意思的事：有画面感，抑扬顿挫，该停就停。",
+  calm: "语气平和、放松，语速稍慢，像深夜电台。",
+};
+const DUB_EMOTION: Record<DubEmotion, string> = {
+  follow: "@音频1 是这句话的原声，跟着它的情绪和轻重走。这句的表演：{emo}。",
+  subtle: "情绪克制，点到为止，参考原声的情绪但收着说。这句的表演：{emo}。",
+  vivid: "情绪比原声更饱满、更有感染力。这句的表演：{emo}，可以演得更足。",
+};
+const DUB_NAMES: Record<DubNames, string> = {
+  zh: "人名和品牌按中文习惯读。",
+  en: "英文人名、品牌和术语用自然的英文发音读，不要中式音译。",
+};
+const DUB_TAIL = "不要朗读感，不要翻译腔，中文部分不要带外国口音。";
+const DUB_LINE = "只朗读引号内台词：“{line}”";
+/** Timestamps set the length: tested on overrunning lines (1.44× and 1.70× the original), they landed at 0.95× and
+ *  0.97× with every word kept, billed at the fitted length (speech_rate is billed before it speeds the audio up). */
+const DUB_FIT = "整段音频时长 {dur} 秒，台词从头说到尾、刚好说完，语速随之调整。只朗读引号内台词：[0.0s:{dur}s]“{line}”";
+// i18n-ignore-end
+/** The prompt for one sentence: the user's own, or the one the presets make. */
+export function dubPrompt(c: DubConfig): string {
+  // A custom prompt without {line} would never say the line: add the line the presets' way.
+  if (c.custom && c.prompt.trim()) return c.prompt.includes("{line}") ? c.prompt : c.prompt.trim() + DUB_LINE;
+  return DUB_BASE + (DUB_STYLE[c.style] ?? DUB_STYLE.chat) + (DUB_EMOTION[c.emotion] ?? DUB_EMOTION.follow)
+    + (DUB_NAMES[c.names] ?? DUB_NAMES.zh) + DUB_TAIL + (c.fit ? DUB_FIT : DUB_LINE);
+}
+export const DEFAULT_DUB: DubConfig = { model: DUB_MODEL, rewrite: true, style: "chat", emotion: "follow", names: "zh", fit: true, custom: false, prompt: "", jobs: 4 };
+
 export interface Settings {
   providers: Record<string, Provider>;
+  /** Global default AI provider & optional model override; inherited by all tasks (including future features). */
+  defaultProvider?: string;
+  defaultModel?: string;
+  /** Optional per-task provider overrides ("" = follow global default). */
   chatProvider: string;
+  articleProvider?: string;
   guideProvider?: string;
+  chaptersProvider?: string;
   translateProvider: string;
   /** auto: the user's model when it is set up, else Google; google: always Google; llm: always the model. */
   translateMode: "auto" | "google" | "llm";
@@ -71,6 +141,10 @@ export interface Settings {
   subtitleSize?: "s" | "m" | "l" | "xl";
   subtitleFont?: "system" | "serif" | "kai" | "sans";
   subtitleLook?: "box" | "outline";
+  /** Video subtitle color for the Chinese / translation line (hex, e.g. "#ffd54f"); unset = default white. */
+  subtitleZhColor?: string;
+  /** Video subtitle color for the original-language line (hex, e.g. "#7dd3fc"); unset = default white. */
+  subtitleOrigColor?: string;
   /** Subtitle size as a multiplier, set from the video's "Aa" (0.7–2); wins over `subtitleSize` when set. */
   subtitleScale?: number;
   /** The original-language line's size multiplier (0.7–2); unset = follows `subtitleScale`. */
@@ -92,12 +166,13 @@ export interface Settings {
   readSize?: "sm" | "md" | "lg";
   readLeading?: "tight" | "normal" | "loose";
   readPaper?: "default" | "paper";
+  /** Show or hide inline prose timestamps in DeepRead, Guide, and AI Q&A. */
+  readStamps?: "show" | "hide";
   /** Per-show playback rate memory (showId -> rate). */
   showRates?: Record<string, number>;
   /** Per-show intro/outro skip seconds (showId -> { intro?, outro? }). */
   showSkips?: Record<string, { intro?: number; outro?: number }>;
   /** Playback audio enhancements. */
-  trimSilence?: boolean;
   voiceBoost?: boolean;
   /** Remove non-pinned cached audio after an episode finishes playing. */
   autoCacheClean?: boolean;
@@ -122,21 +197,40 @@ export interface Settings {
   playbackRate: number;
   /** "local", or the id of a cloud transcription service. */
   asrEngine: string;
+  /** 时间轴精对齐: time sentences by the forced aligner's word times (downloaded in the background). */
+  asrAlign: boolean;
   cloudAsr: Record<string, CloudAsr>;
   /** Active TTS engine id ("edge", "local", "system", "doubao", "mimo", "qwen", "openai", "siliconflow", "minimax", "elevenlabs", "custom"). */
   ttsEngine: string;
   ttsServices: Record<string, TtsService>;
   /** Speech rate multiplier for TTS synthesis (0.75–1.5, default 1). */
   ttsRate: number;
+  dub: DubConfig;
   /** Legacy Doubao fields kept synced for older versions. */
   ttsVoice: string;
   ttsResource: string;
-  /** The chat model picked in the chat box; "" means the chat provider's own model. */
+  /** The chat model override picked in the chat box or Settings; "" follows the global default/provider model. */
   chatModel: string;
-  /** Optional model override for guides / deep articles ("" follows chat/provider). */
+  /** Optional model override for AI long-form deep-read articles ("" follows global default / provider). */
+  articleModel?: string;
+  /** Optional model override for AI episode guides ("" follows global default / provider). */
   guideModel?: string;
-  /** Optional model override for subtitle translation ("" uses the translate provider's model). */
+  /** Optional model override for AI chapter generation ("" follows global default / provider). */
+  chaptersModel?: string;
+  /** Optional model override for subtitle translation ("" follows global default / provider). */
   translateModel?: string;
+  /** Epoch ms of latest AI provider/model config edit (for cross-device LWW sync). */
+  aiConfigUpdatedAt?: number;
+  /** Background refine tier (refineJob.ts); unset follows translateQuality "best". */
+  refine?: boolean;
+  /** Concurrent scene workers for background refine (undefined/0 = auto by provider, 1..8 = explicit). */
+  refineConcurrency?: number;
+  /** Thinking mode for the refine critic/verifier ("off" by default for speed). */
+  refineThinking?: "off" | "auto" | "high";
+  /** Model for the refine rewrite, same provider as translation ("" = the translate model). */
+  refineModel?: string;
+  /** Model for the refine critic ("" = the refine model). */
+  reviewModel?: string;
   /** A standing instruction added to every question. */
   chatPrompt: string;
   chatPromptOn: boolean;
@@ -481,13 +575,19 @@ export const DEFAULT_SYNC: SyncSettings = {
   autoSync: true,
   syncProgress: true,
   syncContent: true,
+  syncAiConfig: true,
+  syncApiKeys: false,
 };
 
 export const DEFAULTS: Settings = {
   providers: Object.fromEntries(PRESETS.map((p) => [p.id, p])),
-  chatProvider: "deepseek",
+  defaultProvider: "deepseek",
+  defaultModel: "",
+  chatProvider: "",
+  articleProvider: "",
   guideProvider: "",
-  translateProvider: "deepseek",
+  chaptersProvider: "",
+  translateProvider: "",
   translateMode: "auto",
   onboarded: false,
   proxy: "",
@@ -502,15 +602,20 @@ export const DEFAULTS: Settings = {
   subtitleMode: "bilingual",
   playbackRate: 1,
   asrEngine: "local",
+  asrAlign: true,
   cloudAsr: Object.fromEntries(ASR_SERVICES.map((a) => [a.id, a])),
   ttsEngine: "system",
   ttsServices: Object.fromEntries(TTS_SERVICES.map((s) => [s.id, s])),
   ttsRate: 1,
+  dub: DEFAULT_DUB,
   ttsVoice: "zh_female_vv_uranus_bigtts",
   ttsResource: "seed-tts-2.0",
   chatModel: "",
+  articleModel: "",
   guideModel: "",
+  chaptersModel: "",
   translateModel: "",
+  aiConfigUpdatedAt: 0,
   chatPrompt: "",
   chatPromptOn: true,
   quickPrompts: null,
@@ -519,9 +624,9 @@ export const DEFAULTS: Settings = {
   readSize: "md",
   readLeading: "normal",
   readPaper: "default",
+  readStamps: "show",
   showRates: {},
   showSkips: {},
-  trimSilence: false,
   voiceBoost: false,
   autoCacheClean: false,
   autoVideoCache: true,
@@ -556,6 +661,9 @@ export async function loadSettings(): Promise<Settings> {
   // Keep presets' metadata (key links, suggestions) current while keeping what the user edited.
   const providers: Record<string, Provider> = {};
   for (const p of PRESETS) providers[p.id] = { ...p, ...(raw.providers?.[p.id] ?? {}), keyUrl: p.keyUrl, models: p.models, needsKey: p.needsKey, name: p.name, group: p.group };
+  for (const [id, p] of Object.entries(raw.providers ?? {})) {
+    if (!providers[id] && p) providers[id] = p;
+  }
   const cloudAsr: Record<string, CloudAsr> = {};
   for (const a of ASR_SERVICES) cloudAsr[a.id] = { ...a, ...(raw.cloudAsr?.[a.id] ?? {}), name: a.name, note: a.note, models: a.models, keyUrl: a.keyUrl, needsKey: a.needsKey, protocol: a.protocol };
   const ttsServices: Record<string, TtsService> = {};
@@ -589,7 +697,36 @@ export async function loadSettings(): Promise<Settings> {
     ...(raw.launchTips?.lastIntroDay ? { lastIntroDay: raw.launchTips.lastIntroDay } : {}),
   };
   const introSeen = raw.introSeen ?? (raw.onboarded === true);
-  return migrate({ ...DEFAULTS, ...raw, providers, cloudAsr, ttsEngine, ttsServices, sync, launchTips, introSeen });
+  // Migrate pre-defaultProvider configs cleanly without changing any active routing behavior.
+  const hasExplicitDefault = Boolean(raw.defaultProvider);
+  const defaultProvider = raw.defaultProvider || raw.chatProvider || "deepseek";
+  const defaultModel = hasExplicitDefault ? (raw.defaultModel ?? "") : (raw.defaultModel ?? raw.chatModel ?? "");
+  const chatProvider = hasExplicitDefault ? (raw.chatProvider ?? "") : "";
+  const chatModel = hasExplicitDefault ? (raw.chatModel ?? "") : "";
+  const translateProvider = !hasExplicitDefault && raw.translateProvider === defaultProvider && !raw.translateModel
+    ? ""
+    : (raw.translateProvider ?? "");
+  const guideProvider = !hasExplicitDefault && raw.guideProvider === defaultProvider && !raw.guideModel
+    ? ""
+    : (raw.guideProvider ?? "");
+  return migrate({
+    ...DEFAULTS,
+    ...raw,
+    defaultProvider,
+    defaultModel,
+    chatProvider,
+    chatModel,
+    translateProvider,
+    guideProvider,
+    providers,
+    cloudAsr,
+    ttsEngine,
+    ttsServices,
+    dub: { ...DEFAULT_DUB, ...(raw.dub ?? {}) },
+    sync,
+    launchTips,
+    introSeen,
+  });
 }
 
 export type SubtitleMode = "bilingual" | "original" | "translation" | "off";

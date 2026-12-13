@@ -1,9 +1,9 @@
-// 对齐字幕: the bar over the subtitle list for lining the subtitles up with the audio by hand, or checking again.
+// 对齐字幕: compact card over the subtitle list for lining subtitles up with the audio.
 // While it is open, clicking a line means "this is what I hear now" instead of "play from here".
 import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { listen } from "@tauri-apps/api/event";
-import { Loader2, X } from "lucide-react";
+import { Loader2, RotateCcw, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import { useStore } from "../store";
 import { t } from "../lib/i18n";
 import { alignCurrent, anchorAt, gaps, setManualMap, toPlay } from "../lib/timemap";
@@ -49,50 +49,104 @@ export function AlignBar({ onClose }: { onClose: () => void }) {
     });
     return () => void off.then((f) => f());
   }, [current?.id]);
+
   const working = align?.status === "working";
   const ads = gaps(align?.map).length;
-  const rawOffset = align?.map?.pieces.length ? Math.round((toPlay(align.map, time) - time) * 10) / 10 : 0;
-  const offsetBadge = Math.abs(rawOffset) >= 0.1 ? `${rawOffset > 0 ? "+" : ""}${rawOffset.toFixed(1)}s` : null;
-  const status = working
-    ? stage === "quick"
-      ? t("正在快速校准当前播放位置…")
-      : stage === "refine"
-        ? t("当前片段已对齐，正在后台校准整集…")
-        : progress != null
-          ? t("正在下载你听到的这份音频来比对 {pct}%", { pct: Math.round(progress * 100) })
-          : t("正在比对字幕和你听到的音频，可能要一两分钟…")
-    : align?.status === "same" ? t("字幕就是按你听到的这份音频做的，时间应该一致")
-    : align?.status === "aligned" && align.map?.method === "manual" ? t("字幕时间已按你点的位置调整")
-    : align?.status === "aligned" ? ads ? t("已按你听到的音频对齐，其中 {n} 段只在你的音频里有（多半是广告）", { n: ads }) : t("已按你听到的音频对齐")
-    : align?.status === "failed" ? t("两份音频差别太大，没能自动对齐")
-    : t("这份字幕没记下它对应哪份音频。点「重新自动对齐」，会听几段你的音频来比对");
+  const hasAdjust = !!(align?.map && align.map.pieces.length > 0);
+  const rawOffset = hasAdjust ? Math.round((toPlay(align!.map, time) - time) * 10) / 10 : 0;
+  const hasOffset = Math.abs(rawOffset) >= 0.1;
+  const offsetText = hasOffset ? `${rawOffset > 0 ? "+" : ""}${rawOffset.toFixed(1)}s` : "0.0s";
+
+  const pill: { text: string; tone: "ok" | "warn" | "accent" } | null = working
+    ? {
+        text: stage === "quick"
+          ? t("快速校准中…")
+          : stage === "refine"
+            ? t("后台精校中…")
+            : progress != null
+              ? t("比对音频 {pct}%", { pct: Math.round(progress * 100) })
+              : t("自动对齐中…"),
+        tone: "accent",
+      }
+    : align?.status === "failed" ? { text: t("自动对齐失败"), tone: "warn" }
+    : align?.status === "aligned" && align.map?.method === "manual" ? { text: t("已手动校准"), tone: "ok" }
+    : align?.status === "aligned" ? { text: t("已自动对齐"), tone: "ok" }
+    : align?.status === "same" ? { text: t("时间已一致"), tone: "ok" }
+    : null;
+
   return (
     <div className="align-bar">
-      <div className="align-row">
-        {working && <Loader2 size={13} className="spin" />}
-        <span className="align-status">{status}</span>
-        {offsetBadge && (
-          <Tooltip label={t("当前字幕时间偏移")} side="top">
-            <span className="align-offset num">{offsetBadge}</span>
+      <div className="align-head">
+        <div className="align-title-wrap">
+          {working ? <Loader2 size={14} className="spin align-ico" /> : <SlidersHorizontal size={14} className="align-ico" />}
+          <span className="align-title">{t("校准字幕时间")}</span>
+          {pill && <span className={`align-pill ${pill.tone}`}>{pill.text}</span>}
+        </div>
+        <Tooltip label={t("退出校准")} side="bottom">
+          <button type="button" className="icon-btn sm" onClick={onClose} aria-label={t("关闭")}>
+            <X size={14} />
+          </button>
+        </Tooltip>
+      </div>
+
+      <p className="align-guide">
+        <span className="align-dot" aria-hidden="true" />
+        <span>
+          {working
+            ? t("正在比对音频，也可直接点下方正听到的句子")
+            : t("边听边点下方正听到的字幕，立刻对齐")}
+        </span>
+      </p>
+
+      {working && progress != null && (
+        <div className="align-progress" aria-hidden="true">
+          <div style={{ width: `${Math.max(4, Math.min(100, Math.round(progress * 100)))}%` }} />
+        </div>
+      )}
+
+      <div className="align-controls">
+        <div className="align-nudge" role="group" aria-label={t("微调字幕时间")}>
+          <Tooltip label={t("字幕提前 1 秒")} side="top">
+            <button type="button" className="align-step" onClick={() => nudge(-1)}>-1s</button>
           </Tooltip>
-        )}
-        <button className="icon-btn sm" onClick={onClose} aria-label={t("关闭")}><X size={14} /></button>
+          <Tooltip label={t("当前字幕时间偏移")} side="top">
+            <span className={`align-offset num${hasOffset ? " active" : ""}`}>{offsetText}</span>
+          </Tooltip>
+          <Tooltip label={t("字幕推后 1 秒")} side="top">
+            <button type="button" className="align-step" onClick={() => nudge(1)}>+1s</button>
+          </Tooltip>
+        </div>
+
+        <div className="align-actions">
+          {hasAdjust && (
+            <Tooltip label={t("恢复原始时间")} side="top">
+              <button
+                type="button"
+                className="btn ghost sm"
+                onClick={() => void setManualMap({ playBytes: align!.localBytes, method: "manual", pieces: [] })}
+              >
+                <RotateCcw size={12} /> {t("重置")}
+              </button>
+            </Tooltip>
+          )}
+          <Tooltip label={t("比对当前音频，自动校准整集字幕")} side="top">
+            <button
+              type="button"
+              className="btn primary sm"
+              disabled={working}
+              onClick={() => void alignCurrent(true)}
+            >
+              {working ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
+              {working ? t("对齐中…") : t("自动对齐")}
+            </button>
+          </Tooltip>
+        </div>
       </div>
-      <p className="align-hint">{t("边听边点：听到哪句就点哪句，从那句起字幕会对上声音。")}</p>
-      <div className="align-row">
-        <Tooltip label={t("从当前这句起，字幕早 1 秒出现")} side="top">
-          <button className="btn ghost sm" onClick={() => nudge(-1)}>{t("字幕提前 1 秒")}</button>
-        </Tooltip>
-        <Tooltip label={t("从当前这句起，字幕晚 1 秒出现")} side="top">
-          <button className="btn ghost sm" onClick={() => nudge(1)}>{t("字幕推后 1 秒")}</button>
-        </Tooltip>
-        <button className="btn ghost sm" disabled={working} onClick={() => void alignCurrent(true)}>{t("重新自动对齐")}</button>
-        {align?.map && <button className="btn ghost sm" onClick={() => void setManualMap({ playBytes: align.localBytes, method: "manual", pieces: [] })}>{t("恢复原始时间")}</button>}
-      </div>
+
       {ads > 0 && (
         <label className="align-check">
           <input type="checkbox" checked={skipAds} onChange={(e) => saveSettings({ skipAds: e.target.checked })} />
-          {t("自动跳过只在你的音频里的片段")}
+          <span>{t("跳过音频中多出的片段（{n} 处）", { n: ads })}</span>
         </label>
       )}
     </div>

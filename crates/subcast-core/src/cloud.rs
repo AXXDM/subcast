@@ -128,10 +128,7 @@ async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, samples_slice:
                     if let Some(err) = v.get("error") { return Err(anyhow!("DeepSeek 识别失败：{}", err["message"].as_str().unwrap_or(&err.to_string()))); }
                     let text = v["text"].as_str().unwrap_or("").trim().to_string();
                     if text.is_empty() { return Ok(vec![]); }
-                    return Ok(match samples_slice {
-                        Some(pcm) => crate::vad::align_sentences_to_audio(&text, offset, offset + len, pcm, RATE),
-                        None => crate::transcript::split_timed(&text, offset, offset + len),
-                    });
+                    return Ok(time_text(&text, samples_slice, offset, len, ctx).await);
                 } else if cfg.protocol == "doubao" {
                     if code == "20000003" { return Ok(vec![]); }
                     if !code.is_empty() && code != "20000000" {
@@ -147,7 +144,7 @@ async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, samples_slice:
                                 if wt.is_empty() { return None; }
                                 let ws = offset + w["start_time"].as_f64()? / 1000.0;
                                 let we = offset + w["end_time"].as_f64().unwrap_or(0.0) / 1000.0;
-                                Some(WordTiming { s: ws, e: we.max(ws + 0.02), w: wt })
+                                Some(WordTiming::new(ws, we.max(ws + 0.02), wt))
                             }).collect();
                             Some(Segment { speaker: None,
                                 start: offset + u["start_time"].as_f64().unwrap_or(0.0) / 1000.0,
@@ -164,7 +161,7 @@ async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, samples_slice:
                         if wt.is_empty() { return None; }
                         let ws = offset + w["start"].as_f64()?;
                         let we = offset + w["end"].as_f64().unwrap_or(ws);
-                        Some(WordTiming { s: ws, e: we.max(ws + 0.02), w: wt })
+                        Some(WordTiming::new(ws, we.max(ws + 0.02), wt))
                     }).collect();
                     let segs = v["segments"].as_array().cloned().unwrap_or_default();
                     if !segs.is_empty() {
@@ -182,16 +179,22 @@ async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, samples_slice:
                     }
                     let text = v["text"].as_str().unwrap_or("").trim().to_string();
                     if text.is_empty() { return Ok(vec![]); }
-                    return Ok(match samples_slice {
-                        Some(pcm) => crate::vad::align_sentences_to_audio(&text, offset, offset + len, pcm, RATE),
-                        None => crate::transcript::split_timed(&text, offset, offset + len),
-                    });
+                    return Ok(time_text(&text, samples_slice, offset, len, ctx).await);
                 }
             }
         }
         tokio::time::sleep(std::time::Duration::from_millis(800 * (attempt + 1))).await;
     }
     Err(anyhow!("连接识别服务失败：{last}"))
+}
+
+/// Sentences for a chunk the service returned as plain text (DeepSeek, text-only OpenAI-style answers): word times
+/// from the forced aligner when it is on (wordalign.rs), the speech-energy estimate otherwise or when it fails.
+async fn time_text(text: &str, pcm: Option<&[f32]>, offset: f64, len: f64, ctx: &crate::asr::AsrContext) -> Vec<Segment> {
+    match pcm {
+        Some(pcm) => crate::wordalign::time_chunk_text(ctx.aligner.as_ref(), text, offset, pcm, RATE).await,
+        None => crate::transcript::split_timed(text, offset, offset + len),
+    }
 }
 
 /// Recognises 16 kHz mono samples in silence-aligned chunks, a few at a time, reporting progress 0–1

@@ -20,6 +20,7 @@ import { stepSubScale, useReadingSettings } from "./lib/reading";
 import { useThemeSetting } from "./lib/theme";
 import { useRevealOnExpand } from "./lib/reveal";
 import { startJobListeners, useJobs } from "./lib/jobs";
+import { startRefineWatcher } from "./lib/refineJob";
 import { useStore } from "./store";
 import { useClipMark } from "./lib/clipMark";
 import { MiniPlayer, Sidebar, Toast, TopBar } from "./components/Chrome";
@@ -70,6 +71,7 @@ export default function App() {
 
   useEffect(() => {
     startJobListeners();
+    startRefineWatcher();
     void startOffline();
     void loadFavorites();
     void loadNotes();
@@ -140,6 +142,11 @@ export default function App() {
         volumeDown: () => { useStore.getState().notify(t("音量 {n}%", { n: Math.round(stepVolume(-1) * 100) })); },
         fullscreen: () => toggleTheater(),
         subtitleMode: () => cycleMode(),
+        toggleStamps: () => {
+          const next = settings.readStamps === "hide" ? "show" : "hide";
+          void useStore.getState().saveSettings({ readStamps: next });
+          useStore.getState().notify(next === "hide" ? t("已隐藏文中时间戳") : t("已显示文中时间戳"));
+        },
         subBigger: () => stepSubScale(1),
         subSmaller: () => stepSubScale(-1),
         snip: () => { window.dispatchEvent(new CustomEvent("subcast-snip")); },

@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { api, setThinkingModeGetter, type Episode, type Show } from "./lib/api";
 import { invalidateEpisodes, setShowEpisodes } from "./lib/cache";
-import { DEFAULTS, loadSettings, type Settings } from "./lib/settings";
+import { DEFAULTS, loadSettings, type AiTask, type Settings } from "./lib/settings";
 import { setLang, setTranslateNames, t } from "./lib/i18n";
 import { resetYouTubeEmbedState } from "./lib/youtube";
 import type { Aligned, AlignStatus } from "./lib/timemap";
@@ -45,7 +45,7 @@ export function saveLocalCheckpoint(episodeId: string, time: number) {
   } catch { /* ignore storage quota */ }
 }
 
-export type SettingsSection = "subtitles" | "ai" | "general" | "sync" | "advanced" | "learn" | "about" | "model" | "asr" | "reading" | "tts" | "shortcuts" | "storage" | "agents" | "network";
+export type SettingsSection = "subtitles" | "ai" | "general" | "sync" | "advanced" | "learn" | "about" | "model" | "asr" | "reading" | "tts" | "dub" | "shortcuts" | "storage" | "agents" | "network";
 
 interface State {
   speaking: boolean;
@@ -126,6 +126,37 @@ interface State {
   lastChecked: number;
   set(patch: Partial<State>): void;
 }
+
+/** The settings shared through ai-config.json: the same list as SHARED_KEYS in crates/subcast-core/src/ai_sync.rs.
+ *  Changing one stamps aiConfigUpdatedAt, the time other devices compare. */
+const AI_CONFIG_KEYS: (keyof Settings)[] = [
+  "providers",
+  "defaultProvider",
+  "defaultModel",
+  "chatProvider",
+  "chatModel",
+  "articleProvider",
+  "articleModel",
+  "guideProvider",
+  "guideModel",
+  "chaptersProvider",
+  "chaptersModel",
+  "translateProvider",
+  "translateModel",
+  "translateMode",
+  "translateQuality",
+  "thinkingMode",
+  "refine",
+  "refineThinking",
+  "refineModel",
+  "reviewModel",
+  "modelChosen",
+  "chatPrompt",
+  "chatPromptOn",
+  "quickPrompts",
+  "cloudAsr",
+  "ttsServices",
+];
 
 const CHECK_EVERY = 30 * 60_000;
 
@@ -257,7 +288,8 @@ export const useStore = create<State>((set, get) => ({
     if (singles.length !== get().singleCount) set({ singleCount: singles.length });
   },
   async saveSettings(patch, lazy) {
-    const settings = { ...get().settings, ...patch };
+    const aiTouched = patch.aiConfigUpdatedAt === undefined && AI_CONFIG_KEYS.some((k) => k in patch);
+    const settings = { ...get().settings, ...patch, ...(aiTouched ? { aiConfigUpdatedAt: Date.now() } : {}) };
     if (patch.uiLang) { setLang(patch.uiLang); void api.setMenuLabels([t("设置…")]).catch(() => {}); }
     if (patch.translateShowNames !== undefined) setTranslateNames(patch.translateShowNames);
     if (patch.proxy !== undefined) resetYouTubeEmbedState();
@@ -360,19 +392,27 @@ window.addEventListener("blur", flushSettings);
 document.addEventListener("visibilitychange", flushSettings);
 window.addEventListener("beforeunload", flushSettings);
 
-export function providerFor(settings: Settings, use: "chat" | "guide" | "translate") {
-  if (use === "translate") {
-    const p = settings.providers[settings.translateProvider];
-    return p && settings.translateModel ? { ...p, model: settings.translateModel } : p;
-  }
-  if (use === "guide") {
-    const gid = settings.guideProvider || settings.chatProvider;
-    const p = settings.providers[gid];
-    const m = settings.guideModel || (!settings.guideProvider ? settings.chatModel : "");
+export function defaultProviderId(settings: Settings): string {
+  return settings.defaultProvider || settings.chatProvider || "deepseek";
+}
+
+export function defaultModelOf(settings: Settings): string {
+  return settings.defaultProvider ? (settings.defaultModel || "") : (settings.defaultModel || settings.chatModel || "");
+}
+
+export function providerFor(settings: Settings, use: AiTask = "default") {
+  const resolve = (overrideProvider?: string, overrideModel?: string) => {
+    const pid = overrideProvider || defaultProviderId(settings);
+    const p = settings.providers[pid];
+    const m = overrideModel || (!overrideProvider ? defaultModelOf(settings) : "");
     return p && m ? { ...p, model: m } : p;
-  }
-  const p = settings.providers[settings.chatProvider];
-  return p && settings.chatModel ? { ...p, model: settings.chatModel } : p;
+  };
+  if (use === "translate") return resolve(settings.translateProvider, settings.translateModel);
+  if (use === "article") return resolve(settings.articleProvider, settings.articleModel);
+  if (use === "guide") return resolve(settings.guideProvider, settings.guideModel);
+  if (use === "chapters") return resolve(settings.chaptersProvider, settings.chaptersModel);
+  if (use === "chat") return resolve(settings.chatProvider, settings.chatModel);
+  return resolve("", "");
 }
 
 setThinkingModeGetter(() => useStore.getState().settings.thinkingMode ?? "auto");

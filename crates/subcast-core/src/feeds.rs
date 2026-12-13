@@ -17,6 +17,8 @@ pub const MAX_EPISODES: usize = 300;
 static XYZ_APPLE_ID: Lazy<Mutex<HashMap<String, Option<i64>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 /// Cached mapping from normalized feed URL -> Apple Podcasts collection id, used as fallback when an RSS feed is broken or blocked.
 static FEED_APPLE_ID: Lazy<Mutex<HashMap<String, i64>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+/// Cached mapping from Apple Podcasts collection id -> verified 2-letter storefront code (e.g. "cn", "us").
+static APPLE_ID_COUNTRY: Lazy<Mutex<HashMap<i64, String>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 pub enum Source {
     Feed(String),
@@ -135,6 +137,137 @@ pub fn youtube_video_id(url: &str) -> Option<String> {
     is_youtube_video_id(&id).then_some(id)
 }
 
+fn normalize_country(cc: &str) -> Option<String> {
+    let low = cc.trim().to_ascii_lowercase();
+    (low.len() == 2 && low.bytes().all(|b| b.is_ascii_alphabetic())).then_some(low)
+}
+
+fn remember_apple_country(id: i64, country: &str) {
+    if let Some(cc) = normalize_country(country) {
+        if let Ok(mut map) = APPLE_ID_COUNTRY.lock() {
+            map.insert(id, cc);
+        }
+    }
+}
+
+fn lookup_apple_country(id: i64) -> Option<String> {
+    APPLE_ID_COUNTRY.lock().ok()?.get(&id).cloned()
+}
+
+fn extract_apple_country(url: &str) -> Option<String> {
+    re(r"podcasts\.apple\.com/([a-zA-Z]{2})/podcast\b")
+        .captures(url)
+        .and_then(|c| normalize_country(&c[1]))
+}
+
+fn apple_country_candidates(hint: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |cc: &str| {
+        if let Some(low) = normalize_country(cc) {
+            if !out.contains(&low) {
+                out.push(low);
+            }
+        }
+    };
+    if let Some(h) = hint {
+        push(h);
+    }
+    for cc in ["us", "cn", "hk", "tw", "jp", "gb"] {
+        push(cc);
+    }
+    out
+}
+
+fn apple_country_candidates_for(apple_id: i64, hint: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |cc: &str| {
+        if let Some(low) = normalize_country(cc) {
+            if !out.contains(&low) {
+                out.push(low);
+            }
+        }
+    };
+    if let Some(h) = hint {
+        push(h);
+    }
+    if let Some(cached) = lookup_apple_country(apple_id) {
+        push(&cached);
+    }
+    for cc in apple_country_candidates(None) {
+        push(&cc);
+    }
+    out
+}
+
+fn apple_podcast_url(id: i64, country: Option<&str>) -> String {
+    match country.and_then(normalize_country) {
+        Some(cc) => format!("https://podcasts.apple.com/{cc}/podcast/id{id}"),
+        None => format!("https://podcasts.apple.com/podcast/id{id}"),
+    }
+}
+
+async fn fetch_apple_lookup_in(
+    apple_id: i64,
+    country_hint: Option<&str>,
+    limit: usize,
+    timeout_secs: u64,
+) -> Result<(Vec<serde_json::Value>, Option<String>)> {
+    let mut any_ok = false;
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut fallback_meta: Option<(Vec<serde_json::Value>, String)> = None;
+    let mut consecutive_errors = 0usize;
+    for (idx, cc) in apple_country_candidates_for(apple_id, country_hint).into_iter().enumerate() {
+        let req_timeout = if idx == 0 { timeout_secs } else { timeout_secs.min(6) };
+        let url = format!(
+            "https://itunes.apple.com/lookup?id={apple_id}&entity=podcastEpisode&country={cc}&limit={limit}"
+        );
+        let resp = match net::client().get(&url).timeout(Duration::from_secs(req_timeout)).send().await {
+            Ok(r) => r,
+            Err(err) => {
+                last_err = Some(err.into());
+                consecutive_errors += 1;
+                if consecutive_errors >= 2 {
+                    break;
+                }
+                continue;
+            }
+        };
+        let v: serde_json::Value = match resp.json().await {
+            Ok(v) => v,
+            Err(err) => {
+                last_err = Some(err.into());
+                consecutive_errors += 1;
+                if consecutive_errors >= 2 {
+                    break;
+                }
+                continue;
+            }
+        };
+        consecutive_errors = 0;
+        any_ok = true;
+        let rows = v["results"].as_array().cloned().unwrap_or_default();
+        if !rows.is_empty() {
+            let has_ep = rows.iter().any(|r| r["wrapperType"].as_str() == Some("podcastEpisode"));
+            if has_ep || limit == 0 {
+                remember_apple_country(apple_id, &cc);
+                return Ok((rows, Some(cc)));
+            }
+            if fallback_meta.is_none() {
+                fallback_meta = Some((rows, cc));
+            }
+        }
+    }
+    if let Some((rows, cc)) = fallback_meta {
+        remember_apple_country(apple_id, &cc);
+        return Ok((rows, Some(cc)));
+    }
+    if any_ok {
+        Ok((Vec::new(), None))
+    } else {
+        Err(last_err.unwrap_or_else(|| anyhow!("Apple Podcasts 没有返回节目信息")))
+    }
+}
+
 /// Works out what a pasted link points at. May fetch a page (YouTube handles, Apple Podcasts ids, HTML pages).
 pub async fn resolve(input: &str) -> Result<Source> {
     let input = normalize_feed_scheme(input);
@@ -175,17 +308,15 @@ pub async fn resolve(input: &str) -> Result<Source> {
     }
     if url.contains("podcasts.apple.com") {
         let id = re(r"/id(\d+)").captures(&url).map(|c| c[1].to_string()).ok_or_else(|| anyhow!("无法识别 Apple Podcasts 链接"))?;
-        let aid_opt = id.parse::<i64>().ok();
-        let v: serde_json::Value = net::client()
-            .get(format!("https://itunes.apple.com/lookup?id={id}&entity=podcastEpisode&limit=5"))
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await?
-            .json()
-            .await?;
-        let results = v["results"].as_array().cloned().unwrap_or_default();
+        let aid = id.parse::<i64>().map_err(|_| anyhow!("无法识别 Apple Podcasts 链接"))?;
+        let country_hint = extract_apple_country(&url);
+        if let Some(cc) = country_hint.as_deref() {
+            remember_apple_country(aid, cc);
+        }
+        let (results, matched_cc) = fetch_apple_lookup_in(aid, country_hint.as_deref(), 5, 8).await?;
+        let effective_cc = matched_cc.as_deref().or(country_hint.as_deref());
         let feed = results.first().and_then(|r| r["feedUrl"].as_str()).map(str::trim).filter(|s| !s.is_empty());
-        if let (Some(f), Some(aid)) = (feed, aid_opt) {
+        if let Some(f) = feed {
             remember_feed_apple(f, aid);
         }
         let mut pid = results.iter().skip(1).find_map(|r| {
@@ -193,21 +324,24 @@ pub async fn resolve(input: &str) -> Result<Source> {
                 .or_else(|| r["previewUrl"].as_str().and_then(extract_xyz_pid))
         });
         if pid.is_none() && feed.is_some_and(is_xyzfm_feed) {
-            if let Ok(html) = net::get_text(&format!("https://podcasts.apple.com/podcast/id{id}")).await {
+            if let Ok(html) = net::get_text(&apple_podcast_url(aid, effective_cc)).await {
                 pid = extract_xyz_pid(&html);
+            }
+            if pid.is_none() && effective_cc.is_some() {
+                if let Ok(html) = net::get_text(&apple_podcast_url(aid, None)).await {
+                    pid = extract_xyz_pid(&html);
+                }
             }
         }
         if let Some(pid) = pid {
-            if let Some(aid) = aid_opt {
-                if let Ok(mut map) = XYZ_APPLE_ID.lock() {
-                    map.insert(pid.clone(), Some(aid));
-                }
+            if let Ok(mut map) = XYZ_APPLE_ID.lock() {
+                map.insert(pid.clone(), Some(aid));
             }
             return Ok(Source::Xiaoyuzhou(format!("https://www.xiaoyuzhoufm.com/podcast/{pid}")));
         }
         if let Some(feed) = feed {
             if is_xyzfm_feed(feed) {
-                return Ok(Source::Feed(format!("https://podcasts.apple.com/podcast/id{id}")));
+                return Ok(Source::Feed(apple_podcast_url(aid, effective_cc)));
             }
             return Ok(Source::Feed(normalize_feed_scheme(feed)));
         }
@@ -216,7 +350,7 @@ pub async fn resolve(input: &str) -> Result<Source> {
                 && (r["episodeUrl"].as_str().is_some() || r["previewUrl"].as_str().is_some())
         });
         if has_apple_episodes {
-            return Ok(Source::Feed(format!("https://podcasts.apple.com/podcast/id{id}")));
+            return Ok(Source::Feed(apple_podcast_url(aid, effective_cc)));
         }
         return Err(anyhow!("这档节目没有公开 RSS（可能是 Apple 独家）"));
     }
@@ -726,17 +860,6 @@ fn merge_episodes(web: Vec<Episode>, apple: Vec<Episode>) -> Vec<Episode> {
     out
 }
 
-async fn fetch_apple_lookup(apple_id: i64) -> Result<Vec<serde_json::Value>> {
-    let v: serde_json::Value = net::client()
-        .get(format!("https://itunes.apple.com/lookup?id={apple_id}&entity=podcastEpisode&limit=200"))
-        .timeout(Duration::from_secs(6))
-        .send()
-        .await?
-        .json()
-        .await?;
-    Ok(v["results"].as_array().cloned().unwrap_or_default())
-}
-
 async fn find_apple_for_xyz(pid: &str, title: &str, web_eps: &[Episode]) -> Result<Option<(i64, Vec<serde_json::Value>)>> {
     let q = title.trim();
     if q.is_empty() {
@@ -766,7 +889,7 @@ async fn find_apple_for_xyz(pid: &str, title: &str, web_eps: &[Episode]) -> Resu
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
     candidates.dedup_by_key(|c| c.1);
     for (_, cid) in candidates.into_iter().take(2) {
-        if let Ok(rows) = fetch_apple_lookup(cid).await {
+        if let Ok((rows, _)) = fetch_apple_lookup_in(cid, Some("cn"), 200, 6).await {
             if apple_matches_xyz_pid(pid, web_eps, &rows) {
                 return Ok(Some((cid, rows)));
             }
@@ -837,9 +960,9 @@ pub async fn xiaoyuzhou_show(url: &str) -> Result<(Show, Vec<Episode>)> {
     let cached = pid_hint.as_ref().and_then(|p| XYZ_APPLE_ID.lock().ok().and_then(|m| m.get(p).copied()));
     match cached {
         Some(Some(aid)) => {
-            let (web_res, apple_res) = tokio::join!(xiaoyuzhou_web_show(url), fetch_apple_lookup(aid));
+            let (web_res, apple_res) = tokio::join!(xiaoyuzhou_web_show(url), fetch_apple_lookup_in(aid, Some("cn"), 200, 6));
             match (web_res, apple_res) {
-                (Ok((show, web_eps)), Ok(rows)) => {
+                (Ok((show, web_eps)), Ok((rows, _))) => {
                     let episodes = match extract_xyz_pid(&show.feed_url) {
                         Some(pid) if apple_matches_xyz_pid(&pid, &web_eps, &rows) => {
                             merge_episodes(web_eps, parse_apple_episodes(&show.id, &rows))
@@ -849,7 +972,7 @@ pub async fn xiaoyuzhou_show(url: &str) -> Result<(Show, Vec<Episode>)> {
                     Ok((show, episodes))
                 }
                 (Ok((show, web_eps)), Err(_)) => Ok((show, merge_episodes(web_eps, Vec::new()))),
-                (Err(err), Ok(rows)) => {
+                (Err(err), Ok((rows, _))) => {
                     if let Some(pid) = pid_hint {
                         let feed_url = format!("https://www.xiaoyuzhoufm.com/podcast/{pid}");
                         let show_id = short_hash(&feed_url, 16);
@@ -872,7 +995,11 @@ pub async fn xiaoyuzhou_show(url: &str) -> Result<(Show, Vec<Episode>)> {
             };
             let cached_after = XYZ_APPLE_ID.lock().ok().and_then(|m| m.get(&pid).copied());
             let apple_rows = match cached_after {
-                Some(Some(aid)) => fetch_apple_lookup(aid).await.ok().filter(|rows| apple_matches_xyz_pid(&pid, &web_eps, rows)),
+                Some(Some(aid)) => fetch_apple_lookup_in(aid, Some("cn"), 200, 6)
+                    .await
+                    .ok()
+                    .map(|(rows, _)| rows)
+                    .filter(|rows| apple_matches_xyz_pid(&pid, &web_eps, rows)),
                 Some(None) => None,
                 None => match find_apple_for_xyz(&pid, &show.title, &web_eps).await {
                     Ok(Some((aid, rows))) => {
@@ -899,8 +1026,9 @@ pub async fn xiaoyuzhou_show(url: &str) -> Result<(Show, Vec<Episode>)> {
     }
 }
 
-async fn apple_podcast_by_id(id: i64) -> Result<(Show, Vec<Episode>)> {
-    let rows = fetch_apple_lookup(id).await?;
+async fn apple_podcast_by_id_in(id: i64, country_hint: Option<&str>) -> Result<(Show, Vec<Episode>)> {
+    let (rows, matched_cc) = fetch_apple_lookup_in(id, country_hint, 200, 6).await?;
+    let effective_cc = matched_cc.as_deref().or(country_hint);
     let pid = rows.iter().skip(1).find_map(|r| {
         r["episodeUrl"].as_str().and_then(extract_xyz_pid)
             .or_else(|| r["previewUrl"].as_str().and_then(extract_xyz_pid))
@@ -915,16 +1043,21 @@ async fn apple_podcast_by_id(id: i64) -> Result<(Show, Vec<Episode>)> {
             }
         }
     }
-    let feed_url = format!("https://podcasts.apple.com/podcast/id{id}");
+    let feed_url = apple_podcast_url(id, effective_cc);
     let show_id = short_hash(&feed_url, 16);
     apple_show_from_results(&show_id, "podcast", feed_url.clone(), Some(feed_url), &rows)
+}
+
+async fn apple_podcast_by_id(id: i64) -> Result<(Show, Vec<Episode>)> {
+    apple_podcast_by_id_in(id, None).await
 }
 
 async fn apple_podcast_show(url: &str) -> Result<(Show, Vec<Episode>)> {
     let id_str = re(r"/id(\d+)").captures(url).map(|c| c[1].to_string())
         .ok_or_else(|| anyhow!("无法识别 Apple Podcasts 链接"))?;
     let id: i64 = id_str.parse().map_err(|_| anyhow!("无法识别 Apple Podcasts 链接"))?;
-    apple_podcast_by_id(id).await
+    let country_hint = extract_apple_country(url);
+    apple_podcast_by_id_in(id, country_hint.as_deref()).await
 }
 
 pub async fn xiaoyuzhou_episode(url: &str) -> Result<Episode> {
@@ -1199,42 +1332,106 @@ fn collect_channels(v: &serde_json::Value, out: &mut Vec<SearchResult>, max: usi
     }
 }
 
-async fn search_apple(term: &str, country: &str) -> Result<Vec<SearchResult>> {
+async fn search_apple_storefront(term: &str, country: &str) -> Result<Vec<(Option<i64>, SearchResult)>> {
     let url = format!(
         "https://itunes.apple.com/search?media=podcast&entity=podcast&limit=25&country={}&term={}",
         country,
         urlencoding::encode(term)
     );
     let v: serde_json::Value = net::get_json(&url).await?;
+    let cc = normalize_country(country);
     Ok(v["results"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|r| {
             let cid = r["collectionId"].as_i64();
+            if let (Some(id), Some(c)) = (cid, cc.as_deref()) {
+                remember_apple_country(id, c);
+            }
             let raw_feed = r["feedUrl"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            if let (Some(f), Some(id)) = (raw_feed, cid) {
+                remember_feed_apple(f, id);
+            }
             let feed_url = match (raw_feed, cid) {
-                (Some(f), Some(id)) if is_xyzfm_feed(f) => format!("https://podcasts.apple.com/podcast/id{id}"),
+                (Some(f), Some(id)) if is_xyzfm_feed(f) => apple_podcast_url(id, cc.as_deref()),
                 (Some(f), Some(id)) => {
                     let clean = normalize_feed_scheme(f);
                     remember_feed_apple(&clean, id);
                     clean
                 }
                 (Some(f), None) => normalize_feed_scheme(f),
-                (None, Some(id)) => format!("https://podcasts.apple.com/podcast/id{id}"),
+                (None, Some(id)) => apple_podcast_url(id, cc.as_deref()),
                 (None, None) => return None,
             };
-            Some(SearchResult {
-                title: r["collectionName"].as_str()?.into(),
-                author: r["artistName"].as_str().unwrap_or("").into(),
-                cover: r["artworkUrl600"].as_str().or_else(|| r["artworkUrl100"].as_str()).map(String::from),
-                feed_url,
-                genre: r["primaryGenreName"].as_str().map(String::from),
-                episodes: r["trackCount"].as_i64(),
-                source: None,
-            })
+            Some((
+                cid,
+                SearchResult {
+                    title: r["collectionName"].as_str()?.into(),
+                    author: r["artistName"].as_str().unwrap_or("").into(),
+                    cover: r["artworkUrl600"].as_str().or_else(|| r["artworkUrl100"].as_str()).map(String::from),
+                    feed_url,
+                    genre: r["primaryGenreName"].as_str().map(String::from),
+                    episodes: r["trackCount"].as_i64(),
+                    source: None,
+                },
+            ))
         })
         .collect())
+}
+
+fn merge_apple_storefront_results(
+    primary: Vec<(Option<i64>, SearchResult)>,
+    secondary: Vec<(Option<i64>, SearchResult)>,
+) -> Vec<SearchResult> {
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    let mut seen_ids = HashSet::new();
+    let mut seen_titles = HashSet::new();
+    for (cid, r) in primary {
+        if let Some(id) = cid {
+            seen_ids.insert(id);
+        }
+        let norm = normalize_show_title(&r.title);
+        if !norm.is_empty() {
+            seen_titles.insert(norm);
+        }
+        out.push(r);
+    }
+    for (cid, r) in secondary {
+        if cid.is_some_and(|id| seen_ids.contains(&id)) {
+            continue;
+        }
+        let norm = normalize_show_title(&r.title);
+        if !norm.is_empty() && seen_titles.contains(&norm) {
+            continue;
+        }
+        if let Some(id) = cid {
+            seen_ids.insert(id);
+        }
+        if !norm.is_empty() {
+            seen_titles.insert(norm);
+        }
+        out.push(r);
+    }
+    out
+}
+
+async fn search_apple(term: &str, country: &str) -> Result<Vec<SearchResult>> {
+    if country.trim().eq_ignore_ascii_case("cn") {
+        let (cn, us) = tokio::join!(
+            search_apple_storefront(term, "CN"),
+            search_apple_storefront(term, "US"),
+        );
+        return match (cn, us) {
+            (Ok(c), Ok(u)) => Ok(merge_apple_storefront_results(c, u)),
+            (Ok(c), Err(_)) => Ok(c.into_iter().map(|(_, r)| r).collect()),
+            (Err(_), Ok(u)) => Ok(u.into_iter().map(|(_, r)| r).collect()),
+            (Err(e), Err(_)) => Err(e),
+        };
+    }
+    search_apple_storefront(term, country)
+        .await
+        .map(|v| v.into_iter().map(|(_, r)| r).collect())
 }
 
 pub fn normalize_show_title(s: &str) -> String {
@@ -1253,10 +1450,10 @@ pub fn normalize_show_title(s: &str) -> String {
         .to_lowercase()
 }
 
-pub async fn find_show_by_exact_title(title: &str) -> Result<Option<String>> {
+pub async fn find_show_alternatives_by_exact_title(title: &str) -> Result<Vec<String>> {
     let target = normalize_show_title(title);
     if target.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let q = urlencoding::encode(title.trim());
     let fetch_country = |country: &str| {
@@ -1272,28 +1469,50 @@ pub async fn find_show_by_exact_title(title: &str) -> Result<Option<String>> {
     };
     let (cn, us) = tokio::join!(fetch_country("CN"), fetch_country("US"));
     let mut first_err: Option<anyhow::Error> = None;
-    for res in [cn, us] {
+    let mut any_ok = false;
+    let mut direct: Vec<String> = Vec::new();
+    let mut apple_urls: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_unique = |list: &mut Vec<String>, u: String| {
+        let key = u.trim().to_ascii_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            list.push(u);
+        }
+    };
+    for (cc, res) in [("cn", cn), ("us", us)] {
         match res {
             Ok(v) => {
+                any_ok = true;
                 for r in v["results"].as_array().into_iter().flatten() {
                     let Some(cname) = r["collectionName"].as_str() else { continue };
                     if normalize_show_title(cname) != target {
                         continue;
                     }
                     let cid = r["collectionId"].as_i64();
+                    if let Some(id) = cid {
+                        remember_apple_country(id, cc);
+                    }
                     let raw_feed = r["feedUrl"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                    if let (Some(f), Some(id)) = (raw_feed, cid) {
+                        remember_feed_apple(f, id);
+                    }
                     match (raw_feed, cid) {
                         (Some(f), Some(id)) if is_xyzfm_feed(f) => {
-                            return Ok(Some(format!("https://podcasts.apple.com/podcast/id{id}")));
+                            push_unique(&mut apple_urls, apple_podcast_url(id, Some(cc)));
                         }
                         (Some(f), Some(id)) => {
                             let clean = normalize_feed_scheme(f);
                             remember_feed_apple(&clean, id);
-                            return Ok(Some(clean));
+                            push_unique(&mut direct, clean);
                         }
-                        (Some(f), None) => return Ok(Some(normalize_feed_scheme(f))),
+                        (Some(f), None) => {
+                            let clean = normalize_feed_scheme(f);
+                            if !is_xyzfm_feed(&clean) {
+                                push_unique(&mut direct, clean);
+                            }
+                        }
                         (None, Some(id)) => {
-                            return Ok(Some(format!("https://podcasts.apple.com/podcast/id{id}")));
+                            push_unique(&mut apple_urls, apple_podcast_url(id, Some(cc)));
                         }
                         (None, None) => {}
                     }
@@ -1303,10 +1522,17 @@ pub async fn find_show_by_exact_title(title: &str) -> Result<Option<String>> {
             Err(_) => {}
         }
     }
-    if let Some(e) = first_err {
-        return Err(e);
+    if !any_ok {
+        if let Some(e) = first_err {
+            return Err(e);
+        }
     }
-    Ok(None)
+    direct.extend(apple_urls);
+    Ok(direct)
+}
+
+pub async fn find_show_by_exact_title(title: &str) -> Result<Option<String>> {
+    Ok(find_show_alternatives_by_exact_title(title).await?.into_iter().next())
 }
 
 #[cfg(test)]
@@ -1621,7 +1847,7 @@ mod tests {
     async fn live_kuaguo_chuanmen_and_xyz() {
         let list = search_apple("跨国串门儿计划", "CN").await.unwrap();
         let hit = list.iter().find(|r| r.title.contains("跨国串门")).expect("expected search hit");
-        assert!(hit.feed_url.contains("podcasts.apple.com/podcast/id"), "got {}", hit.feed_url);
+        assert!(hit.feed_url.contains("podcasts.apple.com/") && hit.feed_url.contains("/podcast/id"), "got {}", hit.feed_url);
         let src = resolve(&hit.feed_url).await.unwrap();
         let (show, eps) = match src {
             Source::Xiaoyuzhou(u) => fetch_show(&u, "xiaoyuzhou").await.unwrap(),
@@ -1630,5 +1856,96 @@ mod tests {
         };
         println!("kuaguo show={} eps={}", show.title, eps.len());
         assert!(!eps.is_empty());
+    }
+
+    #[test]
+    fn apple_country_hint_and_candidates_preserve_region() {
+        assert_eq!(extract_apple_country("https://podcasts.apple.com/cn/podcast/%E8%AF%97%E6%A2%B3%E9%A3%8E/id1879692188").as_deref(), Some("cn"));
+        assert_eq!(extract_apple_country("https://podcasts.apple.com/podcast/id1879692188"), None);
+        assert_eq!(apple_country_candidates(Some("cn")), vec!["cn", "us", "hk", "tw", "jp", "gb"]);
+        assert_eq!(apple_country_candidates(None), vec!["us", "cn", "hk", "tw", "jp", "gb"]);
+        assert_eq!(apple_podcast_url(1879692188, Some("CN")), "https://podcasts.apple.com/cn/podcast/id1879692188");
+
+        let synthetic_id = 999_000_001;
+        remember_apple_country(synthetic_id, "jp");
+        assert_eq!(
+            apple_country_candidates_for(synthetic_id, Some("cn")),
+            vec!["cn", "jp", "us", "hk", "tw", "gb"]
+        );
+        assert_eq!(
+            apple_country_candidates_for(synthetic_id, None),
+            vec!["jp", "us", "cn", "hk", "tw", "gb"]
+        );
+    }
+
+    #[test]
+    fn merge_apple_storefront_results_dedupes_and_appends_overseas() {
+        let mk = |title: &str, feed_url: &str| SearchResult {
+            title: title.into(),
+            author: "Host".into(),
+            cover: None,
+            feed_url: feed_url.into(),
+            genre: None,
+            episodes: Some(10),
+            source: None,
+        };
+        let cn = vec![
+            (Some(1879692188), mk("诗梳风", "https://podcasts.apple.com/cn/podcast/id1879692188")),
+            (Some(111), mk("本地节目", "https://example.com/local.xml")),
+        ];
+        let us = vec![
+            // Same collectionId as CN
+            (Some(1879692188), mk("诗梳风", "https://podcasts.apple.com/us/podcast/id1879692188")),
+            // Different collectionId but same normalized title
+            (Some(1870811470), mk("「诗梳风」", "https://cdn.shishufeng.com/feed/podcast/apple")),
+            // Overseas-only show
+            (Some(1625856906), mk("不明白播客", "https://feeds.acast.com/public/shows/68004395b4ef799a7a410371")),
+        ];
+        let merged = merge_apple_storefront_results(cn, us);
+        let titles: Vec<&str> = merged.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, vec!["诗梳风", "本地节目", "不明白播客"]);
+        assert_eq!(merged[0].feed_url, "https://podcasts.apple.com/cn/podcast/id1879692188");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_shishufeng_cn_only_xyz_subscribe() {
+        let list = search_podcasts("诗梳风", "CN").await.unwrap();
+        let hit = list.iter().find(|r| r.title == "诗梳风").expect("expected 诗梳风 in search");
+        assert_eq!(hit.feed_url, "https://podcasts.apple.com/cn/podcast/id1879692188");
+
+        let src = resolve(&hit.feed_url).await.unwrap();
+        let xyz_url = match src {
+            Source::Xiaoyuzhou(u) => u,
+            _ => panic!("expected Source::Xiaoyuzhou"),
+        };
+        assert_eq!(xyz_url, "https://www.xiaoyuzhoufm.com/podcast/696496f4db4738160d5fabde");
+        let (show, eps) = fetch_show(&xyz_url, "xiaoyuzhou").await.unwrap();
+        assert_eq!(show.title, "诗梳风");
+        assert!(eps.len() > 20, "expected merged Apple CN episodes > 20, got {}", eps.len());
+
+        // Cold URL without /cn/
+        let cold_src = resolve("https://podcasts.apple.com/podcast/id1879692188").await.unwrap();
+        let cold_xyz = match cold_src {
+            Source::Xiaoyuzhou(u) => u,
+            _ => panic!("expected Source::Xiaoyuzhou for cold URL"),
+        };
+        assert_eq!(cold_xyz, "https://www.xiaoyuzhoufm.com/podcast/696496f4db4738160d5fabde");
+        let (_, cold_eps) = fetch_show(&cold_xyz, "xiaoyuzhou").await.unwrap();
+        assert!(cold_eps.len() > 20);
+
+        // Open US RSS alternative
+        let alts = find_show_alternatives_by_exact_title("诗梳风").await.unwrap();
+        assert!(
+            alts.iter().any(|u| u == "https://cdn.shishufeng.com/feed/podcast/apple"),
+            "expected open RSS alternative in {alts:?}"
+        );
+
+        // Overseas-only show surfaced via CN+US search merge
+        let bmb = search_podcasts("不明白播客", "CN").await.unwrap();
+        assert!(
+            bmb.iter().any(|r| r.title.contains("不明白播客")),
+            "expected 不明白播客 in CN+US merged search"
+        );
     }
 }

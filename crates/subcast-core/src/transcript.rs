@@ -28,7 +28,7 @@ pub fn decode_entities(text: &str) -> String {
     t.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ").replace("&amp;", "&")
 }
 
-fn parse_vtt_inline_words(raw: &str, cue_end: f64) -> Option<Vec<WordTiming>> {
+fn parse_vtt_inline_words(raw: &str, cue_start: f64, cue_end: f64) -> Option<Vec<WordTiming>> {
     static INLINE: once_cell::sync::Lazy<Regex> =
         once_cell::sync::Lazy::new(|| Regex::new(r"<(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}>").unwrap());
     let matches: Vec<_> = INLINE.find_iter(raw).collect();
@@ -38,10 +38,8 @@ fn parse_vtt_inline_words(raw: &str, cue_end: f64) -> Option<Vec<WordTiming>> {
     let mut pieces: Vec<(f64, String)> = Vec::new();
     let head = strip_tags(&raw[..matches[0].start()]);
     if !head.is_empty() {
-        // Text before the first inline tag starts at cue_start; handled below only if we had cue_start,
-        // so attach to first tag time minus small delta when needed; caller fixes monotonic bounds.
         if let Some(t0) = clock(matches[0].as_str().trim_matches(&['<', '>'][..])) {
-            pieces.push(((t0 - 0.25).max(0.0), head));
+            pieces.push((cue_start.min(t0).max(0.0), head));
         }
     }
     for (i, m) in matches.iter().enumerate() {
@@ -58,7 +56,7 @@ fn parse_vtt_inline_words(raw: &str, cue_end: f64) -> Option<Vec<WordTiming>> {
     let mut words = Vec::with_capacity(pieces.len());
     for (i, (ws, w)) in pieces.iter().enumerate() {
         let we = pieces.get(i + 1).map(|p| p.0).unwrap_or(cue_end).max(*ws + 0.04);
-        words.push(WordTiming { s: *ws, e: we, w: w.clone() });
+        words.push(WordTiming::new(*ws, we, w.clone()));
     }
     Some(words)
 }
@@ -84,7 +82,7 @@ pub fn parse_cues(body: &str) -> Vec<Segment> {
         let b = b.split_whitespace().next().unwrap_or("");
         let (Some(start), Some(end)) = (clock(a), clock(b)) else { continue };
         let raw_body = lines[idx + 1..].join(" ");
-        let words = parse_vtt_inline_words(&raw_body, end).map(|mut ws| {
+        let words = parse_vtt_inline_words(&raw_body, start, end).map(|mut ws| {
             for w in &mut ws {
                 w.s = w.s.max(start);
                 w.e = w.e.max(w.s + 0.04).min(end.max(w.s + 0.04));
@@ -142,7 +140,7 @@ pub fn parse_youtube(body: &str) -> Vec<Segment> {
                         }).collect();
                         for (idx, (ws, w)) in raw_pieces.iter().enumerate() {
                             let we = raw_pieces.get(idx + 1).map(|p| p.0).unwrap_or(ev_end).max(*ws + 0.04);
-                            words.push(WordTiming { s: *ws, e: we, w: w.clone() });
+                            words.push(WordTiming::new(*ws, we, w.clone()));
                         }
                     }
                     out.push(Segment { speaker: None,
@@ -196,7 +194,7 @@ pub fn parse_youtube(body: &str) -> Vec<Segment> {
                 let mut ws = Vec::with_capacity(raw_pieces.len());
                 for (idx, (wst, w)) in raw_pieces.iter().enumerate() {
                     let we = raw_pieces.get(idx + 1).map(|p| p.0).unwrap_or(end).max(*wst + 0.04);
-                    ws.push(WordTiming { s: *wst, e: we, w: w.clone() });
+                    ws.push(WordTiming::new(*wst, we, w.clone()));
                 }
                 Some(ws)
             } else {
@@ -541,6 +539,21 @@ mod tests {
         let cleaned = clean(cues);
         assert_eq!(cleaned.len(), 2);
         assert_eq!(cleaned[1].text, "how are you");
+    }
+
+    #[test]
+    fn vtt_inline_head_word_starts_at_cue_start() {
+        let vtt = "WEBVTT\n\n00:00:00.100 --> 00:00:01.400\nDoes<00:00:00.560><c> fast</c><00:00:00.800><c> charging</c>\n";
+        let cues = parse_cues(vtt);
+        assert_eq!(cues.len(), 1);
+        let ws = cues[0].words.as_ref().expect("inline words");
+        assert_eq!(ws.len(), 3);
+        assert_eq!(ws[0].w, "Does");
+        assert!((ws[0].s - 0.1).abs() < 1e-6);
+        assert_eq!(ws[1].w, "fast");
+        assert!((ws[1].s - 0.56).abs() < 1e-6);
+        assert_eq!(ws[2].w, "charging");
+        assert!((ws[2].s - 0.8).abs() < 1e-6);
     }
 
     #[test]

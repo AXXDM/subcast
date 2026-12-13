@@ -107,6 +107,10 @@ export function xiaoyuzhouPodcastId(input: string) {
   return input.trim().match(/xiaoyuzhoufm\.com\/podcast\/([0-9a-f]{24})/i)?.[1]?.toLowerCase();
 }
 
+export function applePodcastId(input: string) {
+  return input.trim().match(/podcasts\.apple\.com\/(?:[a-z]{2}\/)?podcast\/(?:[^/?#]+\/)?id(\d+)/i)?.[1];
+}
+
 export function sameFeed(left: string, right: string) {
   const leftChannel = youtubeChannelId(left);
   const rightChannel = youtubeChannelId(right);
@@ -114,6 +118,9 @@ export function sameFeed(left: string, right: string) {
   const leftXyz = xiaoyuzhouPodcastId(left);
   const rightXyz = xiaoyuzhouPodcastId(right);
   if (leftXyz || rightXyz) return leftXyz === rightXyz;
+  const leftApple = applePodcastId(left);
+  const rightApple = applePodcastId(right);
+  if (leftApple || rightApple) return leftApple === rightApple;
   return norm(left) === norm(right);
 }
 

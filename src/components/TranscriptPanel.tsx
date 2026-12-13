@@ -3,21 +3,25 @@ import { SkeletonLines } from "./Skeleton";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowLeftRight, AudioLines, BookA, Bookmark, BookmarkCheck, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Crosshair, Image as ImageIcon, MessageSquareText, Play, RotateCcw, Scissors, SlidersHorizontal, Sparkles, Square, Volume2, Wand2, Download, Ellipsis, Languages, ListChecks, Loader2, Mic, RefreshCw, Search, X } from "lucide-react";
+import { ArrowLeftRight, AudioLines, BookA, Bookmark, BookmarkCheck, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Crosshair, Image as ImageIcon, MessageSquareText, Pause, Play, RotateCcw, Scissors, SlidersHorizontal, Sparkles, Square, Volume2, Wand2, Download, Ellipsis, Languages, ListChecks, Loader2, Mic, RefreshCw, Search, X } from "lucide-react";
 import { AlignBar, anchorHere } from "./AlignBar";
 import { Modal } from "./Chrome";
 import { ReadAloudSettings } from "./ReadAloud";
 import { RatePicker } from "./RatePicker";
 import { isKeyError } from "../lib/tts";
 import { startZhRead, stopZhRead, useZhRead } from "../lib/zhRead";
+import { buildBlocks, onClock, render, type SubContent } from "../lib/subexport";
 import { SubtitleExport } from "./SubtitleExport";
 import type { EpisodeContext } from "../lib/ai";
+import { recordShowGlossary } from "../lib/showGlossary";
 import { CassetteArt, FlatLineArt, NightNote, TrayArt, WaveToTextArt } from "./Illustrations";
 import { bytes } from "../lib/offline";
 import { api, browserLocked, errorText, isBotCheck, needsBrowserAccess, rawErrorText, signInExpired, type Episode, type ModelInfo, type Segment } from "../lib/api";
 import { clock, sizeMb } from "../lib/format";
 import { generateTranscript, llmReady, loadTranscript, loadTranslation, needsTranslation, polishTranscript, restoreYoutubeTranscript, retranslateLine, stopPolish, stopTranslation, switchYoutubeTrack, translateEpisode, useJobs, type AsrJob } from "../lib/jobs";
 import { untranslatedIndices } from "../lib/translationCheck";
+import { useLive } from "../lib/liveTranslate";
+import { machineFor, usePlaceholders } from "../lib/machinePlaceholder";
 import { providerFor, useStore } from "../store";
 import { useClipTools } from "../lib/clipTools";
 import { ASR_SERVICES, CLOUD_ASR_MAIN, subtitleModeFor, subtitleModePatch, type Settings } from "../lib/settings";
@@ -31,8 +35,11 @@ import { loadHighlights, previewEpisodeRange, useHighlights, type HighlightClip 
 import { HighlightsPanel, useClipWarm } from "./HighlightViews";
 import { addNote, removeNote, restoreNote, useNotes } from "../lib/notes";
 import { Tooltip } from "./Tooltip";
+import { Popover } from "./Popover";
+import { pauseRefine, resumeRefine, useRefine } from "../lib/refineJob";
 import { openVideoClipDialog } from "./VideoClipDialog";
 import { recordFeatureUsed } from "../lib/launchTips";
+import { useDubSays } from "../lib/dub";
 
 /** How a transcript was made, in words. A shared one ("shared:<how>") says so and how its uploader made it. */
 function sourceLabel(src: string): string {
@@ -108,8 +115,9 @@ function onLineClick(e: React.MouseEvent, seek: () => void) {
   lineClick = window.setTimeout(() => { if (!window.getSelection()?.toString().trim()) seek(); }, 260);
 }
 
-const Row = memo(function Row({ seg, voice, i, k, zh, active, playingActive, firstGlow, mode, origFirst, bad, retrying, onRetry, pending, onSeek, query, current, marks, reading, noted, onToggleNote, onCopyLine, onPosterLine, onAskLine, hlClass, hl, isVideo, onHlPreview, onHlClip, registerRow }: {
-  seg: Segment; /** The speaker's name, on the first line of each turn only. */ voice?: string; i: number; k: number; zh?: string | null; active: boolean; playingActive: boolean; firstGlow?: boolean; mode: string; origFirst?: boolean; bad?: boolean; retrying?: boolean; onRetry?: (i: number) => void; pending: boolean;
+const Row = memo(function Row({ seg, voice, i, k, zh, machine, active, playingActive, firstGlow, mode, origFirst, bad, retrying, onRetry, pending, onSeek, query, current, marks, reading, noted, onToggleNote, onCopyLine, onPosterLine, onAskLine, hlClass, hl, isVideo, onHlPreview, onHlClip, registerRow }: {
+  seg: Segment; /** The speaker's name, on the first line of each turn only. */ voice?: string; i: number; k: number; zh?: string | null;
+  /** A machine placeholder (machinePlaceholder.ts), shown greyed while the model's translation is on its way. */ machine?: string; active: boolean; playingActive: boolean; firstGlow?: boolean; mode: string; origFirst?: boolean; bad?: boolean; retrying?: boolean; onRetry?: (i: number) => void; pending: boolean;
   onSeek: (t: number, i: number) => void; query: string; current: boolean; marks: LearnMarks | null; reading?: boolean; noted?: boolean;
   onToggleNote?: (i: number) => void; onCopyLine?: (i: number) => void; onPosterLine?: (i: number) => void; onAskLine?: (i: number) => void;
   /** Highlight span styling, and the clip that starts at this line (its heading is drawn above it). */
@@ -120,13 +128,17 @@ const Row = memo(function Row({ seg, voice, i, k, zh, active, playingActive, fir
   // "中文" means Chinese only, learning mode or not; a line not translated yet shows its original meanwhile.
   const validZh = zh && !bad ? zh : null;
   const showOrig = mode !== "translation" || (!validZh && !pending);
-  const zhEl = showZh ? (validZh ? <p key="zh" className="zh">{highlight(validZh, query)}</p> : pending ? <span key="skel" className="skeleton" /> : null) : null;
+  const zhEl = showZh
+    ? validZh ? <p key="zh" className="zh">{highlight(validZh, query)}</p>
+      : machine ? <p key="zh" className="zh machine">{highlight(machine, query)}</p>
+      : pending ? <span key="skel" className="skeleton" /> : null
+    : null;
   const origEl = showOrig ? <p key="orig" className="orig">{marks && !query ? <LearnText text={seg.text} marks={marks} /> : highlight(seg.text, query)}</p> : null;
   const setRef = useCallback((el: HTMLDivElement | null) => { registerRow?.(k, el); }, [registerRow, k]);
   const line = (
     <div
       ref={registerRow && !hl ? setRef : undefined}
-      className={`line ${active ? "active" : ""} ${firstGlow ? "tx-first-glow" : ""} ${current ? "hit" : ""} ${reading ? "zh-reading" : ""} ${noted ? "noted" : ""} ${hlClass ?? ""}`}
+      className={`line ${active ? "active" : ""} ${playingActive ? "playing" : ""} ${firstGlow ? "tx-first-glow" : ""} ${current ? "hit" : ""} ${reading ? "zh-reading" : ""} ${noted ? "noted" : ""} ${hlClass ?? ""}`}
       data-i={i}
       data-active={active || undefined}
       data-reading={reading || undefined}
@@ -143,7 +155,6 @@ const Row = memo(function Row({ seg, voice, i, k, zh, active, playingActive, fir
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => { e.stopPropagation(); onSeek(seg.start, i); }}
         >
-          {playingActive && <span className="live-dot" aria-hidden />}
           {clock(seg.start)}
         </span>
       </Tooltip>
@@ -263,6 +274,38 @@ export function useModelDownload(onDone: () => void) {
 
 /** Subtitle status and its action, below the tabs. Always keeps the primary controls (`left` & `right`) uncrowded;
  *  any active job text, progress bar, or action button drops cleanly into a secondary `.status-banner` row below. */
+/** The refine tier's state for this episode: a small tag beside the subtitle mode; click pauses or resumes. */
+function RefineBadge({ id }: { id: string }) {
+  const st = useRefine((s) => s[id]);
+  if (!st) return null;
+  const pct = st.total > 0 ? Math.min(100, Math.round((st.done / st.total) * 100)) : 0;
+  const tip = st.phase === "done"
+    ? t("全片精修完成（{done}/{total} 段，100%）", { done: st.done, total: st.total })
+    : st.phase === "paused"
+      ? t("精修已暂停（{done}/{total} 段，{pct}%），点一下继续", { done: st.done, total: st.total, pct })
+      : t("正在后台逐段精修（{done}/{total} 段，{pct}%），点一下暂停", { done: st.done, total: st.total, pct });
+  const toggle = st.phase === "running" ? () => pauseRefine(id) : st.phase === "paused" ? () => resumeRefine(id) : undefined;
+  return (
+    <Tooltip label={tip}>
+      <button type="button" className={`refine-tag ${st.phase}`} aria-label={tip} disabled={!toggle} onClick={toggle}>
+        {st.phase === "done" ? (
+          <Check size={12} strokeWidth={2.5} />
+        ) : st.phase === "paused" ? (
+          <>
+            <Pause size={10} fill="currentColor" />
+            <span>{pct}%</span>
+          </>
+        ) : (
+          <>
+            <span className="dot" />
+            <span>{pct}%</span>
+          </>
+        )}
+      </button>
+    </Tooltip>
+  );
+}
+
 function StatusLine({ left, text, spin, progress, action, right, title, wrapText }: {
   left?: React.ReactNode;
   text: React.ReactNode;
@@ -314,6 +357,7 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
   const official = useJobs((s) => s.officialChecked[ep.id]);
   const officialError = useJobs((s) => s.officialError[ep.id]);
   const translation = useJobs((s) => s.translations[ep.id]);
+  const machineZh = usePlaceholders((s) => s[ep.id]);
   // Not `time`: it changes several times a second, and only the active line matters here (selected below).
   const { player, settings, saveSettings, current, openSettings } = useStore(useShallow((s) => ({ player: s.player, settings: s.settings, saveSettings: s.saveSettings, current: s.current, openSettings: s.openSettings })));
   const isCurrent = current?.id === ep.id;
@@ -332,6 +376,8 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
   const [canUpgrade, setCanUpgrade] = useState(false);
   const [retransOpen, setRetransOpen] = useState(false);
   const segments = transcript?.segments ?? NO_SEGMENTS;
+  // AI 配音 on: the Chinese line shows what the dub says.
+  const dubSays = useDubSays(ep.id);
   // Re-renders when the active line changes, not on every time update.
   const active = useStore((s) => (s.current?.id === ep.id ? activeIndex(segments, s.time) : -1));
   const isPlaying = useStore((s) => s.current?.id === ep.id && s.playing);
@@ -404,12 +450,6 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
   const readFrom = useCallback((i: number) => void startZhRead(ep.id, zhItems ?? [], i, (m) => { useStore.getState().notify(tr(m)); if (isKeyError(m)) setReadSetup(true); }), [ep.id, zhItems]);
   const readAt = useCallback((_start: number, i: number) => readFrom(i), [readFrom]);
   const readBox = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!readSetup) return;
-    const h = (e: PointerEvent) => { if (!readBox.current?.contains(e.target as Node)) setReadSetup(false); };
-    document.addEventListener("pointerdown", h);
-    return () => document.removeEventListener("pointerdown", h);
-  }, [readSetup]);
   // Leaving the episode stops reading it.
   useEffect(() => () => { if (useZhRead.getState().epId === ep.id) stopZhRead(); }, [ep.id]);
   // Highlight headings: stable callbacks, so the memoised rows don't re-render every tick.
@@ -711,6 +751,26 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
     void navigator.clipboard.writeText(txt).then(() => useStore.getState().notify(t("已复制")));
   }, [segments, translation?.items]);
 
+  const [copiedAll, setCopiedAll] = useState(false);
+  const copyAllTimer = useRef<number | null>(null);
+  useEffect(() => () => { if (copyAllTimer.current != null) window.clearTimeout(copyAllTimer.current); }, []);
+  useEffect(() => { setCopiedAll(false); }, [ep.id]);
+  const copyAll = useCallback(() => {
+    if (!segments.length) return;
+    const hasZh = !!translation?.items?.some((x) => !!x?.trim());
+    const content: SubContent = mode === "off" ? (hasZh ? "bilingual" : "original") : (!hasZh ? "original" : mode);
+    const a = useStore.getState().align;
+    const clock = a?.id === ep.id ? a.map : null;
+    const blocks = onClock(buildBlocks(segments, translation?.items, content), clock);
+    const out = render("txt", [], blocks, { title: ep.title, show: ep.showTitle, url: ep.link }, settings.subtitleOrder === "orig-first");
+    void navigator.clipboard.writeText(out).then(() => {
+      setCopiedAll(true);
+      if (copyAllTimer.current != null) window.clearTimeout(copyAllTimer.current);
+      copyAllTimer.current = window.setTimeout(() => setCopiedAll(false), 1400);
+      useStore.getState().notify(t("字幕已复制"));
+    }).catch(() => useStore.getState().notify(t("复制失败，请重试")));
+  }, [ep.id, ep.title, ep.showTitle, ep.link, mode, segments, translation?.items, settings.subtitleOrder]);
+
   const onPosterLine = useCallback((idx: number) => {
     const seg = segments[idx];
     if (!seg) return;
@@ -769,8 +829,10 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
           ? <button className="icon-btn on" title={t("停止朗读")} aria-label={t("停止朗读")} onClick={stopZhRead}><Square size={13} fill="currentColor" /></button>
           : <button className="icon-btn" title={t("朗读中文")} aria-label={t("朗读中文")} onClick={() => readFrom(Math.max(0, active))}><Volume2 size={16} /></button>}
         <RatePicker />
-        <button className="icon-btn sm" aria-label={t("朗读设置")} title={t("朗读设置")} aria-expanded={readSetup} onClick={() => setReadSetup(!readSetup)}><ChevronDown size={13} /></button>
-        {readSetup && <ReadAloudSettings onClose={() => setReadSetup(false)} />}
+        <Tooltip label={t("朗读设置")} disabled={readSetup}>
+          <button className="icon-btn sm" aria-label={t("朗读设置")} aria-expanded={readSetup} onClick={() => setReadSetup(!readSetup)}><ChevronDown size={13} /></button>
+        </Tooltip>
+        <ReadAloudSettings open={readSetup} anchorRef={readBox} onClose={() => setReadSetup(false)} />
       </div>
     )}
     {transcript.source.startsWith("youtube") && <TrackPicker ep={ep} language={transcript.language} auto={transcript.source === "youtube-auto"} />}
@@ -786,6 +848,13 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
           {hlLoading ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
           <span>{t("高光")}</span>
           {hlBundle?.clips.length ? <span className="hl-badge">{hlBundle.clips.length}</span> : null}
+        </button>
+      </Tooltip>
+    )}
+    {total > 0 && (
+      <Tooltip label={copiedAll ? t("已复制") : t("复制全文")}>
+        <button type="button" className="icon-btn" aria-label={t("复制全文")} onClick={copyAll}>
+          {copiedAll ? <Check size={15} className="copy-check-svg" /> : <Copy size={15} />}
         </button>
       </Tooltip>
     )}
@@ -851,7 +920,7 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
     );
   }
   else if (badIds.length > 0) status = <StatusLine left={modeControl} text={source} action={<button className="btn primary sm" onClick={() => start()}>{t("翻译成中文")}</button>} right={searchBtn} />;
-  else status = <StatusLine left={modeControl} text="" title={`${source} · ${engineName}`} action={translation?.engine === "google" && canUpgrade ? <button className="btn ghost sm" onClick={() => start("llm", true)}>{t("用模型重译")}</button> : undefined} right={searchBtn} />;
+  else status = <StatusLine left={<>{modeControl}<RefineBadge id={ep.id} /></>} text="" title={`${source} · ${engineName}`} action={translation?.engine === "google" && canUpgrade ? <button className="btn ghost sm" onClick={() => start("llm", true)}>{t("用模型重译")}</button> : undefined} right={searchBtn} />;
 
   const visibleStart = virtual ? win.start : 0;
   const visibleEnd = virtual ? win.end : rows.length;
@@ -900,7 +969,7 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
         />
       ) : (
       <div
-        className={`lines${marks && settings.learnCard ? " learning" : ""}${hasHours ? " has-hours" : ""}${justTranscribed ? " tx-just-done" : ""}`}
+        className={`lines${marks && settings.learnCard ? " learning" : ""}${hasHours ? " has-hours" : ""}${justTranscribed ? " tx-just-done" : ""}${aligning && canAlign ? " aligning" : ""}`}
         ref={list}
         onWheel={() => (userScrolled.current = Date.now())}
         onTouchStart={() => (userScrolled.current = Date.now())}
@@ -922,7 +991,8 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
               k={k}
               seg={segments[i]}
               voice={segments[i].speaker && segments[i].speaker !== segments[i - 1]?.speaker ? segments[i].speaker : undefined}
-              zh={translation?.items[i]}
+              zh={dubSays?.get(i) ?? translation?.items[i]}
+              machine={wantsZh ? machineFor(machineZh, segments[i].text) : undefined}
               active={i === active}
               playingActive={i === active && isPlaying}
               firstGlow={justTranscribed && i === 0}
@@ -997,19 +1067,23 @@ function PanelMenu({ ep, source, segments, zh, onRetranslate, canGlossary, badCo
   const [gloss, setGloss] = useState(false);
   const [words, setWords] = useState(false);
   const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!menu) return;
-    const h = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setMenu(false); };
-    document.addEventListener("pointerdown", h);
-    return () => document.removeEventListener("pointerdown", h);
-  }, [menu]);
   const isAutoYt = source === "youtube-auto";
   return (
     <div className="panel-menu" ref={box}>
-      <button className="icon-btn" title={t("更多")} aria-label={t("更多")} aria-expanded={menu} onClick={() => setMenu(!menu)}><Ellipsis size={15} /></button>
-      {menu && (
-        <div className="panel-menu-pop" role="menu">
-          {learn && <>
+      <Tooltip label={t("更多")} disabled={menu}>
+        <button className="icon-btn" aria-label={t("更多")} aria-expanded={menu} onClick={() => setMenu(!menu)}><Ellipsis size={15} /></button>
+      </Tooltip>
+      <Popover
+        open={menu}
+        onClose={() => setMenu(false)}
+        anchorRef={box}
+        align="right"
+        side="bottom"
+        gap={4}
+        className="panel-menu-pop"
+        role="menu"
+      >
+        {learn && <>
             <button role="menuitem" onClick={() => { setMenu(false); setWords(true); }}><ListChecks size={14} /> {t("本期生词…")}</button>
             <button role="menuitemcheckbox" aria-checked={learn.shadow} disabled={!learn.canShadow} title={learn.canShadow ? undefined : t("先播放这一集")} onClick={() => { setMenu(false); learn.setShadow(!learn.shadow); }}><Mic size={14} /> {learn.shadow ? t("退出跟读模式") : t("跟读模式")}</button>
           </>}
@@ -1041,8 +1115,7 @@ function PanelMenu({ ep, source, segments, zh, onRetranslate, canGlossary, badCo
           {onAlign && <button role="menuitem" onClick={() => { setMenu(false); onAlign(); }}><AudioLines size={14} /> {t("字幕和声音对不上…")}</button>}
           {(learn || onRetranslate || onRetryMissing || onAlign || onPolish || onRetranscribe) && <div className="menu-sep" role="separator" />}
           <button role="menuitem" onClick={() => { setMenu(false); setExporting(true); }}><Download size={14} /> {t("导出字幕…")}</button>
-        </div>
-      )}
+      </Popover>
       {exporting && <SubtitleExport ep={ep} segments={segments} zh={zh} onClose={() => setExporting(false)} />}
       {gloss && canGlossary && onRetranslate && <Glossary ep={ep} onRetranslate={onRetranslate} onClose={() => setGloss(false)} />}
       {words && learn && <EpisodeWords ep={ep} segments={learn.segments} zh={learn.zh} onClose={() => setWords(false)} />}
@@ -1167,7 +1240,7 @@ function Glossary({ ep, onRetranslate, onClose }: { ep: Episode; onRetranslate: 
   const setOpen = (v: boolean) => { setOpenRaw(v); if (!v) onClose(); };
   useEffect(() => { void load(); }, []);
   const [ctx, setCtx] = useState<EpisodeContext | null>(null);
-  const [rows, setRows] = useState<{ src: string; zh: string; user?: boolean }[]>([]);
+  const [rows, setRows] = useState<{ src: string; zh: string; meaning?: string; user?: boolean }[]>([]);
   useLang((s) => s.lang);
   const load = async () => {
     let c: EpisodeContext | null = null;
@@ -1175,9 +1248,10 @@ function Glossary({ ep, onRetranslate, onClose }: { ep: Episode; onRetranslate: 
     setCtx(c); setRows(c?.terms ?? []); setOpen(true);
   };
   const save = async (andRetranslate: boolean) => {
-    const terms = rows.map((r) => ({ src: r.src.trim(), zh: r.zh.trim(), user: true })).filter((r) => r.src && r.zh);
+    const terms = rows.map((r) => ({ src: r.src.trim(), zh: r.zh.trim(), ...(r.meaning ? { meaning: r.meaning } : {}), user: true })).filter((r) => r.src && r.zh);
     const next: EpisodeContext = { summary: ctx?.summary ?? "", speakers: ctx?.speakers ?? [], terms, basis: ctx?.basis };
     await api.setBlob(ep.id, "ctx", JSON.stringify(next));
+    void recordShowGlossary(ep.showId, ep.id, next);
     setOpen(false);
     if (andRetranslate) onRetranslate();
   };
@@ -1221,13 +1295,6 @@ function TrackPicker({ ep, language, auto }: { ep: Episode; language: string; au
   const box = useRef<HTMLDivElement>(null);
   useLang((s) => s.lang);
   useEffect(() => {
-    if (!open) return;
-    const h = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
-    const k = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    document.addEventListener("pointerdown", h); document.addEventListener("keydown", k);
-    return () => { document.removeEventListener("pointerdown", h); document.removeEventListener("keydown", k); };
-  }, [open]);
-  useEffect(() => {
     if (tracks) return;
     void api.youtubeTracks(ep.id).then((list) => { trackCache.set(ep.id, list); setTracks(list); }).catch(() => {});
   }, [ep.id]);
@@ -1246,19 +1313,28 @@ function TrackPicker({ ep, language, auto }: { ep: Episode; language: string; au
   };
   return (
     <div className="panel-menu" ref={box}>
-      <button className="track-pick" title={t("字幕语言")} aria-label={t("字幕语言")} aria-haspopup="menu" aria-expanded={open} disabled={busy} onClick={() => setOpen(!open)}>
-        {busy ? <Loader2 size={13} className="spin" /> : <Languages size={14} />}
-        <span>{label({ language, auto })}</span>
-        <ChevronDown size={12} className={open ? "flip" : ""} />
-      </button>
-      {open && (
-        <div className="panel-menu-pop" role="menu">
-          {tracks.map((x) => {
-            const on = x.language === language && x.auto === auto;
-            return <button key={`${x.auto}:${x.language}`} role="menuitemradio" aria-checked={on} className={on ? "on" : ""} onClick={() => void pick(x)}><Check size={14} className="pick-check" />{label(x)}</button>;
-          })}
-        </div>
-      )}
+      <Tooltip label={t("字幕语言")} disabled={open}>
+        <button className="track-pick" aria-label={t("字幕语言")} aria-haspopup="menu" aria-expanded={open} disabled={busy} onClick={() => setOpen(!open)}>
+          {busy ? <Loader2 size={13} className="spin" /> : <Languages size={14} />}
+          <span>{label({ language, auto })}</span>
+          <ChevronDown size={12} className={open ? "flip" : ""} />
+        </button>
+      </Tooltip>
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={box}
+        align="right"
+        side="bottom"
+        gap={4}
+        className="panel-menu-pop"
+        role="menu"
+      >
+        {tracks.map((x) => {
+          const on = x.language === language && x.auto === auto;
+          return <button key={`${x.auto}:${x.language}`} role="menuitemradio" aria-checked={on} className={on ? "on" : ""} onClick={() => void pick(x)}><Check size={14} className="pick-check" />{label(x)}</button>;
+        })}
+      </Popover>
     </div>
   );
 }
@@ -1394,6 +1470,18 @@ function AsrEnginePopover({
   );
 }
 
+/** The playhead has caught up with the transcription: say so under the last line instead of leaving it blank. */
+function LiveCatchUp({ epId, heard }: { epId: string; heard: number }) {
+  const caughtUp = useStore((s) => s.current?.id === epId && s.time >= heard - 0.05);
+  if (!caughtUp) return null;
+  return (
+    <div className="line live line-wait" aria-live="polite">
+      <span className="line-time" />
+      <div className="line-text"><p className="orig muted"><Loader2 size={12} className="spin" aria-hidden /> {t("识别中…")}</p></div>
+    </div>
+  );
+}
+
 function AsrProgressView({
   ep,
   asr,
@@ -1418,13 +1506,21 @@ function AsrProgressView({
   const isDecode = asr.stage === "transcribe" && /正在解码音频|正在转换音频格式|解码|转换/.test(asr.message ?? "");
   const pct = Math.max(0, Math.min(100, Math.round(asr.progress * 100)));
   const isIndeterminate = asr.progress <= 0.01 && (asr.stage === "download" || isDecode);
+  // Grouped lines with their translations while it transcribes (liveTranslate.ts); the raw lines when it isn't running.
+  const live = useLive((s) => s[ep.id]);
+  const lines = live?.lines ?? asr.live;
+  const items = live?.items ?? [];
+  const heard = live?.heard ?? (asr.live.length ? asr.live[asr.live.length - 1].end : 0);
+  const machine = usePlaceholders((s) => s[ep.id]);
+  const showZh = !!live?.translate;
+  const origFirst = useStore((s) => s.settings.subtitleOrder === "orig-first");
 
-  if (asr.live.length > 0) {
+  if (lines.length > 0) {
     const label = ep.duration
       ? t("正在识别 · {elapsed} / {total}", { elapsed: clock(asr.progress * ep.duration), total: clock(ep.duration) })
       : t("正在识别");
-    const liveTail = asr.live.length > 200 ? asr.live.slice(-200) : asr.live;
-    const offset = asr.live.length - liveTail.length;
+    const offset = Math.max(0, lines.length - 200);
+    const liveTail = offset ? lines.slice(offset) : lines;
     return (
       <div className="transcript">
         <div className="asr-live-bar">
@@ -1440,16 +1536,27 @@ function AsrProgressView({
         </div>
         {offset > 0 && (
           <p className="live-head-note muted" style={{ fontSize: 12, margin: "4px 0 8px" }}>
-            {t("已识别 {n} 句，仅显示最近 200 句", { n: asr.live.length })}
+            {t("已识别 {n} 句，仅显示最近 200 句", { n: lines.length })}
           </p>
         )}
         <div className="lines">
-          {liveTail.map((s, i) => (
-            <div className="line live" key={offset + i} role="button" tabIndex={0} onClick={() => isCurrent && onSeek(s.start)}>
-              <span className="line-time">{clock(s.start)}</span>
-              <div className="line-text"><p className="orig">{s.text}{i === liveTail.length - 1 && <span className="live-caret" aria-hidden />}</p></div>
-            </div>
-          ))}
+          {liveTail.map((s, i) => {
+            const at = offset + i;
+            const zh = items[at] ?? undefined;
+            const placeholder = !zh && showZh ? machineFor(machine, s.text) : undefined;
+            const orig = <p key="orig" className="orig">{s.text}{at === lines.length - 1 && <span className="live-caret" aria-hidden />}</p>;
+            const zhEl = !showZh ? null
+              : zh ? <p key="zh" className="zh">{zh}</p>
+              : placeholder ? <p key="zh" className="zh machine">{placeholder}</p>
+              : null;
+            return (
+              <div className="line live" key={`${s.start}|${at}`} role="button" tabIndex={0} onClick={() => isCurrent && onSeek(s.start)}>
+                <span className="line-time">{clock(s.start)}</span>
+                <div className="line-text">{origFirst ? [orig, zhEl] : [zhEl, orig]}</div>
+              </div>
+            );
+          })}
+          {isCurrent && <LiveCatchUp epId={ep.id} heard={heard} />}
         </div>
       </div>
     );

@@ -17,7 +17,7 @@ const WEB: Record<"noto-sans" | "noto-serif" | "wenkai", WebFont> = {
   },
   wenkai: {
     family: "LXGW WenKai",
-    css: ["https://cdn.jsdelivr.net/npm/lxgw-wenkai-webfont@1.7.0/style.css"],
+    css: ["https://fontsapi.zeoseven.com/292/main/result.css"],
   },
 };
 

@@ -341,7 +341,7 @@ pub async fn extract_highlights(
     let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let t = db::get_transcript(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("没有字幕"))?;
     let zh = ai::load_episode_zh(ctx, episode_id);
-    let resolved = settings::resolve_chat_provider(ctx, provider_override, model_override)?;
+    let resolved = settings::resolve_default_provider(ctx, provider_override, model_override)?;
     if !settings::provider_ready(&resolved) {
         return Err(anyhow!("请先在设置里连接 AI 模型"));
     }
@@ -462,7 +462,7 @@ pub async fn polish_clip_copy(
     let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let t = db::get_transcript(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("没有字幕"))?;
     let zh = ai::load_episode_zh(ctx, episode_id);
-    let resolved = settings::resolve_chat_provider(ctx, provider_override, model_override)?;
+    let resolved = settings::resolve_default_provider(ctx, provider_override, model_override)?;
     if !settings::provider_ready(&resolved) {
         return Err(anyhow!("请先在设置里连接 AI 模型"));
     }

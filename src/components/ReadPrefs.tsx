@@ -1,46 +1,32 @@
 // Desktop typography popover (`Aa`) for long-form reading surfaces (DeepRead & AI Article).
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Type } from "lucide-react";
-import { t } from "../lib/i18n";
+import { IS_MAC, t } from "../lib/i18n";
 import { useStore } from "../store";
+import { Popover } from "./Popover";
 import { Tooltip } from "./Tooltip";
 
 export function ReadPrefsButton() {
-  const { readFont, readSize, readLeading, readPaper, saveSettings } = useStore(
+  const { readFont, readSize, readLeading, readPaper, readStamps, saveSettings } = useStore(
     useShallow((s) => ({
       readFont: s.settings.readFont ?? "sans",
       readSize: s.settings.readSize ?? "md",
       readLeading: s.settings.readLeading ?? "normal",
       readPaper: s.settings.readPaper ?? "default",
+      readStamps: s.settings.readStamps ?? "show",
       saveSettings: s.saveSettings,
     })),
   );
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: PointerEvent) => {
-      if (!box.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.stopPropagation(); setOpen(false); }
-    };
-    document.addEventListener("pointerdown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("pointerdown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
   return (
     <div className="pop-wrap" ref={box}>
       <Tooltip label={t("阅读排版")} disabled={open}>
         <button
           type="button"
-          className={`btn ghost sm ${open ? "on" : ""}`}
+          className={`btn ghost sm read-prefs-btn ${open ? "on" : ""}`}
           aria-haspopup="dialog"
           aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
@@ -48,9 +34,17 @@ export function ReadPrefsButton() {
           <Type size={13} /> Aa
         </button>
       </Tooltip>
-      {open && (
-        <div className="pop-card read-prefs-pop" role="dialog" aria-label={t("阅读排版")}>
-          <div className="rp-row">
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={box}
+        align="right"
+        side="bottom"
+        className="pop-card read-prefs-pop"
+        role="dialog"
+        ariaLabel={t("阅读排版")}
+      >
+        <div className="rp-row">
             <span className="rp-label">{t("字体")}</span>
             <div className="seg-control sm">
               {([
@@ -105,8 +99,21 @@ export function ReadPrefsButton() {
               ))}
             </div>
           </div>
-        </div>
-      )}
+          <div className="rp-row">
+            <span className="rp-label">{t("时间戳")}</span>
+            <div className="seg-control sm">
+              {([
+                ["show", t("显示")],
+                ["hide", t("隐藏")],
+              ] as const).map(([id, label]) => (
+                <button key={id} type="button" className={readStamps === id ? "on" : ""} onClick={() => void saveSettings({ readStamps: id })}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <p className="rp-hint">{t("按 T 随时切换；隐藏时按住 {key} 可临时查看", { key: IS_MAC ? "⌥" : "Alt" })}</p>
+      </Popover>
     </div>
   );
 }

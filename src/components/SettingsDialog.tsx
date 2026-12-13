@@ -4,7 +4,7 @@ import { sizeMb } from "../lib/format";
 import { ask } from "../lib/confirm";
 import { useShallow } from "zustand/react/shallow";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { BookOpen, Check, ChevronDown, Cloud, Cpu, ExternalLink, FolderOpen, Github, History, Loader2, MessageCircle, Mic, Play, RefreshCw, Terminal, Trash2, Volume2, Wrench, X, Captions, HardDrive, Info, Keyboard, SlidersHorizontal, Sparkles, GraduationCap, type LucideIcon } from "lucide-react";
+import { BookOpen, Check, ChevronDown, Cloud, Cpu, ExternalLink, FolderOpen, Github, History, Loader2, MessageCircle, Mic, Play, RefreshCw, Terminal, Trash2, Volume2, Wrench, X, Captions, HardDrive, Info, Keyboard, SlidersHorizontal, Sparkles, GraduationCap, Languages, type LucideIcon } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import { ASR_SERVICES, CLOUD_ASR_MAIN, type ThemeSetting } from "../lib/settings";
 import { stopSpeaking } from "../lib/tts";
@@ -13,7 +13,8 @@ import wechatQr from "../assets/about-wechat-qr.jpg";
 import rewardQr from "../assets/about-reward-qr.png";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { api, errorText, llmChat, type CliStatus, type CloudAsr, type ModelInfo, type Provider } from "../lib/api";
-import { useStore } from "../store";
+import { defaultProviderId, useStore } from "../store";
+import { scheduleAutoSync } from "../lib/sync";
 import { useClipTools } from "../lib/clipTools";
 import { AgentConnectSettings } from "./AgentConnect";
 import { NetworkCheck } from "./NetworkCheck";
@@ -23,20 +24,27 @@ import { YouTubeAccount } from "./YouTubeAccount";
 import { useModelDownload } from "./TranscriptPanel";
 import { LANGS, systemLang, t, tk, tr, type LangSetting, IS_MAC, kbd, isChineseUi } from "../lib/i18n";
 import { ModelSettings } from "./ModelSettings";
+import { AlignerRow } from "./AlignerRow";
 import { ShortcutSettings } from "./ShortcutSettings";
 import { ReadingSettings, Seg } from "./ReadingSettings";
 import { LearnSettings } from "./LearnSettings";
 import { TtsSettings } from "./TtsSettings";
+import { DubSettings } from "./DubSettings";
+import { toggleLab, useLab } from "../lib/labs";
 import { SyncSettings } from "./SyncSettings";
+import { MobileAppCard } from "./MobileAppCard";
 import { DOWNLOAD_PAGE, checkForUpdate, hasUpdate, installUpdate, useUpdate } from "../lib/updater";
 import { DefaultButton, KeyField, KeyRow, NO_AUTO } from "./KeyField";
 
 /** One DeepSeek key covers Q&A, translation, transcription and read-aloud; this switches them all over at once. */
 function DeepSeekEverywhere() {
   const { settings, saveSettings } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings })));
+  const defId = defaultProviderId(settings);
+  const effTrans = settings.translateProvider || defId;
   const uses = [
-    { name: tk("问答"), on: settings.chatProvider === "deepseek" },
-    { name: tk("字幕翻译"), on: settings.translateProvider === "deepseek" && settings.translateMode !== "google" },
+    { name: tk("全局与问答"), on: (settings.chatProvider || defId) === "deepseek" },
+    { name: tk("精读与导读"), on: (settings.articleProvider || defId) === "deepseek" && (settings.guideProvider || defId) === "deepseek" },
+    { name: tk("字幕翻译"), on: effTrans === "deepseek" && settings.translateMode !== "google" },
     { name: tk("转写"), on: settings.asrEngine === "deepseek" },
     { name: tk("朗读"), on: settings.ttsEngine === "deepseek" },
   ];
@@ -51,7 +59,24 @@ function DeepSeekEverywhere() {
       <button
         className={`btn sm ${all ? "" : "primary"}`}
         disabled={all}
-        onClick={() => void saveSettings({ chatProvider: "deepseek", chatModel: "", translateProvider: "deepseek", translateMode: "auto", modelChosen: true, asrEngine: "deepseek", ttsEngine: "deepseek" })}
+        onClick={() => void saveSettings({
+          defaultProvider: "deepseek",
+          defaultModel: "",
+          chatProvider: "",
+          chatModel: "",
+          articleProvider: "",
+          articleModel: "",
+          guideProvider: "",
+          guideModel: "",
+          chaptersProvider: "",
+          chaptersModel: "",
+          translateProvider: "",
+          translateModel: "",
+          translateMode: "auto",
+          modelChosen: true,
+          asrEngine: "deepseek",
+          ttsEngine: "deepseek",
+        })}
       >
         {all ? t("已全部使用") : t("全部改用 DeepSeek")}
       </button>
@@ -74,7 +99,11 @@ function ProviderEditor({ p, onChange, onKeyChange }: { p: Provider; onChange: (
     try { if (key.trim()) await saveKey(); const ids = await api.listModels(p); setLive(ids); if (!ids.length) setTesting(t("这个服务没有返回模型列表，请手动填写")); }
     catch (e) { setTesting(errorText(e)); } finally { setFetching(false); }
   };
-  const saveKey = async () => { await api.setApiKey(p.id, key); setHasKey(!!key.trim()); setKey(""); onKeyChange?.(); };
+  const maybeSyncKey = () => {
+    const sy = useStore.getState().settings.sync;
+    if (sy?.cloudEnabled && sy?.syncApiKeys) scheduleAutoSync(2000);
+  };
+  const saveKey = async () => { await api.setApiKey(p.id, key); setHasKey(!!key.trim()); setKey(""); onKeyChange?.(); maybeSyncKey(); };
   const test = async () => {
     setTesting("…"); setTestOk(false);
     try {
@@ -83,7 +112,7 @@ function ProviderEditor({ p, onChange, onKeyChange }: { p: Provider; onChange: (
       setTesting(t("可用 ✓ {reply}", { reply: r.slice(0, 20) })); setTestOk(true);
     } catch (e) { setTesting(errorText(e)); }
   };
-  const forTranslate = settings.translateProvider === p.id && settings.translateMode !== "google";
+  const isGlobalDefault = defaultProviderId(settings) === p.id;
   return (
     <div className="provider-form">
       {p.needsKey && (
@@ -92,11 +121,11 @@ function ProviderEditor({ p, onChange, onKeyChange }: { p: Provider; onChange: (
             <p className="setup-title">API Key</p>
             {p.keyUrl && <button className="link-btn" onClick={() => openUrl(p.keyUrl!)}>{t("去官网申请")} <ExternalLink size={11} /></button>}
           </div>
-          <KeyRow key={p.id} has={hasKey} value={key} onValue={setKey} onSave={saveKey} onDelete={async () => { await api.setApiKey(p.id, ""); setHasKey(false); onKeyChange?.(); }} />
+          <KeyRow key={p.id} has={hasKey} value={key} onValue={setKey} onSave={saveKey} onDelete={async () => { await api.setApiKey(p.id, ""); setHasKey(false); onKeyChange?.(); maybeSyncKey(); }} />
         </div>
       )}
       <div className="setup-block">
-        <DefaultButton id={p.id} isDefault={forTranslate} />
+        <DefaultButton id={p.id} isDefault={isGlobalDefault} />
       </div>
       {p.id === "deepseek" && hasKey && <DeepSeekEverywhere />}
       <div className="row-actions">
@@ -162,13 +191,18 @@ function SettingRow({ title, note, control, disabled }: { title: string; note?: 
 /** Settings, a page of its own (it was a dialog): room for categorized sections, and the player stays usable. */
 export function SettingsView() {
   const { settings, saveSettings, set, notify, settingsSection, settingsNonce } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings, set: s.set, notify: s.notify, settingsSection: s.settingsSection, settingsNonce: s.settingsNonce })));
-  type Section = "subtitles" | "asr" | "ai" | "tts" | "learn" | "general" | "sync" | "advanced" | "about";
+  type Section = "subtitles" | "asr" | "ai" | "tts" | "dub" | "learn" | "general" | "sync" | "advanced" | "about";
   // Old section names (links from elsewhere in the app) land in their new home.
-  const LEGACY: Record<string, Section> = { overview: "subtitles", reading: "subtitles", asr: "asr", model: "ai", tts: "tts", learn: "learn", general: "general", shortcuts: "general", storage: "general", sync: "sync", network: "advanced", agents: "advanced", advanced: "advanced", about: "about", subtitles: "subtitles", ai: "ai" };
-  const [section, setSection] = useState<Section>(LEGACY[settingsSection ?? "subtitles"] ?? "subtitles");
+  const LEGACY: Record<string, Section> = { overview: "subtitles", reading: "subtitles", asr: "asr", model: "ai", tts: "tts", dub: "dub", learn: "learn", general: "general", shortcuts: "general", storage: "general", sync: "sync", network: "advanced", agents: "advanced", advanced: "advanced", about: "about", subtitles: "subtitles", ai: "ai" };
+  const dubLab = useLab("dub");
+  const resolveSection = (raw?: string | null): Section => {
+    const target = LEGACY[raw ?? "subtitles"] ?? "subtitles";
+    return target === "dub" && !dubLab ? "subtitles" : target;
+  };
+  const [section, setSection] = useState<Section>(() => resolveSection(settingsSection));
   // Asked for a section while the page is already open (a "去设置" link): go there.
   useEffect(() => {
-    if (settingsSection) setSection(LEGACY[settingsSection] ?? "subtitles");
+    if (settingsSection) setSection(resolveSection(settingsSection));
     if (settingsSection === "agents") window.setTimeout(() => document.getElementById("agent-connect")?.scrollIntoView({ behavior: "smooth", block: "start" }), 80);
     if (settingsSection === "network") window.setTimeout(() => document.getElementById("network")?.scrollIntoView({ behavior: "smooth", block: "center" }), 80);
     if (settingsSection === "sync") window.setTimeout(() => document.getElementById("sync-section")?.scrollIntoView({ behavior: "smooth", block: "start" }), 80);
@@ -181,6 +215,9 @@ export function SettingsView() {
       window.setTimeout(() => document.getElementById("storage-section")?.scrollIntoView({ behavior: "smooth", block: "start" }), 80);
     }
   }, [settingsNonce]);
+  useEffect(() => {
+    if (!dubLab && section === "dub") setSection("subtitles");
+  }, [dubLab, section]);
   useEffect(() => () => stopSpeaking(), []);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [proxy, setProxy] = useState(settings.proxy);
@@ -203,6 +240,7 @@ export function SettingsView() {
     ["asr", tk("语音识别"), Mic],
     ["ai", tk("AI"), Sparkles],
     ["tts", tk("朗读"), Volume2],
+    ...(dubLab ? [["dub", tk("AI 配音"), Languages] as [Section, string, LucideIcon]] : []),
     ["learn", tk("学英语"), GraduationCap],
     ["general", tk("通用"), SlidersHorizontal, true],
     ["sync", tk("订阅同步"), Cloud],
@@ -280,10 +318,12 @@ export function SettingsView() {
                   {settings.cloudAsr[settings.asrEngine] && <CloudAsrEditor key={settings.asrEngine} a={settings.cloudAsr[settings.asrEngine]} onChange={(na) => saveSettings({ cloudAsr: { ...settings.cloudAsr, [na.id]: na } }, true)} />}
                 </>
               )}
+              {(settings.asrEngine === "local" || settings.asrEngine === "deepseek") && <AlignerRow />}
             </section>
           )}
           {section === "ai" && <ModelSettings ProviderEditor={ProviderEditor} />}
           {section === "tts" && <TtsSettings />}
+          {section === "dub" && dubLab && <DubSettings />}
           {section === "general" && (
             <>
               <section className="setup-block">
@@ -759,13 +799,25 @@ function CliSettings() {
 
 function About() {
   const [version, setVersion] = useState("0.1.0");
-  const uiBuild = useStore((s) => s.uiBuild);
+  const { uiBuild, notify } = useStore(useShallow((s) => ({ uiBuild: s.uiBuild, notify: s.notify })));
+  const tapRef = useRef({ count: 0, at: 0 });
+  const onLogoTap = () => {
+    const now = Date.now();
+    const count = now - tapRef.current.at < 2000 ? tapRef.current.count + 1 : 1;
+    if (count >= 5) {
+      tapRef.current = { count: 0, at: 0 };
+      const on = toggleLab("dub");
+      notify(on ? t("已开启实验功能：AI 配音") : t("已关闭实验功能：AI 配音"));
+    } else {
+      tapRef.current = { count, at: now };
+    }
+  };
   useEffect(() => { getVersion().then(setVersion).catch(() => {}); }, []);
   const links: [string, string][] = [["qiaomu.ai", "https://qiaomu.ai"], [t("博客"), "https://blog.qiaomu.ai"], [t("乔木推荐"), "https://tuijian.qiaomu.ai"], ["X", "https://x.com/vista8"], ["GitHub", "https://github.com/joeseesun"]];
   return (
     <div className="about">
       <div className="about-top">
-        <img src={logoUrl} alt="" />
+        <img src={logoUrl} alt="" onClick={onLogoTap} />
         <div className="about-meta">
           <p className="about-name">SubCast <button type="button" className="about-ver about-ver-btn" title={t("查看更新日志")} onClick={() => useStore.getState().openChangelog()}>{t("版本 {version}", { version })}{uiBuild ? ` · ${t("界面更新 {n}", { n: uiBuild })}` : ""}</button></p>
           <p className="muted small">{t("海外好播客，配上中文字幕、精读与 AI 问答。")}</p>
@@ -781,6 +833,7 @@ function About() {
         <button className="btn sm" onClick={() => openUrl(REPO)}><Github size={13} /> {t("源代码")}</button>
       </div>
       <HomeShowCard />
+      <MobileAppCard />
       <div className="about-qr">
         <div className="qr-card"><img src={wechatQr} alt={t("公众号二维码")} /><div><p className="qr-title">{t("关注公众号")}</p><p className="muted small">{t("微信搜索「向阳乔木推荐看」")}</p></div></div>
         <div className="qr-card"><img src={rewardQr} alt={t("赞赏码")} /><div><p className="qr-title">{t("请我喝杯咖啡")}</p><p className="muted small">{t("微信扫码赞赏")}</p></div></div>

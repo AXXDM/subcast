@@ -15,6 +15,7 @@ export const REPORT_WEIGHTS = {
 };
 
 const ENGINE_WEIGHTS = { llm: 1.0, google: 0.75 };
+export const TIER_WEIGHTS = { refined: 1.15, fast: 1.0, google: 0.75 };
 
 export function qualityWeight(source, model) {
   const m = String(model || '').toLowerCase();
@@ -46,6 +47,10 @@ export function engineWeight(engine) {
   return ENGINE_WEIGHTS[engine] ?? 0.75;
 }
 
+export function tierWeight(tier, engine) {
+  return TIER_WEIGHTS[tier] ?? engineWeight(engine);
+}
+
 export function coverageFactor(c) {
   if (c >= 0.98) return 1;
   if (c >= PARTIAL_COVERAGE) return 0.9 + (0.1 * (c - PARTIAL_COVERAGE)) / (0.98 - PARTIAL_COVERAGE);
@@ -64,13 +69,13 @@ export function median(values) {
 }
 
 /**
- * v: { quality, maxEnd, trRatio, trEngine, votes, reportWeight }
+ * v: { quality, maxEnd, trRatio, trEngine, trTier, votes, reportWeight }
  * refDuration: median of the durations declared by the episode's uploads, so one client
  * declaring a short duration cannot make its partial transcript look complete.
  */
 export function scoreOf(v, refDuration) {
   const coverage = refDuration > 0 ? Math.min(1, v.maxEnd / refDuration) : 1;
-  const translation = (v.trRatio || 0) * (v.trRatio ? engineWeight(v.trEngine) : 0);
+  const translation = (v.trRatio || 0) * (v.trRatio ? tierWeight(v.trTier, v.trEngine) : 0);
   const content = (0.7 * v.quality + 0.3 * translation) * coverageFactor(coverage);
   let score = CONTENT_WEIGHT * content + voteBonus(v.votes || 0) - (v.reportWeight || 0);
   // Below 80% coverage the score is capped under the lowest possible complete score (0.277),

@@ -55,6 +55,7 @@ function summarizeReport(report: SyncReport): { text: string; hasError: boolean 
   if (removed > 0) parts.push(t("移除 {n} 个订阅", { n: removed }));
   if (eps > 0) parts.push(t("更新 {n} 集进度", { n: eps }));
   if (content > 0) parts.push(t("更新 {n} 集导读/问答", { n: content }));
+  if (report.settingsChanged) parts.push(t("更新 AI 模型配置"));
   if (errs.length) {
     return { text: t("部分同步失败：{err}", { err: errs[0] }), hasError: true };
   }
@@ -151,7 +152,12 @@ export function startAutoSync() {
     scheduleAutoSync(4000);
   });
   useStore.subscribe((s, prev) => {
-    if (prev.ready && !useSyncState.getState().busy && s.settings.showAliases !== prev.settings.showAliases) {
+    if (!prev.ready || useSyncState.getState().busy) return;
+    if (s.settings.showAliases !== prev.settings.showAliases) {
+      scheduleAutoSync(2500);
+      return;
+    }
+    if (s.settings.sync?.syncAiConfig !== false && s.settings.aiConfigUpdatedAt !== prev.settings.aiConfigUpdatedAt) {
       scheduleAutoSync(2500);
     }
   });

@@ -52,8 +52,8 @@ export async function polishSubtitlesWithAi(opts: {
   lines: { idx: number; text: string; zh?: string | null }[];
   signal?: AbortSignal;
 }): Promise<Record<number, { orig?: string; zh?: string }>> {
-  const ready = await llmReady("chat");
-  const provider = providerFor(useStore.getState().settings, "chat");
+  const ready = await llmReady("default");
+  const provider = providerFor(useStore.getState().settings, "default");
   if (!ready || !provider?.model) {
     throw Object.assign(new Error(t("请先在设置里连接 AI 模型")), { setup: true });
   }

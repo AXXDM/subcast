@@ -1,0 +1,363 @@
+{
+ "title": "The strongest objections to RSI",
+ "show": "Dwarkesh Patel",
+ "kind": "youtube-auto",
+ "source": "youtube-auto",
+ "language": "en",
+ "slice": [
+  0,
+  600
+ ],
+ "segments": [
+  {
+   "start": 0.5,
+   "end": 8.5,
+   "text": "Okay, so I recently released this essay and this video about recursive self-improvement and why I expect superintelligence by 2030. It's a wild"
+  },
+  {
+   "start": 8.5,
+   "end": 17.899,
+   "text": "claim and understandably, lots of people had objections. Many of them were actually quite interesting and compelling, and I want to go through them here. By the way, I'm joined by Max"
+  },
+  {
+   "start": 17.899,
+   "end": 27.7,
+   "text": "Fahrenthold, who is my general manager, and we ended up discussing all of these ideas as we were writing them down, and in fact, we paired in a lot of the writing. >> I think a good place to start is with a"
+  },
+  {
+   "start": 27.7,
+   "end": 35,
+   "text": "comment on the Substack version of the post that comes from a user named Jim, who writes as the 1690 project."
+  },
+  {
+   "start": 35,
+   "end": 42.4,
+   "text": "Dwarkesh, do you have a real job where you use this stuff, meaning AI, day in and day out? I am guessing you do not"
+  },
+  {
+   "start": 42.4,
+   "end": 52.599,
+   "text": "because I do, and this is not what I am seeing at all. What do you think? >> These are two different questions. Do I use these things day in day out? Yes. Do I have a real job? [laughter]"
+  },
+  {
+   "start": 52.599,
+   "end": 62.4,
+   "text": "Debatable. >> Don't answer that. >> It's funny that the guy's like bragging about having a real job. [laughter] It's like it's like a gotcha on me. Um, I feel like I have been one of the"
+  },
+  {
+   "start": 62.4,
+   "end": 72.699,
+   "text": "main people who for the last year and a half has been arguing that the basic learning capabilities that these models lack do in fact impair their productivity. I think people who have a"
+  },
+  {
+   "start": 72.699,
+   "end": 80.099,
+   "text": "naive understanding of what it means to automate a job just look at a system like GPT-6 and say, oh, why we have AGI. It can automate all the white-collar"
+  },
+  {
+   "start": 80.099,
+   "end": 87.9,
+   "text": "work. I think this is totally wrong. But the point I'm making in this essay is that AI's are currently worse than"
+  },
+  {
+   "start": 87.9,
+   "end": 98.699,
+   "text": "humans at almost everything, right? IT is 1% of the economy. Well-scoped coding tasks is a small fraction of IT. However, in some things, AI's are in fact getting to human level or beyond"
+  },
+  {
+   "start": 98.699,
+   "end": 106.8,
+   "text": "human level where we have lots of verifiable proxies. And I would argue that just like math, AI research has a lot of verifiable proxies."
+  },
+  {
+   "start": 106.8,
+   "end": 115.699,
+   "text": "And so the consequences of narrow progress in AI research or towards AI's that can do AI research leads to general"
+  },
+  {
+   "start": 115.699,
+   "end": 123.692,
+   "text": "improvements in AI capabilities. So if you look at a system like GPT-3 and you compare it to GPT-6, GPT-6 is also a narrow intelligence,"
+  },
+  {
+   "start": 123.692,
+   "end": 132.492,
+   "text": "right? It can solve millennium prize problems, but it can't be my video editor. But it can do basically everything way better than GPT-3. And"
+  },
+  {
+   "start": 132.492,
+   "end": 139.392,
+   "text": "what I am imagining is that disproportionate progress in ML research or AI that are good at doing ML research"
+  },
+  {
+   "start": 139.392,
+   "end": 147.892,
+   "text": "will compress as much progress as we had between GPT-3 and GPT-6 into a single year. And so the end result is within a year"
+  },
+  {
+   "start": 147.892,
+   "end": 156.292,
+   "text": "of having a system like GPT-7 or GPT-8 or whatever it ends up being, we end up with systems that are more generally capable in the way that humans"
+  },
+  {
+   "start": 156.292,
+   "end": 165.292,
+   "text": "are generally capable and are on track to then rapidly become better than humans at everything. >> Okay, so Cindy Wu writes on X, Jorkesh"
+  },
+  {
+   "start": 165.292,
+   "end": 175.492,
+   "text": "conveniently sweeps under the rug that climbing a metric involves defining it. Supposing you define it in a way that avoids good harding, reward hacking, etc., you need data and environments"
+  },
+  {
+   "start": 175.492,
+   "end": 183.692,
+   "text": "which do the lifting. On defining good metrics, this is most of the game of making AGI, converting fuzzy concepts to formalized objects you can climb without"
+  },
+  {
+   "start": 183.692,
+   "end": 192.592,
+   "text": "gaming, which requires costly fixes later. He elides the hard problem by saying AI will just automate data."
+  },
+  {
+   "start": 192.592,
+   "end": 199.692,
+   "text": ">> Um I think there's two parts to Cindy's objection here. One is can we find metrics which capture general AI"
+  },
+  {
+   "start": 199.692,
+   "end": 207.592,
+   "text": "progress? Are we aware of such metrics? And two, will we be able to generate the data that makes AI's good at getting"
+  },
+  {
+   "start": 207.592,
+   "end": 215.892,
+   "text": "better at those metrics? A big part of my essay was dedicated to articulating what those verifiable proxies for general AI progress are,"
+  },
+  {
+   "start": 215.892,
+   "end": 224.692,
+   "text": "right? So in pre-training, the loss on a held-out corpus is not only a proxy for pre-training progress, it is the basis of pre-training progress and that is"
+  },
+  {
+   "start": 224.692,
+   "end": 233.692,
+   "text": "extremely verifiable. Um and there's a lot of other proxies you can come up with that are just general intelligence capabilities that are kind of agnostic for any given"
+  },
+  {
+   "start": 233.692,
+   "end": 241.792,
+   "text": "paradigm. For example, how fast do you master a video game you've never seen before? Um this is one of the key ways that humans are different from current AI's, that humans master in video games"
+  },
+  {
+   "start": 241.792,
+   "end": 250.094,
+   "text": "really rapidly. Um, how fast can an AI that has only seen a data corpus up to 1700 figure out general relativity? How many open math problems can it solve,"
+  },
+  {
+   "start": 250.094,
+   "end": 257.594,
+   "text": "right? So there's a lot of paradigm agnostic hard metrics of progress we can come up with. The second argument here is"
+  },
+  {
+   "start": 257.594,
+   "end": 266.294,
+   "text": "learning algorithms, the application of learning algorithms is very general. The transformer was invented to beat the existing state of the art in"
+  },
+  {
+   "start": 266.294,
+   "end": 273.094,
+   "text": "translation, but because that architecture or the implications of the architecture were general, it also was"
+  },
+  {
+   "start": 273.094,
+   "end": 283.094,
+   "text": "really good at predicting the next token in um in wikitext. It's also really good at generating images and so on. Um, and"
+  },
+  {
+   "start": 283.094,
+   "end": 291.694,
+   "text": "similarly with reasoning models, you know, initially they were invented and they were debugged to like solve high school math problems and simple coding problems and now they're applicable and"
+  },
+  {
+   "start": 291.694,
+   "end": 302.094,
+   "text": "useful across lots of different domains. And so the breakthroughs that are made in AI end up being measurable on lots of different metrics and the reason they're"
+  },
+  {
+   "start": 302.094,
+   "end": 310.594,
+   "text": "measurable across lots of different metrics is because AI or intelligence is general and because of that these general"
+  },
+  {
+   "start": 310.594,
+   "end": 320.094,
+   "text": "improvements show up and make contact with reality in lots of different ways. >> So you started out by saying that there were two subpoints you wanted to address. The first is around verifiable"
+  },
+  {
+   "start": 320.094,
+   "end": 330.294,
+   "text": "proxies and I think I understand that your answer is something of the sort of it is not just that there are verifiable proxies that we can hill climb. They are like the things themselves that we can"
+  },
+  {
+   "start": 330.294,
+   "end": 337.494,
+   "text": "work on. And so AI research makes itself particularly amenable to hill climbing. The second is around how we actually get"
+  },
+  {
+   "start": 337.494,
+   "end": 344.394,
+   "text": "the data to do that sort of work and that is the part I don't think I understand. So I'd be curious what your thoughts are."
+  },
+  {
+   "start": 344.394,
+   "end": 353.794,
+   "text": ">> Yeah. So it is true that data is a big part of AI progress. Um, the question is what is the nature of those data improvements?"
+  },
+  {
+   "start": 353.794,
+   "end": 363.394,
+   "text": "And it seems to be the case, based on external evidence, that the nature of those improvements are the things that ML researchers who are not experts in"
+  },
+  {
+   "start": 363.394,
+   "end": 371.495,
+   "text": "any domain other than ML research are able to do. So when you look at how do pre-training data improvements happen? Um I actually did some research on this. We ended up spending probably on the"
+  },
+  {
+   "start": 371.495,
+   "end": 380.195,
+   "text": "order of like tens to maybe $100,000 of GPUs on this. >> I won't say it here. >> Um and uh hopefully it was worth it just"
+  },
+  {
+   "start": 380.195,
+   "end": 390.195,
+   "text": "so I can say this one comment, which is we did this study about if you look at data corpuses from I mean this is Jerry Han by the way, who's a student at Princeton. And we did"
+  },
+  {
+   "start": 390.195,
+   "end": 399.595,
+   "text": "the study if you look at data corpuses from 2019 until 2026 and then you look at architectures from 2019 till 2026 um which explains"
+  },
+  {
+   "start": 399.595,
+   "end": 408.895,
+   "text": "why we've gotten better at pre-training. And we found that actually data explains more of the progress than the architectures. But what we found is that if you look at how the data has gotten"
+  },
+  {
+   "start": 408.895,
+   "end": 419.295,
+   "text": "better, so people have released you know public data sets of pre-training over time, the main improvements are just better methods for filtering data and better better methods for coming up with"
+  },
+  {
+   "start": 419.295,
+   "end": 429.095,
+   "text": "synthetic data. And the this is just work that ML researchers are doing on their computers who are not experts in Shakespeare or uh"
+  },
+  {
+   "start": 429.095,
+   "end": 437.195,
+   "text": "quantum mechanics or whatever is in the pre-training corpus. They're just doing empirical science about hey if I do if I filter the data this way instead of that"
+  },
+  {
+   "start": 437.195,
+   "end": 443.095,
+   "text": "way, will my end model will be better at solving math problems? If I make synthetic data this way instead of that"
+  },
+  {
+   "start": 443.095,
+   "end": 453.095,
+   "text": "way, will my end model be good at you know doing um law or whatever? And so uh this is just like bread and butter ML"
+  },
+  {
+   "start": 453.095,
+   "end": 461.795,
+   "text": "research work. >> To To jump in, just you mean as opposed to having to hire a bunch of experts in law and then a bunch of experts in"
+  },
+  {
+   "start": 461.795,
+   "end": 471.795,
+   "text": "banking and a bunch of experts in to generate a bunch of like very sort of specific examples, it is more that these ML researchers, who themselves may know nothing about these domains, can do it"
+  },
+  {
+   "start": 471.795,
+   "end": 480.495,
+   "text": "alone. >> Exactly. Now there is a question about can you automate those ML researchers? And this is a question I mean I'll explain my argument, the one I laid out"
+  },
+  {
+   "start": 480.495,
+   "end": 487.797,
+   "text": "in the blog post. One can disagree with this argument. Um the argument that I made is that yes, we do require some generalization. Not all"
+  },
+  {
+   "start": 487.797,
+   "end": 496.297,
+   "text": "parts of AI research are verifiable. And so to make the claim that we will get AI systems that are as competent as the top human researchers"
+  },
+  {
+   "start": 496.297,
+   "end": 504.797,
+   "text": "requires AI to generalize. But I think there's pretty compelling arguments that we will see this kind of generalization. If you look in math, for example, math"
+  },
+  {
+   "start": 504.797,
+   "end": 513.197,
+   "text": "as a domain maybe quote unquote verifiable, but it's not like we solve this millennium prize problem by training the AI to solve other"
+  },
+  {
+   "start": 513.197,
+   "end": 522.097,
+   "text": "millennium prize problems, right? There is generalization from more tractable and less ambitious problems to millennium prize problems. Or you look at coding agents today,"
+  },
+  {
+   "start": 522.097,
+   "end": 531.297,
+   "text": "it is obviously there's been tons and tons of training on different kinds of proxies for coding ability, but it's not like the particular program you're using Claude to write was one"
+  },
+  {
+   "start": 531.297,
+   "end": 540.597,
+   "text": "that was actually, you know, specifically trained for. It was not trained to help me make a blood on the clock tower environment. And yet it generalized. And so there is some"
+  },
+  {
+   "start": 540.597,
+   "end": 548.697,
+   "text": "argument or assumption that there will be generalization based on a scaffold of tremendous amounts of verifiable proxies that are"
+  },
+  {
+   "start": 548.697,
+   "end": 556.797,
+   "text": "getting optimized. And then this will lift the boats that are some weird analogy about a tie that is adjacent to the boats. >> And so, it's basically... it's just"
+  },
+  {
+   "start": 556.797,
+   "end": 566.597,
+   "text": "like, look: if you believe that ML researchers can currently, you know, sort of on their own independently improve data in a way that"
+  },
+  {
+   "start": 566.597,
+   "end": 575.897,
+   "text": "continues progress which it seems like you would argue there is evidence to support that then if you have some other entity that is as capable as current human ML"
+  },
+  {
+   "start": 575.897,
+   "end": 583.497,
+   "text": "researchers at their job, there's no reason to think they couldn't also do that and continue to do that. And so then the crux is just like okay, well,"
+  },
+  {
+   "start": 583.497,
+   "end": 590.497,
+   "text": "do you think we can get AI systems who are as competent at ML research as the current top in the field? And then there's arguments for that."
+  },
+  {
+   "start": 590.497,
+   "end": 599.497,
+   "text": ">> And another part of this argument is that as AI systems become better, they get better at learning. So if you"
+  },
+  {
+   "start": 599.497,
+   "end": 608.097,
+   "text": "wanted to make GPT-2 really good at being a lawyer, it would be almost impossible to fine tune GPT-2"
+  }
+ ]
+}

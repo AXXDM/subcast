@@ -1,6 +1,6 @@
 // 朗读: one button for reading text aloud (精读, 导读, 字幕中文) with a quick popover for switching engine, voice,
 // previewing, or filling the active engine's key; full configuration lives in Settings › 朗读.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { ChevronDown, ExternalLink, Settings, Square, Volume2 } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -9,19 +9,15 @@ import { useStore } from "../store";
 import { t, tr } from "../lib/i18n";
 import { localInstalled, refreshLocalTts, useLocalTts } from "../lib/localTts";
 import { KeyField, NO_AUTO } from "./KeyField";
+import { Popover } from "./Popover";
 import { PreviewButton, SHARED_KEY, isLocalEngine, useSystemVoices } from "./TtsSettings";
 import { RateControl, RatePicker } from "./RatePicker";
+import { Tooltip } from "./Tooltip";
 
 export function ReadAloud({ text, title }: { text: () => string; title?: string }) {
   const speaking = useStore((s) => s.speaking);
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const h = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
-    document.addEventListener("pointerdown", h);
-    return () => document.removeEventListener("pointerdown", h);
-  }, [open]);
   const read = () => void speak(text(), (m) => {
     useStore.getState().notify(tr(m));
     if (isKeyError(m)) setOpen(true);
@@ -30,15 +26,33 @@ export function ReadAloud({ text, title }: { text: () => string; title?: string 
     <div className="read-aloud" ref={box}>
       {speaking
         ? <button className="btn sm" onClick={stopSpeaking}><Square size={11} /> {t("停止朗读")}</button>
-        : <button className="btn sm" title={title ?? t("朗读")} onClick={read}><Volume2 size={13} /> {t("朗读")}</button>}
+        : (
+          <Tooltip label={title ?? t("朗读")}>
+            <button className="btn sm" onClick={read}><Volume2 size={13} /> {t("朗读")}</button>
+          </Tooltip>
+        )}
       <RatePicker />
-      <button className="icon-btn sm" aria-label={t("朗读设置")} title={t("朗读设置")} aria-expanded={open} onClick={() => setOpen(!open)}><ChevronDown size={13} /></button>
-      {open && <ReadAloudSettings onClose={() => setOpen(false)} />}
+      <Tooltip label={t("朗读设置")} disabled={open}>
+        <button className="icon-btn sm" aria-label={t("朗读设置")} aria-expanded={open} onClick={() => setOpen(!open)}><ChevronDown size={13} /></button>
+      </Tooltip>
+      <ReadAloudSettings open={open} anchorRef={box} onClose={() => setOpen(false)} />
     </div>
   );
 }
 
-export function ReadAloudSettings({ onClose }: { onClose?: () => void }) {
+export function ReadAloudSettings({
+  onClose,
+  open = true,
+  anchorRef,
+  side = "bottom",
+  align = "right",
+}: {
+  onClose?: () => void;
+  open?: boolean;
+  anchorRef?: RefObject<HTMLElement | null>;
+  side?: "bottom" | "top";
+  align?: "left" | "right" | "center";
+}) {
   const { settings, saveSettings, openSettings } = useStore(
     useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings, openSettings: s.openSettings })),
   );
@@ -71,8 +85,8 @@ export function ReadAloudSettings({ onClose }: { onClose?: () => void }) {
   const zhSysVoices = sysVoices.filter((v) => v.lang.toLowerCase().startsWith("zh")).slice(0, 8);
   const popSysVoices = zhSysVoices.length > 0 ? zhSysVoices : sysVoices.slice(0, 8);
 
-  return (
-    <div className="read-aloud-pop" role="dialog" aria-label={t("朗读设置")}>
+  const body = (
+    <>
       <div className="setup-head">
         <p className="setup-title">{t("朗读引擎")}</p>
         <button
@@ -222,6 +236,29 @@ export function ReadAloudSettings({ onClose }: { onClose?: () => void }) {
           ? t("完全在本机离线合成，文字不会离开你的电脑。")
           : t("朗读时文字会发送到 {name}。", { name: t(svc.name) })}
       </p>
+    </>
+  );
+
+  if (anchorRef) {
+    return (
+      <Popover
+        open={open}
+        onClose={() => onClose?.()}
+        anchorRef={anchorRef}
+        align={align}
+        side={side}
+        className="read-aloud-pop"
+        role="dialog"
+        ariaLabel={t("朗读设置")}
+      >
+        {body}
+      </Popover>
+    );
+  }
+  if (!open) return null;
+  return (
+    <div className="read-aloud-pop" role="dialog" aria-label={t("朗读设置")}>
+      {body}
     </div>
   );
 }
