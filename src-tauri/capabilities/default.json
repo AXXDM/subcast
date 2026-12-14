@@ -119,6 +119,7 @@
     "allow-shadow-stop",
     "allow-shadow-clear",
     "allow-shadow-ready",
+    "allow-shadow-status",
     "allow-shadow-hear",
     "allow-open-mic-settings",
     "allow-list-audio-cache",

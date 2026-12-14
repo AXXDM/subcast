@@ -8,8 +8,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { listen } from "@tauri-apps/api/event";
-import { Check, Clock, Mic, MicOff, RotateCcw, SkipForward, Volume2 } from "lucide-react";
-import { api, errorText, type Segment } from "../lib/api";
+import { Check, Clock, Loader2, Mic, MicOff, RotateCcw, SkipForward, Volume2 } from "lucide-react";
+import { api, errorText, type Segment, type ShadowStatus } from "../lib/api";
 import { timedPieces } from "../lib/pieces";
 import {
   SHADOW_PAUSE_MAX,
@@ -46,6 +46,9 @@ interface Shadow {
   fallback: string | null;
   /** The microphone gives only silence: most likely access is turned off in the system settings. */
   silent: boolean;
+  backendKind: "local" | "cloud" | null;
+  backendName: string | null;
+  hearing: boolean;
   said: number;
   scoreSum: number;
   /** Timed pause countdown: total ms and end timestamp. */
@@ -63,6 +66,9 @@ const initial: Shadow = {
   fallbackKind: null,
   fallback: null,
   silent: false,
+  backendKind: null,
+  backendName: null,
+  hearing: false,
   said: 0,
   scoreSum: 0,
   waitTotal: 0,
@@ -85,6 +91,7 @@ function piecesOf(segments: Segment[]): Piece[] {
 export function useShadowing(on: boolean, epId: string, segments: Segment[], language: string) {
   const score = useStore((s) => s.settings.shadowScore !== false);
   const model = useStore((s) => s.settings.asrModel);
+  const asrEngine = useStore((s) => s.settings.asrEngine);
   const settingsOpen = useStore((s) => s.settingsOpen);
   const pieces = useMemo(() => piecesOf(segments), [segments]);
   const [modelRev, setModelRev] = useState(0);
@@ -93,7 +100,8 @@ export function useShadowing(on: boolean, epId: string, segments: Segment[], lan
   useEffect(() => {
     const justClosed = wasSettingsOpen.current && !settingsOpen;
     wasSettingsOpen.current = settingsOpen;
-    if (justClosed && on && score && useShadow.getState().fallbackKind === "no-model") {
+    const fk = useShadow.getState().fallbackKind;
+    if (justClosed && on && score && (fk === "no-model" || fk === "hear-error")) {
       setModelRev((n) => n + 1);
     }
   }, [settingsOpen, on, score]);
@@ -106,6 +114,7 @@ export function useShadowing(on: boolean, epId: string, segments: Segment[], lan
     let lastEnd = -1;
     let replayingEnd: number | null = null;
     let scoring = false;
+    let backendKind: "local" | "cloud" = "local";
     // Listening state, reset at each turn.
     let turnAt = 0, lastVoice = 0, spoke = false, inflight: Promise<void> | null = null, lastHeard = 0, tick: number | undefined, quietSince = 0, loudest = 0;
     useShadow.setState({ ...initial });
@@ -130,7 +139,7 @@ export function useShadowing(on: boolean, epId: string, segments: Segment[], lan
     const next = () => {
       clearTimers();
       commitCurrent();
-      useShadow.setState({ phase: "playing", words: null, tries: 0, bestScore: null, lastScore: null, waitTotal: 0, waitUntil: 0 });
+      useShadow.setState({ phase: "playing", words: null, tries: 0, bestScore: null, lastScore: null, waitTotal: 0, waitUntil: 0, hearing: false });
       play();
     };
 
@@ -157,7 +166,7 @@ export function useShadowing(on: boolean, epId: string, segments: Segment[], lan
       clearTimers();
       void api.shadowClear();
       turnAt = Date.now(); spoke = false; lastHeard = 0; quietSince = Date.now();
-      useShadow.setState({ phase: "listening", words: null, waitTotal: 0, waitUntil: 0 });
+      useShadow.setState({ phase: "listening", words: null, waitTotal: 0, waitUntil: 0, hearing: false });
       tick = window.setInterval(onTick, 200);
     };
 
@@ -171,8 +180,12 @@ export function useShadowing(on: boolean, epId: string, segments: Segment[], lan
     };
 
     const hear = (final: boolean) => {
+      if (final) useShadow.setState({ hearing: true });
       const run = api.shadowHear(model, language).then((text) => {
-        if (!alive || useShadow.getState().phase !== "listening") return;
+        if (!alive || useShadow.getState().phase !== "listening") {
+          if (alive && final) useShadow.setState({ hearing: false });
+          return;
+        }
         const words = heard(text);
         if (!final) { if (text) useShadow.setState({ words }); return; }
         stopListening();
@@ -181,6 +194,7 @@ export function useShadowing(on: boolean, epId: string, segments: Segment[], lan
         useShadow.setState((s) => ({
           phase: ok ? "passed" : "missed",
           words,
+          hearing: false,
           tries: s.tries + 1,
           lastScore: stats.ratio,
           bestScore: s.bestScore == null ? stats.ratio : Math.max(s.bestScore, stats.ratio),
@@ -195,7 +209,7 @@ export function useShadowing(on: boolean, epId: string, segments: Segment[], lan
       }).catch((e) => {
         if (!alive) return;
         clearTimers();
-        useShadow.setState({ phase: "waiting", fallbackKind: "hear-error", fallback: errorText(e), waitTotal: 0, waitUntil: 0 });
+        useShadow.setState({ phase: "waiting", hearing: false, fallbackKind: "hear-error", fallback: errorText(e), waitTotal: 0, waitUntil: 0 });
       });
       inflight = run.finally(() => { inflight = null; });
     };
@@ -204,8 +218,8 @@ export function useShadowing(on: boolean, epId: string, segments: Segment[], lan
       if (useShadow.getState().phase !== "listening") return;
       const now = Date.now();
       if (!spoke) return;
-      // Partial results while speaking, one at a time.
-      if (!inflight && now - lastHeard > 1000 && now - lastVoice < QUIET_MS) { lastHeard = now; hear(false); }
+      // Partial results while speaking, one at a time (local models only; cloud ASR scores once after quiet).
+      if (backendKind === "local" && !inflight && now - lastHeard > 1000 && now - lastVoice < QUIET_MS) { lastHeard = now; hear(false); }
       if (now - lastVoice >= QUIET_MS) {
         stopListening();
         const finish = () => { if (alive && useShadow.getState().phase === "listening") hear(true); };
@@ -243,15 +257,24 @@ export function useShadowing(on: boolean, epId: string, segments: Segment[], lan
 
     const start = async () => {
       if (!score) return;
-      if (!(await api.shadowReady(model).catch(() => false))) {
-        useShadow.setState({ fallbackKind: "no-model", fallback: null });
+      let st: ShadowStatus;
+      try {
+        st = await api.shadowStatus(model);
+      } catch {
+        const ok = await api.shadowReady(model).catch(() => false);
+        st = { kind: ok ? "local" : "none", id: null, name: null };
+      }
+      if (!alive) return;
+      if (st.kind === "none") {
+        useShadow.setState({ fallbackKind: "no-model", fallback: null, backendKind: null, backendName: null });
         return;
       }
+      backendKind = st.kind;
       try {
         await api.shadowStart();
         if (!alive) { void api.shadowStop(); return; }
         scoring = true;
-        useShadow.setState({ fallbackKind: null, fallback: null });
+        useShadow.setState({ fallbackKind: null, fallback: null, backendKind: st.kind, backendName: st.name ?? null });
       } catch (e) {
         if (!alive) return;
         useShadow.setState({ fallbackKind: "mic-error", fallback: t("麦克风打不开：{error}", { error: errorText(e) }) });
@@ -267,7 +290,7 @@ export function useShadowing(on: boolean, epId: string, segments: Segment[], lan
         if (ph !== "playing") {
           clearTimers();
           commitCurrent();
-          useShadow.setState({ phase: "playing", words: null, tries: 0, bestScore: null, lastScore: null, waitTotal: 0, waitUntil: 0 });
+          useShadow.setState({ phase: "playing", words: null, tries: 0, bestScore: null, lastScore: null, waitTotal: 0, waitUntil: 0, hearing: false });
         }
       }
       if (!s.playing || s.time === prev.time) return;
@@ -310,7 +333,7 @@ export function useShadowing(on: boolean, epId: string, segments: Segment[], lan
         if (!p) return;
         replayingEnd = p.end;
         lastEnd = -1;
-        useShadow.setState({ phase: "playing", words: null, waitTotal: 0, waitUntil: 0 });
+        useShadow.setState({ phase: "playing", words: null, waitTotal: 0, waitUntil: 0, hearing: false });
         const st = useStore.getState();
         st.player?.seek(p.start);
         play();
@@ -331,7 +354,7 @@ export function useShadowing(on: boolean, epId: string, segments: Segment[], lan
       if (scoring) void api.shadowStop();
       useShadow.setState({ ...initial });
     };
-  }, [on, epId, pieces, score, model, language, modelRev]);
+  }, [on, epId, pieces, score, model, asrEngine, language, modelRev]);
 }
 
 let controls: { again: () => void; replay: () => void; skip: () => void; retime: (pauseSec: number) => void } | null = null;
@@ -467,7 +490,7 @@ function ShadowPauseControl({ value, onChange }: { value: number; onChange: (sec
 
 export function ShadowBar({ onExit }: { onExit: () => void }) {
   useLang((s) => s.lang);
-  const { phase, piece, words, level, tries, bestScore, lastScore, fallbackKind, fallback, silent, said, scoreSum, waitTotal, waitUntil } = useShadow();
+  const { phase, piece, words, level, tries, bestScore, lastScore, fallbackKind, fallback, silent, hearing, said, scoreSum, waitTotal, waitUntil } = useShadow();
   const { score, pauseSecRaw, save } = useStore(useShallow((s) => ({
     score: s.settings.shadowScore !== false,
     pauseSecRaw: s.settings.shadowPauseSec,
@@ -500,7 +523,7 @@ export function ShadowBar({ onExit }: { onExit: () => void }) {
     : !scoring ? (
       manualScoreWait ? t("轮到你了，跟着说一遍") : t("听原声，说完会停下来等你跟读")
     )
-    : phase === "listening" ? t("轮到你了，跟着说这一句")
+    : phase === "listening" ? (hearing ? t("正在识别打分…") : t("轮到你了，跟着说这一句"))
     : phase === "passed" ? t("说得好 · {p}%", { p: stats?.pct ?? Math.round((lastScore ?? 1) * 100) })
     : phase === "missed" ? (
       stats
@@ -512,9 +535,9 @@ export function ShadowBar({ onExit }: { onExit: () => void }) {
   return (
     <div className={`shadow-bar ${scoring ? "scoring" : ""}`}>
       <div className="shadow-head">
-        {phase === "passed" ? <Check size={13} /> : silent ? <MicOff size={13} /> : <Mic size={13} />}
+        {scoring && hearing ? <Loader2 size={13} className="spin" /> : phase === "passed" ? <Check size={13} /> : silent ? <MicOff size={13} /> : <Mic size={13} />}
         <span className="shadow-status">{status}</span>
-        {scoring && phase === "listening" && <span className="shadow-level" aria-hidden><span style={{ transform: `scaleX(${Math.min(1, level * 4)})` }} /></span>}
+        {scoring && phase === "listening" && !hearing && <span className="shadow-level" aria-hidden><span style={{ transform: `scaleX(${Math.min(1, level * 4)})` }} /></span>}
         {scoring && session.count > 0 && (
           <Tooltip label={t("这次跟读的句数和平均说中的单词比例")}>
             <span className="shadow-score num">{t("{n} 句 · {p}%", { n: session.count, p: session.avgPct })}</span>
@@ -588,7 +611,7 @@ export function ShadowBar({ onExit }: { onExit: () => void }) {
       )}
       {score && fallbackKind === "no-model" && (
         <p className="shadow-note">
-          {t("还没有本机语音模型，先手动停顿等你跟读。下载本机模型后即可自动打分。")}{" "}
+          {t("还没有可用的语音识别模型，先手动停顿等你跟读。下载本机模型或配置 DeepSeek 等云端 API Key 后即可自动打分。")}{" "}
           <button type="button" className="link-btn" onClick={() => useStore.getState().openSettings("asr")}>{t("前往 设置 › 语音识别")}</button>
         </p>
       )}

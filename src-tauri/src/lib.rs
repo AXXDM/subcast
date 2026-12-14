@@ -805,13 +805,18 @@ fn shadow_clear() {
 
 #[tauri::command]
 fn shadow_ready(state: State<'_, AppState>, model: String) -> bool {
-    shadow::ready(&state.ctx.data, &model)
+    shadow::ready(&state.ctx, &model)
+}
+
+#[tauri::command(async)]
+fn shadow_status(state: State<'_, AppState>, model: String) -> shadow::ShadowStatus {
+    shadow::status(&state.ctx, &model)
 }
 
 #[tauri::command]
 async fn shadow_hear(state: State<'_, AppState>, model: String, language: String) -> Res<String> {
     guard::guarded(async move {
-        shadow::hear(&state.ctx.data, &model, &language).await.map_err(e)
+        shadow::hear(&state.ctx, &model, &language).await.map_err(e)
     }).await
 }
 
@@ -1535,6 +1540,7 @@ fn set_menu_labels(app: AppHandle, labels: Vec<String>) -> Res<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    subcast_core::suppress_windows_error_dialogs();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--asr-worker") {
         std::process::exit(asr::worker_main(&args[2..]));
@@ -1631,7 +1637,7 @@ pub fn run() {
             set_progress, set_watched, mark_show_watched, mark_show_seen, library_stats, search_library, search_podcasts, search_show, load_transcript, fetch_official_transcript, transcribe, save_transcript, cancel_job, asr_models,
             download_model, delete_model, aligner_status, aligner_ensure, get_blob, set_blob, get_settings, set_settings, set_api_key, has_api_key, llm_chat, translate_texts, shared_transcript, shared_exists, shared_guide, share_guide, shared_article, share_article, shared_chapters, share_chapters, asr_elsewhere, log_listen, listening_stats, rescan_models, youtube_subscriptions, youtube_subscriptions_from_cookies, extract_takeout_zip, open_privacy_settings, export_opml, local_agents, probe_agent, agent_models, warm_agent, share_translation, ui_ready, ui_check, refresh_config, youtube_stream, prepare_youtube, youtube_sign_in, youtube_signed_in, youtube_sign_out, network_check, youtube_tracks, use_youtube_track, youtube_channel_feed, qiaomu_detail, official_transcript_doc, preview_show, list_models, tts_speak, cached_show, save_image, learn_clip, save_text, export_pdf, export_anki, set_menu_labels,
             app_update_check, app_update_download, app_update_install,
-            shadow_start, shadow_stop, shadow_clear, shadow_ready, shadow_hear, open_mic_settings,
+            shadow_start, shadow_stop, shadow_clear, shadow_ready, shadow_status, shadow_hear, open_mic_settings,
             download_episode, list_downloads, delete_download, clear_downloads, list_video_cache, cache_video, clear_video_cache, trim_video_cache, align_audio, save_time_map, list_audio_cache, audio_stream, local_media_url, youtube_audio_stream, share_polished, align_video, clear_audio_cache, storage_info, open_data_folder, reveal_download, clear_temp, full_notes, tts_synthesize, dub_line, dub_test, clear_dub_cache, tts_system_voices, clear_tts_cache, local_tts_status, local_tts_install, local_tts_delete,
             video_clip_env, video_clip_warm, video_clip_prepare, video_clip_analyze, video_clip_render, retranscribe_clip, reveal_file,
             db_data_version, cli_status, cli_install, mcp_targets, mcp_connect, mcp_disconnect,

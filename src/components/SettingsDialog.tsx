@@ -286,7 +286,7 @@ export function SettingsView() {
           {section === "asr" && (
             <section className="setup-block">
               <p className="setup-title">{t("语音识别")}</p>
-              <p className="muted small">{t("本机模型用于没有字幕时听写、音频时间轴对齐和跟读打分；云端服务更快，仅用于听写字幕。")}</p>
+              <p className="muted small">{t("本机模型用于没有字幕时听写、音频时间轴对齐和跟读打分；云端服务更快，支持听写字幕和跟读打分。")}</p>
               <div className="engine-switch">
                 <button className={`engine ${settings.asrEngine === "local" ? "on" : ""}`} onClick={() => saveSettings({ asrEngine: "local" })}>
                   <Cpu size={18} /><div><p>{t("本机模型")}</p><p className="muted small">{t("免费，音频不出本机")}</p></div>

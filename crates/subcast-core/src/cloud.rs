@@ -192,6 +192,123 @@ async fn time_text(text: &str, pcm: Option<&[f32]>, offset: f64, len: f64, ctx: 
     }
 }
 
+/// Resolves the API key for a cloud ASR service (trimmed non-empty), sharing `deepseek` key when protocol is `"deepseek"`.
+pub fn resolve_api_key(cfg: &CloudAsr) -> Option<String> {
+    crate::llm::get_key(&format!("asr.{}", cfg.id))
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .or_else(|| {
+            (cfg.protocol == "deepseek")
+                .then(|| crate::llm::get_key("deepseek").map(|k| k.trim().to_string()).filter(|k| !k.is_empty()))
+                .flatten()
+        })
+}
+
+/// Recognizes a single short utterance (such as a shadowing sentence at 16 kHz mono) and returns plain text.
+pub async fn recognize_utterance(cfg: &CloudAsr, samples: &[f32], language: &str) -> Result<String> {
+    let key = resolve_api_key(cfg).unwrap_or_default();
+    if cfg.needs_key.unwrap_or(true) && key.is_empty() {
+        return Err(anyhow!("请先在设置里填写这个识别服务的 API Key"));
+    }
+    let wav = wav_bytes(samples, RATE);
+    let base = cfg.base_url.trim().trim_end_matches('/');
+    let mut last = String::new();
+    for attempt in 0..2 {
+        let res = if cfg.protocol == "deepseek" {
+            let part = reqwest::multipart::Part::bytes(wav.clone()).file_name("input.wav").mime_str("audio/wav")?;
+            let b = client().post(format!("{base}/v1/tools/asr")).multipart(reqwest::multipart::Form::new().part("file", part))
+                .timeout(std::time::Duration::from_secs(25));
+            (if key.is_empty() { b } else { b.bearer_auth(&key) }).send().await
+        } else if cfg.protocol == "doubao" {
+            let audio = base64::engine::general_purpose::STANDARD.encode(&wav);
+            let mut req = client().post(format!("{base}/auc/bigmodel/recognize/flash"))
+                .header("X-Api-Resource-Id", "volc.bigasr.auc_turbo")
+                .header("X-Api-Request-Id", uuid::Uuid::new_v4().to_string())
+                .header("X-Api-Sequence", "-1")
+                .json(&json!({
+                    "user": { "uid": "subcast" },
+                    "audio": { "data": audio },
+                    "request": {
+                        "model_name": if cfg.model.is_empty() { "bigmodel" } else { cfg.model.as_str() },
+                        "enable_itn": true,
+                        "enable_punc": true,
+                        "show_utterances": true
+                    }
+                }))
+                .timeout(std::time::Duration::from_secs(25));
+            if !key.is_empty() { req = req.header("X-Api-Key", &key); }
+            req.send().await
+        } else {
+            let part = reqwest::multipart::Part::bytes(wav.clone()).file_name("chunk.wav").mime_str("audio/wav")?;
+            let mut form = reqwest::multipart::Form::new().text("model", cfg.model.clone());
+            if cfg.id != "siliconflow" {
+                form = form.text("response_format", "json");
+                if language != "auto" && !language.trim().is_empty() {
+                    form = form.text("language", language.to_string());
+                }
+            }
+            let b = client().post(format!("{base}/audio/transcriptions"))
+                .multipart(form.part("file", part))
+                .timeout(std::time::Duration::from_secs(25));
+            (if key.is_empty() { b } else { b.bearer_auth(&key) }).send().await
+        };
+
+        match res {
+            Err(err) => { last = err.to_string(); }
+            Ok(r) => {
+                let status = r.status();
+                let code = r.headers().get("X-Api-Status-Code").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                let msg = r.headers().get("X-Api-Message").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                let body = r.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    let detail: String = body.chars().take(200).collect();
+                    if status.as_u16() == 401 || status.as_u16() == 403 {
+                        return Err(anyhow!("识别服务拒绝了请求：Key 无效或没有权限（{detail}）"));
+                    }
+                    if status.is_client_error() && status.as_u16() != 429 {
+                        return Err(anyhow!("识别服务出错（{status}）：{detail}"));
+                    }
+                    last = format!("{status} {detail}");
+                } else if cfg.protocol == "deepseek" {
+                    let v: Value = serde_json::from_str(&body).map_err(|_| anyhow!("DeepSeek 返回了无法解析的结果"))?;
+                    if let Some(err) = v.get("error") {
+                        return Err(anyhow!("DeepSeek 识别失败：{}", err["message"].as_str().unwrap_or(&err.to_string())));
+                    }
+                    return Ok(v["text"].as_str().unwrap_or("").trim().to_string());
+                } else if cfg.protocol == "doubao" {
+                    if code == "20000003" { return Ok(String::new()); }
+                    if !code.is_empty() && code != "20000000" {
+                        if code.starts_with("55") { last = format!("{code} {msg}"); }
+                        else { return Err(anyhow!("豆包识别失败（{code}）：{msg}")); }
+                    } else {
+                        let v: Value = serde_json::from_str(&body).map_err(|_| anyhow!("豆包返回了无法解析的结果"))?;
+                        let utts = v["result"]["utterances"].as_array().cloned().unwrap_or_default();
+                        let text = if !utts.is_empty() {
+                            utts.iter().filter_map(|u| u["text"].as_str().map(str::trim).filter(|s| !s.is_empty())).collect::<Vec<_>>().join(" ")
+                        } else {
+                            v["result"]["text"].as_str().unwrap_or("").trim().to_string()
+                        };
+                        return Ok(text);
+                    }
+                } else {
+                    let v: Value = serde_json::from_str(&body).map_err(|_| anyhow!("识别服务返回了无法解析的结果"))?;
+                    if let Some(t) = v["text"].as_str() {
+                        return Ok(t.trim().to_string());
+                    }
+                    let text = v["segments"].as_array()
+                        .map(|segs| segs.iter().filter_map(|s| s["text"].as_str().map(str::trim).filter(|t| !t.is_empty())).collect::<Vec<_>>().join(" "))
+                        .unwrap_or_default();
+                    return Ok(text);
+                }
+            }
+        }
+        if attempt == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
+    }
+    Err(anyhow!("连接识别服务失败：{last}"))
+}
+
 /// Recognises 16 kHz mono samples in silence-aligned chunks, a few at a time, reporting progress 0–1
 /// and streaming finished chunks via `on_chunk`.
 pub async fn transcribe_stream(
@@ -204,8 +321,7 @@ pub async fn transcribe_stream(
     on_chunk: impl Fn(&[Segment]),
 ) -> Result<Vec<Segment>> {
     // DeepSeek recognition uses the same key as DeepSeek for Q&A when it has none of its own.
-    let key = crate::llm::get_key(&format!("asr.{}", cfg.id)).filter(|k| !k.is_empty())
-        .or_else(|| (cfg.protocol == "deepseek").then(|| crate::llm::get_key("deepseek")).flatten()).unwrap_or_default();
+    let key = resolve_api_key(cfg).unwrap_or_default();
     if cfg.needs_key.unwrap_or(true) && key.is_empty() { return Err(anyhow!("请先在设置里填写这个识别服务的 API Key")); }
     let target_secs = cfg.chunk_secs.unwrap_or(if cfg.protocol == "doubao" { 300.0 } else { 20.0 }).max(4.0);
     let max_secs = (target_secs * 1.35).min(if cfg.protocol == "deepseek" { 118.0 } else { 360.0 }).max(target_secs);
@@ -367,5 +483,35 @@ mod asr_request_tests {
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].text, "Timed control.");
         assert_eq!((segments[0].start, segments[0].end), (5.25, 6.5));
+    }
+
+    #[tokio::test]
+    async fn recognize_utterance_deepseek_posts_to_tools_asr() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", server.server_addr());
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut request = server.recv_timeout(std::time::Duration::from_secs(15)).unwrap().expect("request");
+            assert_eq!(request.url(), "/v1/tools/asr");
+            let mut body = Vec::new();
+            request.as_reader().read_to_end(&mut body).unwrap();
+            let body = String::from_utf8_lossy(&body).into_owned();
+            request.respond(tiny_http::Response::from_string(r#"{"text":"Hello world."}"#)).unwrap();
+            tx.send(body).unwrap();
+        });
+        let cfg = CloudAsr {
+            id: "deepseek".to_string(),
+            protocol: "deepseek".to_string(),
+            base_url,
+            model: "asr".to_string(),
+            chunk_secs: Some(60.0),
+            needs_key: Some(false),
+        };
+        let text = recognize_utterance(&cfg, &[0.0; 160], "en").await.unwrap();
+        let body = rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap();
+        worker.join().unwrap();
+        assert_eq!(text, "Hello world.");
+        assert!(body.contains("filename=\"input.wav\""));
+        assert!(body.contains("RIFF"));
     }
 }

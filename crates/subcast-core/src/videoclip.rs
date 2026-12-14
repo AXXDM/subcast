@@ -4,10 +4,11 @@
 //! under `<data>/work/clips/<video_id>/`. Subtitles and title overlays are rendered in the WebView
 //! onto transparent PNG canvases and composited by FFmpeg's `overlay` filter so every FFmpeg
 //! build (even without `libass`/`drawtext`) produces crisp bilingual H.264 + AAC MP4 clips.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
@@ -144,11 +145,63 @@ fn exe(name: &str) -> String {
     if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }
 }
 
-/// Finds `ffmpeg` in SubCast's own `bin/`, PATH, or standard package-manager directories.
+static FFMPEG_HEALTH_CACHE: once_cell::sync::Lazy<parking_lot::Mutex<HashMap<PathBuf, (u64, Option<SystemTime>, bool)>>> =
+    once_cell::sync::Lazy::new(Default::default);
+
+fn invalidate_ffmpeg_cache(bin: &Path) {
+    FFMPEG_HEALTH_CACHE.lock().remove(bin);
+}
+
+/// Checks whether an FFmpeg binary actually launches (`ffmpeg -hide_banner -version`).
+/// Prevents broken/incomplete copies (e.g. Windows builds missing `avcodec-*.dll`) from shadowing healthy installs.
+pub fn is_ffmpeg_usable(bin: &Path) -> bool {
+    crate::suppress_windows_error_dialogs();
+    let Ok(meta) = std::fs::metadata(bin) else { return false };
+    if !meta.is_file() || meta.len() < 1024 {
+        return false;
+    }
+    let key = (meta.len(), meta.modified().ok());
+    if let Some(&(len, mtime, ok)) = FFMPEG_HEALTH_CACHE.lock().get(bin) {
+        if len == key.0 && mtime == key.1 {
+            return ok;
+        }
+    }
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["-hide_banner", "-version"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let ok = match cmd.spawn() {
+        Ok(mut child) => {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status.success(),
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break false;
+                    }
+                }
+            }
+        }
+        Err(_) => false,
+    };
+    FFMPEG_HEALTH_CACHE.lock().insert(bin.to_path_buf(), (key.0, key.1, ok));
+    ok
+}
+
+/// Finds a working `ffmpeg` in SubCast's own `bin/`, PATH, or standard package-manager directories.
 pub fn find_ffmpeg(data: &Path) -> Option<PathBuf> {
     let name = exe("ffmpeg");
     let own = data.join("bin").join(&name);
-    if own.is_file() { return Some(own); }
+    if own.is_file() && is_ffmpeg_usable(&own) { return Some(own); }
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
@@ -156,7 +209,9 @@ pub fn find_ffmpeg(data: &Path) -> Option<PathBuf> {
         dirs.push(d.into());
     }
     if let Some(h) = dirs::home_dir() { dirs.push(h.join(".local/bin")); }
-    dirs.into_iter().map(|d| d.join(&name)).find(|p| p.is_file())
+    let mut seen = HashSet::new();
+    dirs.retain(|d| seen.insert(d.clone()));
+    dirs.into_iter().map(|d| d.join(&name)).find(|p| p.is_file() && is_ffmpeg_usable(p))
 }
 
 static VT_CACHE: parking_lot::Mutex<Option<(PathBuf, bool)>> = parking_lot::Mutex::new(None);
@@ -206,7 +261,8 @@ fn ffmpeg_urls() -> Vec<&'static str> {
     } else if cfg!(target_os = "windows") {
         vec![
             "https://subcast.qiaomu.ai/tools/ffmpeg/ffmpeg-windows-x64.zip",
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+            "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
         ]
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         vec!["https://subcast.qiaomu.ai/tools/ffmpeg/ffmpeg-linux-arm64.tar.gz"]
@@ -231,6 +287,10 @@ pub async fn ensure_ffmpeg(
     let _ = FFMPEG_MIRROR;
     let target_name = exe("ffmpeg");
     let dest = data.join("bin").join(&target_name);
+    if dest.is_file() && !is_ffmpeg_usable(&dest) {
+        let _ = tokio::fs::remove_file(&dest).await;
+        invalidate_ffmpeg_cache(&dest);
+    }
     let tmp_dir = data.join("bin").join(".ffmpeg-dl");
 
     for url in ffmpeg_urls() {
@@ -253,14 +313,26 @@ pub async fn ensure_ffmpeg(
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
             }
-            if dest.is_file() { return Ok(dest); }
+            invalidate_ffmpeg_cache(&dest);
+            let check_dest = dest.clone();
+            let usable = tokio::task::spawn_blocking(move || is_ffmpeg_usable(&check_dest)).await.unwrap_or(false);
+            if usable {
+                return Ok(dest);
+            }
+            let _ = tokio::fs::remove_file(&dest).await;
+            invalidate_ffmpeg_cache(&dest);
         }
     }
     Err(anyhow!("未找到 ffmpeg，请先安装后重试"))
 }
 
+fn bin_name_matches(candidate: &str, expected: &str) -> bool {
+    if cfg!(windows) { candidate.eq_ignore_ascii_case(expected) } else { candidate == expected }
+}
+
 fn extract_ffmpeg_archive(archive: &Path, dest: &Path, bin_name: &str) -> Result<()> {
-    if let Some(parent) = dest.parent() { std::fs::create_dir_all(parent)?; }
+    let dest_dir = dest.parent().ok_or_else(|| anyhow!("invalid ffmpeg destination"))?;
+    std::fs::create_dir_all(dest_dir)?;
     let tmp = dest.with_extension("part");
     let file = std::fs::File::open(archive)?;
     if archive.to_string_lossy().ends_with(".tar.gz") {
@@ -277,23 +349,57 @@ fn extract_ffmpeg_archive(archive: &Path, dest: &Path, bin_name: &str) -> Result
             }
         }
         if !found { bail!("missing ffmpeg in tar.gz"); } // i18n-ignore
+        std::fs::rename(&tmp, dest)?;
     } else {
         let mut zip = zip::ZipArchive::new(file)?;
-        let mut found = false;
+        let mut bin_idx: Option<usize> = None;
+        let mut bin_dir: Option<PathBuf> = None;
         for i in 0..zip.len() {
-            let mut f = zip.by_index(i)?;
+            let f = zip.by_index(i)?;
             if !f.is_file() { continue; }
-            let name = Path::new(f.name()).file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name == bin_name {
-                let mut out = std::fs::File::create(&tmp)?;
-                std::io::copy(&mut f, &mut out)?;
-                found = true;
+            let p = Path::new(f.name());
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if bin_name_matches(name, bin_name) {
+                bin_idx = Some(i);
+                bin_dir = p.parent().map(Path::to_path_buf);
                 break;
             }
         }
-        if !found { bail!("missing ffmpeg in zip"); } // i18n-ignore
+        let Some(idx) = bin_idx else { bail!("missing ffmpeg in zip"); }; // i18n-ignore
+        {
+            let mut f = zip.by_index(idx)?;
+            let mut out = std::fs::File::create(&tmp)?;
+            std::io::copy(&mut f, &mut out)?;
+        }
+        std::fs::rename(&tmp, dest)?;
+        if let Some(dir_in_zip) = bin_dir {
+            for i in 0..zip.len() {
+                if i == idx { continue; }
+                let (dll_name, same_dir) = {
+                    let f = zip.by_index(i)?;
+                    if !f.is_file() { continue; }
+                    let p = Path::new(f.name());
+                    let same_dir = p.parent() == Some(dir_in_zip.as_path());
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                    (name, same_dir)
+                };
+                if !same_dir
+                    || !dll_name.to_ascii_lowercase().ends_with(".dll")
+                    || dll_name.contains('/')
+                    || dll_name.contains('\\')
+                    || dll_name.contains("..")
+                {
+                    continue;
+                }
+                let dll_dest = dest_dir.join(&dll_name);
+                let dll_tmp = dest_dir.join(format!("{dll_name}.part"));
+                let mut f = zip.by_index(i)?;
+                let mut out = std::fs::File::create(&dll_tmp)?;
+                std::io::copy(&mut f, &mut out)?;
+                std::fs::rename(&dll_tmp, &dll_dest)?;
+            }
+        }
     }
-    std::fs::rename(&tmp, dest)?;
     Ok(())
 }
 
@@ -1831,7 +1937,7 @@ pub fn with_loudness(filter: &str, has_audio: bool, gain_db: f64) -> String {
 /// Integrated loudness (LUFS) of `path` from `lead` for `duration` s; `None` for silence or a failed read.
 /// EBU R128 gating leaves pauses out, so cutting them later barely moves it.
 async fn measure_lufs(ffmpeg: &Path, path: &Path, lead: f64, duration: f64) -> Option<f64> {
-    let out = tokio::process::Command::new(ffmpeg)
+    let out = ffmpeg_cmd(ffmpeg)
         .args(["-hide_banner", "-nostats", "-ss", &format!("{:.3}", lead.max(0.0)), "-t", &format!("{duration:.3}"), "-i"])
         .arg(path)
         .args(["-vn", "-af", "ebur128", "-f", "null", "-"])
@@ -2309,11 +2415,84 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
         assert!(fadeblack.contains("[a0][a1]acrossfade=d=0.500:c1=exp:c2=exp[ax1]"));
         assert!(fadeblack.contains("[ax1][a2]acrossfade=d=0.500:c1=exp:c2=exp[a]"));
 
-        let (fade, total_f, td_f) = build_montage_graph(&[10.0, 12.0], Some("fade"));
-        assert!((td_f - 0.5).abs() < 1e-6);
-        assert!((total_f - 21.5).abs() < 1e-6);
-        assert!(fade.contains("xfade=transition=fade:duration=0.500:offset=9.500[v]"));
-        assert!(fade.contains("acrossfade=d=0.500:c1=qsin:c2=qsin[a]"));
+        let fade = build_montage_graph(&[10.0, 12.0], Some("fade"));
+        assert!((fade.2 - 0.5).abs() < 1e-6);
+        assert!((fade.1 - 21.5).abs() < 1e-6);
+        assert!(fade.0.contains("xfade=transition=fade:duration=0.500:offset=9.500[v]"));
+        assert!(fade.0.contains("acrossfade=d=0.500:c1=qsin:c2=qsin[a]"));
+    }
+
+    #[cfg(unix)]
+    fn write_padded_script(path: &Path, exit_code: i32) {
+        use std::os::unix::fs::PermissionsExt;
+        let pad = "# ".to_string() + &"x".repeat(1100);
+        let body = format!("#!/bin/sh\n{pad}\nexit {exit_code}\n");
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn ffmpeg_health_and_find_ignore_broken_copy() {
+        let dir = std::env::temp_dir().join(format!("subcast-ff-health-{}", uuid::Uuid::new_v4()));
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let own = bin_dir.join(exe("ffmpeg"));
+
+        assert!(!is_ffmpeg_usable(&own));
+        // Tiny corrupt file is rejected.
+        std::fs::write(&own, b"corrupt").unwrap();
+        invalidate_ffmpeg_cache(&own);
+        assert!(!is_ffmpeg_usable(&own));
+
+        #[cfg(unix)]
+        {
+            write_padded_script(&own, 1);
+            invalidate_ffmpeg_cache(&own);
+            assert!(!is_ffmpeg_usable(&own));
+
+            // Replacing the broken own binary with a failing stub keeps find_ffmpeg from returning it.
+            assert_ne!(find_ffmpeg(&dir).as_deref(), Some(own.as_path()));
+
+            // When replaced with a healthy executable, cache refreshes via mtime/size or invalidation.
+            write_padded_script(&own, 0);
+            invalidate_ffmpeg_cache(&own);
+            assert!(is_ffmpeg_usable(&own));
+            assert_eq!(find_ffmpeg(&dir).as_deref(), Some(own.as_path()));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_ffmpeg_archive_copies_sibling_dlls() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("subcast-ff-zip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("ffmpeg.zip");
+        let dest = dir.join("out").join("ffmpeg.exe");
+
+        {
+            let file = std::fs::File::create(&archive).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("ffmpeg-n8/bin/ffmpeg.exe", opts).unwrap();
+            zw.write_all(b"MZ-fake-ffmpeg-exe").unwrap();
+            zw.start_file("ffmpeg-n8/bin/avcodec-62.dll", opts).unwrap();
+            zw.write_all(b"MZ-fake-avcodec").unwrap();
+            zw.start_file("ffmpeg-n8/bin/avfilter-11.dll", opts).unwrap();
+            zw.write_all(b"MZ-fake-avfilter").unwrap();
+            zw.start_file("ffmpeg-n8/doc/ignore.dll", opts).unwrap();
+            zw.write_all(b"not-in-bin").unwrap();
+            zw.finish().unwrap();
+        }
+
+        extract_ffmpeg_archive(&archive, &dest, "ffmpeg.exe").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"MZ-fake-ffmpeg-exe");
+        assert_eq!(std::fs::read(dest.parent().unwrap().join("avcodec-62.dll")).unwrap(), b"MZ-fake-avcodec");
+        assert_eq!(std::fs::read(dest.parent().unwrap().join("avfilter-11.dll")).unwrap(), b"MZ-fake-avfilter");
+        assert!(!dest.parent().unwrap().join("ignore.dll").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn minimal_rgba_png_b64(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> String {
