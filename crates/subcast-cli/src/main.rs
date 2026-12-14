@@ -58,6 +58,7 @@ pub struct Cli {
 }
 
 fn main() {
+    subcast_core::suppress_windows_error_dialogs();
     // Whisper runs in a dedicated child process invoked as `<exe> --asr-worker ...`.
     let raw_args: Vec<String> = std::env::args().collect();
     if raw_args.get(1).map(String::as_str) == Some("--asr-worker") {

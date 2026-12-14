@@ -2,8 +2,8 @@
 import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useStore } from "../store";
-import { api } from "../lib/api";
-import { t } from "../lib/i18n";
+import { api, type ShadowStatus } from "../lib/api";
+import { t, tr } from "../lib/i18n";
 import { LEVELS, loadDict, useDict } from "../lib/dict";
 import { normalizeShadowPauseSec } from "../lib/shadowing";
 import { useWords } from "../lib/words";
@@ -20,14 +20,23 @@ export function LearnSettings() {
   const count = useWords((w) => Object.keys(w.words).length);
   const known = useWords((w) => Object.keys(w.known).length);
   const dictFailed = useDict((d) => d.failed);
-  const [modelReady, setModelReady] = useState<boolean | null>(null);
+  const [shadowStatus, setShadowStatus] = useState<ShadowStatus | null>(null);
   useEffect(() => { void useWords.getState().load(); if (s.learnOn) void loadDict(); }, [s.learnOn]);
   useEffect(() => {
     if (!s.learnOn) return;
     let alive = true;
-    void api.shadowReady(s.asrModel).then((ok) => { if (alive) setModelReady(ok); }).catch(() => { if (alive) setModelReady(false); });
+    const loadStatus = async () => {
+      try {
+        const st = await api.shadowStatus(s.asrModel);
+        if (alive) setShadowStatus(st);
+      } catch {
+        const ok = await api.shadowReady(s.asrModel).catch(() => false);
+        if (alive) setShadowStatus({ kind: ok ? "local" : "none", id: null, name: null });
+      }
+    };
+    void loadStatus();
     return () => { alive = false; };
-  }, [s.learnOn, s.asrModel]);
+  }, [s.learnOn, s.asrModel, s.asrEngine]);
 
   const exportAs = (kind: "anki" | "csv") => exportWords(kind, Object.values(useWords.getState().words).sort((x, y) => y.added - x.added));
 
@@ -80,9 +89,15 @@ export function LearnSettings() {
             <div className="ls-row sg-row">
               <div className="sg-text">
                 <p className="sg-title">{t("跟读打分模型")}</p>
-                <p className="muted small sg-sub">{modelReady ? t("本机语音模型已就绪，开启跟读即可实时打分。") : t("下载一个本机语音模型后，跟读时可以自动识别并打分。")}</p>
+                <p className="muted small sg-sub">
+                  {shadowStatus?.kind === "local"
+                    ? t("本机语音模型已就绪，开启跟读即可实时打分。")
+                    : shadowStatus?.kind === "cloud"
+                      ? t("已接入 {name} 语音识别，开启跟读即可自动打分。", { name: tr(shadowStatus.name || shadowStatus.id || "") })
+                      : t("下载本机语音模型，或配置 DeepSeek 等云端 API Key 后，跟读时即可自动识别并打分。")}
+                </p>
               </div>
-              <button type="button" className="link-btn small" onClick={() => useStore.getState().openSettings("asr")}>{modelReady ? t("管理模型") : t("前往 设置 › 语音识别")}</button>
+              <button type="button" className="link-btn small" onClick={() => useStore.getState().openSettings("asr")}>{shadowStatus && shadowStatus.kind !== "none" ? t("管理识别引擎") : t("前往 设置 › 语音识别")}</button>
             </div>
             <div className="ls-row sg-row ls-pause-row">
               <div className="sg-text">

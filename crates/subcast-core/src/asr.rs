@@ -77,6 +77,7 @@ pub fn list_models(data: &Path) -> Vec<ModelInfo> {
 }
 
 /// A model to run: its engine, file and the id it is recorded under.
+#[derive(Clone)]
 pub struct Resolved { pub id: String, pub engine: &'static str, pub path: PathBuf }
 
 /// Our own models by id, and files found on this computer as "file:<name>".
@@ -528,6 +529,13 @@ static INSTALLING: once_cell::sync::Lazy<tokio::sync::Mutex<()>> = once_cell::sy
 
 /// Like `ytdlp`, reporting the first-time download (about 35 MB) so the UI can show it.
 pub async fn ytdlp_with(data: &Path, progress: impl FnMut(u64, Option<u64>)) -> Result<PathBuf> {
+    let own_ff = data.join("bin").join(exe("ffmpeg"));
+    if own_ff.is_file() {
+        let ff = own_ff.clone();
+        if !tokio::task::spawn_blocking(move || crate::videoclip::is_ffmpeg_usable(&ff)).await.unwrap_or(true) {
+            let _ = tokio::fs::remove_file(&own_ff).await;
+        }
+    }
     let own = data.join("bin").join(exe("yt-dlp"));
     if !own.is_file() {
         let _one = INSTALLING.lock().await;
@@ -655,12 +663,48 @@ pub fn set_cookie_provider(provider: CookieProvider) {
     let _ = COOKIE_PROVIDER.set(provider);
 }
 
+fn safe_ytdlp_path(ytdlp: &Path) -> std::ffi::OsString {
+    let raw = crate::agents::child_path();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&raw).collect();
+    let ff_name = exe("ffmpeg");
+    let healthy_dir = ytdlp.parent()
+        .map(|d| d.join(&ff_name))
+        .filter(|p| p.is_file() && crate::videoclip::is_ffmpeg_usable(p))
+        .or_else(|| ytdlp.parent().and_then(Path::parent).and_then(crate::videoclip::find_ffmpeg))
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+
+    #[cfg(windows)]
+    {
+        let sys_root = std::env::var("SystemRoot")
+            .unwrap_or_else(|_| r"C:\Windows".to_string())
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let is_win_sys = |d: &Path| {
+            let norm = d.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            norm == sys_root || norm == format!(r"{sys_root}\system32") || norm == format!(r"{sys_root}\syswow64")
+        };
+        dirs.retain(|d| {
+            if is_win_sys(d) {
+                return true;
+            }
+            let cand = d.join(&ff_name);
+            !cand.is_file() || crate::videoclip::is_ffmpeg_usable(&cand)
+        });
+    }
+
+    if let Some(dir) = healthy_dir {
+        dirs.retain(|d| d != &dir);
+        dirs.insert(0, dir);
+    }
+    std::env::join_paths(dirs).unwrap_or(raw)
+}
+
 /// A yt-dlp command with what YouTube needs today: a JavaScript runtime for its signature challenges (deno, node
 /// or bun, whichever this computer has; an app opened from the Dock doesn't see the terminal's PATH, so the usual
 /// install folders are added) and the app's proxy.
 pub fn ytdlp_command(ytdlp: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(ytdlp);
-    cmd.env("PATH", crate::agents::child_path());
+    cmd.env("PATH", safe_ytdlp_path(ytdlp));
     // Older copies (a system-wide yt-dlp used as a fallback) don't know the option and would refuse to run.
     if knows_js_runtimes(ytdlp) { cmd.args(["--js-runtimes", "deno", "--js-runtimes", "node", "--js-runtimes", "bun"]); }
     let proxy = net::effective_proxy();
@@ -1383,6 +1427,10 @@ fn crispasr_asset() -> Option<&'static str> {
     else if cfg!(all(target_os = "linux", target_arch = "aarch64")) { Some("crispasr-linux-arm64.tar.gz") }
     else if cfg!(target_os = "linux") { Some("crispasr-linux-x86_64.tar.gz") }
     else { None }
+}
+
+pub fn crispasr_supported() -> bool {
+    crispasr_asset().is_some()
 }
 
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {

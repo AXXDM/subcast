@@ -2835,6 +2835,18 @@ pub async fn llm_chat(
     llm_chat_with_thinking(ctx, request_id, provider, system, messages, max_tokens, json_mode, quick, None, sink).await
 }
 
+struct JobCleanup<'a> {
+    ctx: &'a CoreCtx,
+    id: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for JobCleanup<'_> {
+    fn drop(&mut self) {
+        self.ctx.done_with(&self.id, &self.cancel);
+    }
+}
+
 pub async fn llm_chat_with_thinking(
     ctx: &CoreCtx,
     request_id: &str,
@@ -2848,6 +2860,11 @@ pub async fn llm_chat_with_thinking(
     sink: &dyn ProgressSink,
 ) -> Result<String> {
     let cancel = ctx.job(request_id);
+    let _job_cleanup = JobCleanup {
+        ctx,
+        id: request_id.to_string(),
+        cancel: cancel.clone(),
+    };
     let rid = request_id.to_string();
     let mode = match thinking_mode {
         Some(m) => m,
@@ -2855,12 +2872,12 @@ pub async fn llm_chat_with_thinking(
             if quick.unwrap_or(false) { "off" } else { "auto" }
         }
     };
-    let r = if provider.protocol == "cli" {
+    if provider.protocol == "cli" {
         let kind = agents::Kind::parse(provider.id.trim_start_matches("cli-")).ok_or_else(|| anyhow!("未知的本机 AI"))?;
         let path = agents::path_of(kind)
             .ok_or_else(|| anyhow!("没有找到 {}，请在设置里点「重新检测」", agents::display(kind)))?;
         let user = flatten(messages);
-        agents::complete(
+        agents::complete_with_status(
             kind,
             &path,
             agents::Request {
@@ -2874,6 +2891,13 @@ pub async fn llm_chat_with_thinking(
                 sink.emit(ProgressEvent::LlmDelta {
                     request_id: rid.clone(),
                     delta: d.to_string(),
+                });
+            },
+            |msg| {
+                sink.emit(ProgressEvent::Info {
+                    stage: if msg.is_empty() { "running".into() } else { "queued".into() },
+                    message: msg.to_string(),
+                    progress: None,
                 });
             },
         )
@@ -2895,9 +2919,7 @@ pub async fn llm_chat_with_thinking(
             },
         )
         .await
-    };
-    ctx.done_with(request_id, &cancel);
-    r
+    }
 }
 
 fn flatten(messages: &[llm::Message]) -> String {

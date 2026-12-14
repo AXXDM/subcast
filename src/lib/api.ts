@@ -119,6 +119,7 @@ export interface Saved { episodeId: string; path: string; bytes: number; savedAt
 
 export interface AsrEvent { episodeId: string; stage: "download" | "transcribe" | "segment" | "done" | "error"; progress: number; message?: string; segment?: Segment }
 export interface FfmpegStatus { installed: boolean; path?: string | null; hardwareH264: boolean }
+export interface ShadowStatus { kind: "local" | "cloud" | "none"; id?: string | null; name?: string | null }
 export interface PreparedClip { path: string; duration: number; /** Seconds before the clip in the file (stream copy from a keyframe). */ lead: number; width: number; height: number; hasBurnedSubtitles: boolean; cached: boolean; frames: string[]; bestFrame: number; /** Pauses (clip time), where "remove pauses" cuts. */ silences?: [number, number][]; /** Where the speaker sits over time: (clip time, 0–1 across). */ subjectTrack?: [number, number][] }
 export interface ClipAnalysis { hasBurnedSubtitles: boolean; frames: string[]; bestFrame: number; silences: [number, number][]; subjectTrack: [number, number][] }
 export interface CueOverlay { start: number; end: number; x?: number; y: number; pngBase64: string }
@@ -264,6 +265,7 @@ export const api = {
   shadowStop: () => invoke<void>("shadow_stop"),
   shadowClear: () => invoke<void>("shadow_clear"),
   shadowReady: (model: string) => invoke<boolean>("shadow_ready", { model }),
+  shadowStatus: (model: string) => invoke<ShadowStatus>("shadow_status", { model }),
   shadowHear: (model: string, language: string) => invoke<string>("shadow_hear", { model, language }),
   openMicSettings: () => invoke<void>("open_mic_settings"),
   youtubeTracks: (episodeId: string) => invoke<{ language: string; auto: boolean }[]>("youtube_tracks", { episodeId }),

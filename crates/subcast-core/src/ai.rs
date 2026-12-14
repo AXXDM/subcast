@@ -571,6 +571,11 @@ pub async fn translate_episode(
                     }
                 }
                 Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("已取消") || msg.contains("已重置") {
+                        let _ = db::set_blob(&ctx.db.lock(), episode_id, "zh", &serde_json::to_string(&items)?);
+                        return Err(err);
+                    }
                     if b.ids.len() >= 4 {
                         let mid = b.ids.len() / 2;
                         queue.insert(0, Batch { ids: b.ids[mid..].to_vec() });
@@ -734,7 +739,7 @@ pub async fn generate_guide(
     let total_len = t.segments.last().map(|s| s.end).or(ep.duration);
     let system = qa_system(&ep.title, ep.show_title.as_deref().unwrap_or(""), &tr_text, None, &lang);
     let prompt = summary_prompt(total_len, &lang);
-    let req_id = format!("guide-{}", uuid::Uuid::new_v4().simple());
+    let req_id = format!("guide:{episode_id}");
     let answer = ops::llm_chat(
         ctx,
         &req_id,
