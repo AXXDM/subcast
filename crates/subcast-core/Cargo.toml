@@ -51,3 +51,6 @@ whisper-rs = { version = "0.14", features = ["metal"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 whisper-rs = "0.14"
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"

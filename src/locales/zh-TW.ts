@@ -3092,6 +3092,7 @@ const dict: Record<string, string> = {
   "跟读打分支持 DeepSeek 等已配置的云端语音识别，未下载本机模型时自动使用已配好的云端 API Key，停顿后单次识别并显示加载状态": "跟讀打分支援 DeepSeek 等已設定的雲端語音辨識，未下載本機模型時自動使用已設定的雲端 API Key，停頓後單次辨識並顯示載入狀態",
   "视频播放器新增双语字幕颜色自定义与实时样式预览浮层": "影片播放器新增雙語字幕顏色自訂與即時樣式預覽浮層",
   "升级本机 CLI AI 进程池并发与 FIFO 排队回收机制，更新 Gemini 默认模型配置": "升級本機 CLI AI 行程池並行與 FIFO 排隊回收機制，更新 Gemini 預設模型設定",
+  "修复 Windows 系统代理在分协议格式（如 http=...;https=...）或启动后开启/切换代理时 SubCast 静默直连导致无法访问 YouTube 的问题，并支持 SOCKS 远端 DNS 解析与动态刷新": "修復 Windows 系統代理在分協定格式（如 http=...;https=...）或啟動後開啟/切換代理時 SubCast 靜默直連導致無法存取 YouTube 的問題，並支援 SOCKS 遠端 DNS 解析與動態重新整理",
 };
 
 export default dict;
