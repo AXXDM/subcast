@@ -15,6 +15,13 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.3.28",
+    date: "2026-12-14",
+    items: [
+      { kind: "fix", text: tk("修复 Windows 系统代理在分协议格式（如 http=...;https=...）或启动后开启/切换代理时 SubCast 静默直连导致无法访问 YouTube 的问题，并支持 SOCKS 远端 DNS 解析与动态刷新") },
+    ],
+  },
+  {
     version: "0.3.27",
     date: "2026-12-14",
     items: [
