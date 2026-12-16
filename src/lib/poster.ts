@@ -13,8 +13,8 @@ export interface PosterFont { id: string; name: string; family: string; css?: st
 /** Open-source Chinese fonts (the same set as elon.qiaomu.ai), loaded from public CDNs only when picked. */
 export const POSTER_FONTS: PosterFont[] = [
   { id: "sys", name: tk("系统宋体"), family: SYS_SERIF, weight: 500 },
-  { id: "serif", name: tk("思源宋体"), family: '"Noto Serif SC"', css: "https://fonts.googleapis.cn/css2?family=Noto+Serif+SC:wght@500;700&display=swap", weight: 500 },
-  { id: "kai", name: tk("霞鹜文楷"), family: '"LXGW WenKai Screen"', css: "https://cdn.jsdelivr.net/npm/lxgw-wenkai-screen-webfont@1.7.0/lxgwwenkaiscreen.css", weight: 400 },
+  { id: "serif", name: tk("思源宋体"), family: '"Noto Serif SC"', css: "https://fonts.googleapis.cn/css2?family=Noto+Serif+SC:wght@400;600;700&display=swap", weight: 500 },
+  { id: "kai", name: tk("霞鹜文楷"), family: '"LXGW WenKai", "LXGW WenKai Screen"', css: "https://fontsapi.zeoseven.com/292/main/result.css", weight: 400 },
   { id: "song", name: tk("京华老宋体"), family: '"KingHwa_OldSong"', css: "https://cdn.jsdelivr.net/npm/@chinese-fonts/jhlst@3.0.0/dist/%E4%BA%AC%E8%8F%AF%E8%80%81%E5%AE%8B%E4%BD%93v2_002/result.css", weight: 400 },
   { id: "sans", name: tk("思源黑体"), family: '"Noto Sans SC"', css: "https://fonts.googleapis.cn/css2?family=Noto+Sans+SC:wght@500;700&display=swap", weight: 500, sans: true },
 ];

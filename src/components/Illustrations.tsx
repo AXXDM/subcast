@@ -148,6 +148,23 @@ export function BookArt({ className }: Art) {
   );
 }
 
+/** A quote card with opening quotation marks, a highlighted passage, and a tiny bookmark dot. */
+export function QuoteArt({ mining, className }: Art & { mining?: boolean }) {
+  return (
+    <svg {...frame(96, 64, `ia-quote${mining ? " is-mining" : ""}`, className)}>
+      <rect x="14" y="6" width="68" height="52" rx="7" />
+      <rect className="ia-mark" x="24" y="29" width="44" height="7" rx="2.5" />
+      <path className="a" d="M25 22c0-3.2 2-5.2 4.5-6M32 22c0-3.2 2-5.2 4.5-6" />
+      <g className="ia-lines">
+        <path d="M42 20h28" />
+        <path d="M25 32.5h41" />
+        <path className="s" d="M25 42h30" />
+      </g>
+      <circle className="f" cx="70" cy="48" r="2.2" />
+    </svg>
+  );
+}
+
 export function MoonArt({ className }: Art) {
   return <svg {...frame(12, 12, "ia-moon", className)}><path d="M10 7.6A4.6 4.6 0 0 1 4.4 2a4.6 4.6 0 1 0 5.6 5.6z" /></svg>;
 }

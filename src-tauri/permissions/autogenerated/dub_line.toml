@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dub-line"
+description = "Enables the dub_line command without any pre-configured scope."
+commands.allow = ["dub_line"]
+
+[[permission]]
+identifier = "deny-dub-line"
+description = "Denies the dub_line command without any pre-configured scope."
+commands.deny = ["dub_line"]

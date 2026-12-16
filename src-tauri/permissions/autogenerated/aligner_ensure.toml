@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-aligner-ensure"
+description = "Enables the aligner_ensure command without any pre-configured scope."
+commands.allow = ["aligner_ensure"]
+
+[[permission]]
+identifier = "deny-aligner-ensure"
+description = "Denies the aligner_ensure command without any pre-configured scope."
+commands.deny = ["aligner_ensure"]

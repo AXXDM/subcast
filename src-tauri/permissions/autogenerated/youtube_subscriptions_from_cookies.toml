@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-youtube-subscriptions-from-cookies"
+description = "Enables the youtube_subscriptions_from_cookies command without any pre-configured scope."
+commands.allow = ["youtube_subscriptions_from_cookies"]
+
+[[permission]]
+identifier = "deny-youtube-subscriptions-from-cookies"
+description = "Denies the youtube_subscriptions_from_cookies command without any pre-configured scope."
+commands.deny = ["youtube_subscriptions_from_cookies"]

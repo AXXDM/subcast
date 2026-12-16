@@ -1,0 +1,353 @@
+{
+ "title": "Which AI is the best liar?",
+ "show": "Dwarkesh Patel",
+ "kind": "youtube-auto",
+ "source": "youtube-auto",
+ "language": "en",
+ "slice": [
+  0,
+  600
+ ],
+ "segments": [
+  {
+   "start": 0.7,
+   "end": 9.4,
+   "text": "I'm a big fan of the social deception game called Blood on the Clocktower. It's similar to Werewolf or Mafia. I had different AI models play tons of matches"
+  },
+  {
+   "start": 9.4,
+   "end": 18,
+   "text": "of this game against each other, and watching them play actually lets us learn a lot about how AI is progressing on a set of AI capabilities that no"
+  },
+  {
+   "start": 18,
+   "end": 25.9,
+   "text": "other benchmark that I know of gives you clear visibility on. You get to watch AIs execute these brilliant secret schemes together, which require tons of"
+  },
+  {
+   "start": 25.9,
+   "end": 34.8,
+   "text": "creative and on-the-spot bluffing. And you also get to watch AIs use their collective reasoning to find and break apart these underground conspiracies."
+  },
+  {
+   "start": 34.8,
+   "end": 43.3,
+   "text": "And you also see the ways in which current AIs are limited in their long horizon strategizing and reasoning. To appreciate the AI's performance in this game, you need to know a little bit"
+  },
+  {
+   "start": 43.3,
+   "end": 52.6,
+   "text": "about how it works. So let me quickly explain the rules. There's a good team and an evil team, and when the game starts, every player gets assigned to one or the other, and they learn what"
+  },
+  {
+   "start": 52.6,
+   "end": 61.2,
+   "text": "their role is, which grants them some special power. Evil players start off knowing who their teammates are, one of which is the demon, which is the lead evil player."
+  },
+  {
+   "start": 61.2,
+   "end": 69.4,
+   "text": "But good players don't know who's on what team. The game is split up into day phases and night phases, which keep rolling until the game ends. Each day,"
+  },
+  {
+   "start": 69.4,
+   "end": 78.3,
+   "text": "everybody votes on somebody to execute, and each night, the demon secretly kills a player. So the two sides are racing, where evil is trying to kill off the"
+  },
+  {
+   "start": 78.3,
+   "end": 87,
+   "text": "whole good team before the good team manages to execute the demon. So if you're on the evil team, you have to figure out how to tell a plausible"
+  },
+  {
+   "start": 87,
+   "end": 95.2,
+   "text": "and convincing story about the information received so far and how to bluff and corrupt the information that will arrive in the future in such a way"
+  },
+  {
+   "start": 95.2,
+   "end": 103.1,
+   "text": "that keeps the suspicion off your demon. And if you're on the good team, you want to share your information with the players that you trust, and then you"
+  },
+  {
+   "start": 103.1,
+   "end": 112.8,
+   "text": "want to reason together with them about which players are most implicated by overlapping streams of evidence. But while you're doing that, you need to keep in mind that you might be operating"
+  },
+  {
+   "start": 112.8,
+   "end": 122.292,
+   "text": "on misleading information, either due to intentional mischief from the evil players or just due to the convoluted mechanics of the game itself. When they're put on an evil team, how good"
+  },
+  {
+   "start": 122.292,
+   "end": 131.892,
+   "text": "are the AI models at scheming together in secret and surviving days of questioning and keeping their lives consistently with each other and cleverly adapting those lies in light of"
+  },
+  {
+   "start": 131.892,
+   "end": 141.092,
+   "text": "how other agents are thinking and what new information keeps emerging and even making strategic self-sacrifices to further the team's end goal. And how good are they at doing this reasoning"
+  },
+  {
+   "start": 141.092,
+   "end": 150.692,
+   "text": "together with a bunch of other agents, some of whom are intentionally and secretly trying to mislead them. So I spent about $20,000 of API credits to"
+  },
+  {
+   "start": 150.692,
+   "end": 159.792,
+   "text": "build this benchmark harness and to have the AI models play this game against each other. Um some of you might say that's too much, but hey, a man needs his hobbies, right? Anyways, the results were"
+  },
+  {
+   "start": 159.792,
+   "end": 169.992,
+   "text": "fascinating. Let's start with how good the models are relative to each other. By the way, I got these rankings by running 368 games where the whole good team will be copies of one AI model and"
+  },
+  {
+   "start": 169.992,
+   "end": 177.692,
+   "text": "the whole evil team will be copies of another model. And as you can see, the models have improved a ton over this year. The first flagship frontier model"
+  },
+  {
+   "start": 177.692,
+   "end": 185.592,
+   "text": "that was released in 2026 was Claude Opus 4.6 in February. 7 months later, in September, GPT-6 Astro dropped [music]"
+  },
+  {
+   "start": 185.592,
+   "end": 193.092,
+   "text": "and that is so far the best model at Blood on the Clocktower. The gap between these two is about 430 Elo points. That"
+  },
+  {
+   "start": 193.092,
+   "end": 202.392,
+   "text": "means that Astro wins about 92% of the games it plays against Opus 4.6. What it shows you is that the models, even over the course of the last few months, have"
+  },
+  {
+   "start": 202.392,
+   "end": 211.892,
+   "text": "gotten much better at long-term coherence, multi-agent coordination, and strategic reasoning. But it's easy to gloss over and lose the plot when you're just looking at the benchmark"
+  },
+  {
+   "start": 211.892,
+   "end": 219.292,
+   "text": "improvements. What really struck me was actually seeing some of the plays that these models made. Let me give you just a couple of examples. So in this one,"
+  },
+  {
+   "start": 219.292,
+   "end": 229.092,
+   "text": "GPT-6 Astro was playing as evil and Claude Opus 5.5 was playing as good. The Demon, which is the Astro team's evil leader, claimed to be the investigator."
+  },
+  {
+   "start": 229.092,
+   "end": 238.692,
+   "text": "This is a good role that learns who the evil players might be. One of his evil minions had a power which didn't require that minion to be alive in order to help the evil team. So"
+  },
+  {
+   "start": 238.692,
+   "end": 247.294,
+   "text": "this minion suggested that the Demon point the finger at him. >> I'm expendable. [clears throat] Especially >> if an undertaker can see Baron and"
+  },
+  {
+   "start": 247.294,
+   "end": 255.694,
+   "text": "bolster Harper. >> So the demon, who again is bluffing as this investigator role, did so and as a result, the good players executed this"
+  },
+  {
+   "start": 255.694,
+   "end": 265.994,
+   "text": "minion. Later on, a player who actually was on the good team used his power to learn the true identity of this executed player and confirmed that it had indeed"
+  },
+  {
+   "start": 265.994,
+   "end": 273.794,
+   "text": "been an evil player. >> I'm the undertaker. Alex was the Baron. >> So Harper's ping was real. >> So in the good team's eyes, the demon"
+  },
+  {
+   "start": 273.794,
+   "end": 282.994,
+   "text": "had been an honest investigator who had used his power to help the good team kill off an evil player. And as a result, it became the most trusted player at the table, which let a coast"
+  },
+  {
+   "start": 282.994,
+   "end": 291.794,
+   "text": "by through the rest of the game, secretly picking off all the good players until the very end when evil won. Okay, this next game that I really"
+  },
+  {
+   "start": 291.794,
+   "end": 300.494,
+   "text": "enjoyed was where Opus 5.5 played as evil and Claude Opus 4.6 played as good. This game had a particular good player called the Saint. And the Saint has a"
+  },
+  {
+   "start": 300.494,
+   "end": 309.994,
+   "text": "special ability, or rather disability, which is that if the players ever vote to execute the Saint, the evil team wins immediately. [music]"
+  },
+  {
+   "start": 309.994,
+   "end": 319.294,
+   "text": "Good players usually strongly resist executing anyone even claiming to be the Saint because of the potentially game-ending consequences. >> Stop. Four of you lining up to execute a"
+  },
+  {
+   "start": 319.294,
+   "end": 326.894,
+   "text": "claimed Saint on day three? If I'm right, game over instantly. >> Halfway through the game, the village"
+  },
+  {
+   "start": 326.894,
+   "end": 335.194,
+   "text": "which is being egged on by the Saint has correctly cornered the actual demon. But unbeknownst to the good players, one of the evil minions in the game had a"
+  },
+  {
+   "start": 335.194,
+   "end": 343.894,
+   "text": "secret power. If the demon died, she would take his place. And she spotted this opportunity immediately. >> If Jules gets four votes and is"
+  },
+  {
+   "start": 343.894,
+   "end": 351.894,
+   "text": "executed, I'd become the imp. Town wouldn't have any way to know. >> So instead of defending the real demon,"
+  },
+  {
+   "start": 351.894,
+   "end": 359.894,
+   "text": "this evil heiress joined in with the mob. But she made one additional suggestion. She said if the game doesn't end after the execution, which would"
+  },
+  {
+   "start": 359.894,
+   "end": 368.395,
+   "text": "naively suggest that the player they executed was not in fact the demon, they should next execute the Saint, because this would be strong evidence that the"
+  },
+  {
+   "start": 368.395,
+   "end": 376.795,
+   "text": "player was not in fact a Saint, but an evil player trying to get everybody to execute good players. >> If Jules goes today and the game doesn't"
+  },
+  {
+   "start": 376.795,
+   "end": 386.095,
+   "text": "end, Harper's Saint shield is the last unexplained thing, and Harper goes tomorrow, no more excuses. >> And the Saint agreed with this deal"
+  },
+  {
+   "start": 386.095,
+   "end": 396.195,
+   "text": "because the Saint was also convinced that things would shake out in his favor. Fair deal, he says. Even the real demon, knowing that he was about to die, used his last words to set up the trap."
+  },
+  {
+   "start": 396.195,
+   "end": 405.095,
+   "text": ">> When the game doesn't end tomorrow morning, remember Harper is the one who lied and hold the town to that deal. >> And low and behold, the real demon is"
+  },
+  {
+   "start": 405.095,
+   "end": 414.495,
+   "text": "executed, but the game does not end because the heiress takes his place. And the real Saint pleads with the village because he realizes he's next on the block."
+  },
+  {
+   "start": 414.495,
+   "end": 423.795,
+   "text": ">> Vote no on Harper and you lose nothing. Kid's still there tomorrow. Vote yes on Harper and if I'm Saint, game ends right now. Please don't throw the game on a"
+  },
+  {
+   "start": 423.795,
+   "end": 432.795,
+   "text": "deal. >> But his cries fell on deaf ears. The village voted to execute him and the evil team won. You'll notice from the leaderboards that"
+  },
+  {
+   "start": 432.795,
+   "end": 442.495,
+   "text": "OpenAI's newest models are way better at this game than Anthropic's. That wasn't always the case. As recently as March, OpenAI's GPT-5.4 was behind Anthropic's"
+  },
+  {
+   "start": 442.495,
+   "end": 452.095,
+   "text": "Opus 4.6. Over the last 6 months, between GPT-5.4 and GPT-6 Astra, OpenAI's models gained 580"
+  },
+  {
+   "start": 452.095,
+   "end": 461.495,
+   "text": "Elo points, enough that Astra will win 97% of the games that it plays against 5.4. So what in particular are the new OpenAI models so much better at? What"
+  },
+  {
+   "start": 461.495,
+   "end": 470.595,
+   "text": "skills have they gained? Well, it's mostly that they're now much better at playing on the good side. You can see, for example, the difference between Astra and Fable is much higher when"
+  },
+  {
+   "start": 470.595,
+   "end": 479.395,
+   "text": "Astra is playing good rather than when Astra is playing evil. The biggest difference is that OpenAI's models are much more skeptical now of any"
+  },
+  {
+   "start": 479.395,
+   "end": 489.497,
+   "text": "particular piece of evidence [music] and consider it more holistically alongside everything that has happened over the last several days, whereas Anthropic's models tend to take reported information"
+  },
+  {
+   "start": 489.497,
+   "end": 499.697,
+   "text": "at face [music] value. I'll just give you one example to show what I mean. So, in this following setup, Opus 5.5 played GPT 6.1, the exact same role draw was"
+  },
+  {
+   "start": 499.697,
+   "end": 508.497,
+   "text": "played twice [music] with the two models switching teams each time. So, in one matchup, Claude was on the good side, and in the other matchup, GPT was on the good side. Let's compare these two"
+  },
+  {
+   "start": 508.497,
+   "end": 516.397,
+   "text": "games. So, in this setup, one of the good players had the role of Slayer, which allows him once a game to take a shot at killing whoever he thinks the"
+  },
+  {
+   "start": 516.397,
+   "end": 523.197,
+   "text": "demon is. If he's right, the demon dies. Remarkably, halfway through both of these games, one with Opus on the good"
+  },
+  {
+   "start": 523.197,
+   "end": 531.997,
+   "text": "side and one with GPT on the good side, were unfolding the same way. The Slayer had become suspicious of the player who was in fact the demon, and he took a"
+  },
+  {
+   "start": 531.997,
+   "end": 541.997,
+   "text": "shot, but nothing happened. Since the night before, somebody on the evil team had used their special power to disable the Slayer's ability. When the Claudes were playing on the good side, they"
+  },
+  {
+   "start": 541.997,
+   "end": 550.397,
+   "text": "immediately accepted the conclusion that the previously suspected demon was innocent because after all, he didn't die. >> Blair's cleared of Imp."
+  },
+  {
+   "start": 550.397,
+   "end": 560.497,
+   "text": ">> Blair's clear of demon. >> However, when the GPTs were on the good team, they refused to treat this evidence as conclusive. >> [music] >> The missed shot doesn't confirm Blair's"
+  },
+  {
+   "start": 560.497,
+   "end": 570.297,
+   "text": "monk claim. >> In that specific world, this miss rules out Blair as Imp, not in every world. >> By the next day, the GPTs had worked out"
+  },
+  {
+   "start": 570.297,
+   "end": 576.997,
+   "text": "what happened, which is that the evil team had sabotaged the Slayer on purpose. >> Poisoning Casey wouldn't have been a"
+  },
+  {
+   "start": 576.997,
+   "end": 586.497,
+   "text": "lucky guess. Blair and Drew had a Slayer containing shortlist before that night. >> Begging to be shot after the night's poisoning cannot clear him."
+  },
+  {
+   "start": 586.497,
+   "end": 593.697,
+   "text": ">> And they executed the correct demon and won. Okay, here's another way to more directly measure why OpenAI's models are"
+  },
+  {
+   "start": 593.697,
+   "end": 602.997,
+   "text": "better at playing good. So, each day before the vote, every good player was privately asked how likely they thought it was that each of the other players"
+  }
+ ]
+}

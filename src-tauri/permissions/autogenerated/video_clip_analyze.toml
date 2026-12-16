@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-video-clip-analyze"
+description = "Enables the video_clip_analyze command without any pre-configured scope."
+commands.allow = ["video_clip_analyze"]
+
+[[permission]]
+identifier = "deny-video-clip-analyze"
+description = "Denies the video_clip_analyze command without any pre-configured scope."
+commands.deny = ["video_clip_analyze"]

@@ -1,0 +1,97 @@
+{
+ "summary": "本期 No Priors 中，主持人 Sarah Guo 与 Robinhood 联合创始人兼 CEO Vlad Tenev 对话，围绕 Robinhood 以“所有权”为核心、从零佣金股票应用扩展为全球金融平台的路径展开。Vlad 讨论了代币化、预测市场、智能体交易、特朗普账户等产品，以及他创办 Harmonic、推动数学超级智能和分布式科学发现的愿景。",
+ "speakers": [
+  {
+   "name": "Vlad Tenev",
+   "zh": "弗拉德·特内夫",
+   "role": "Robinhood 联合创始人兼 CEO；Harmonic 创始人"
+  },
+  {
+   "name": "Sarah Guo",
+   "zh": "Sarah Guo",
+   "role": "No Priors 主持人、投资人"
+  }
+ ],
+ "terms": [
+  {
+   "src": "Robinhood",
+   "zh": "罗宾汉"
+  },
+  {
+   "src": "Vlad Tenev",
+   "zh": "弗拉德·特内夫"
+  },
+  {
+   "src": "Sarah Guo",
+   "zh": "Sarah Guo"
+  },
+  {
+   "src": "No Priors",
+   "zh": "No Priors"
+  },
+  {
+   "src": "Harmonic",
+   "zh": "Harmonic"
+  },
+  {
+   "src": "tokenization",
+   "zh": "代币化"
+  },
+  {
+   "src": "Agentic Trading",
+   "zh": "智能体交易"
+  },
+  {
+   "src": "prediction markets",
+   "zh": "预测市场"
+  },
+  {
+   "src": "Trump accounts",
+   "zh": "特朗普账户"
+  },
+  {
+   "src": "Robinhood Ventures",
+   "zh": "Robinhood Ventures"
+  },
+  {
+   "src": "Robinhood Chain",
+   "zh": "Robinhood Chain"
+  },
+  {
+   "src": "Agentic Credit Card",
+   "zh": "智能体信用卡"
+  },
+  {
+   "src": "HFT",
+   "zh": "高频交易"
+  },
+  {
+   "src": "high-frequency trading",
+   "zh": "高频交易"
+  },
+  {
+   "src": "ownership",
+   "zh": "所有权"
+  },
+  {
+   "src": "AI agents",
+   "zh": "AI 智能体"
+  },
+  {
+   "src": "math superintelligence",
+   "zh": "数学超级智能"
+  },
+  {
+   "src": "retail",
+   "zh": "散户"
+  },
+  {
+   "src": "zero commission",
+   "zh": "零佣金"
+  },
+  {
+   "src": "private companies",
+   "zh": "私有公司"
+  }
+ ]
+}

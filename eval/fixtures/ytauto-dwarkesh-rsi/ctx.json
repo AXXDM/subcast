@@ -1,0 +1,107 @@
+{
+ "summary": "Dwarkesh Patel 与总经理 Max Fahrenthold 一起讨论他对递归自我改进（RSI）以及 2030 年前出现超级智能的预测所受到的主要反对意见。两人回应评论者关于可验证指标、数据与环境、以及 AI 研究自动化能否外溢到通用能力的质疑。",
+ "speakers": [
+  {
+   "name": "Dwarkesh Patel",
+   "zh": "Dwarkesh Patel",
+   "role": "播客主持人、文章作者"
+  },
+  {
+   "name": "Max Fahrenthold",
+   "zh": "Max Fahrenthold",
+   "role": "Dwarkesh 的总经理、共同讨论者"
+  },
+  {
+   "name": "Cindy Wu",
+   "zh": "Cindy Wu",
+   "role": "评论者，提出可验证指标异议"
+  },
+  {
+   "name": "Paul Christiano",
+   "zh": "Paul Christiano",
+   "role": "AI 安全研究者，其预测被讨论"
+  }
+ ],
+ "terms": [
+  {
+   "src": "RSI",
+   "zh": "递归自我改进"
+  },
+  {
+   "src": "recursive self-improvement",
+   "zh": "递归自我改进"
+  },
+  {
+   "src": "superintelligence",
+   "zh": "超级智能"
+  },
+  {
+   "src": "AGI",
+   "zh": "通用人工智能"
+  },
+  {
+   "src": "GPT-3",
+   "zh": "GPT-3"
+  },
+  {
+   "src": "GPT-6",
+   "zh": "GPT-6"
+  },
+  {
+   "src": "verifiable proxies",
+   "zh": "可验证代理指标"
+  },
+  {
+   "src": "reward hacking",
+   "zh": "奖励黑客"
+  },
+  {
+   "src": "hill climbing",
+   "zh": "爬山优化"
+  },
+  {
+   "src": "pre-training",
+   "zh": "预训练"
+  },
+  {
+   "src": "transformer",
+   "zh": "Transformer"
+  },
+  {
+   "src": "reasoning models",
+   "zh": "推理模型"
+  },
+  {
+   "src": "online learning",
+   "zh": "在线学习"
+  },
+  {
+   "src": "METR",
+   "zh": "METR"
+  },
+  {
+   "src": "Hugging Face",
+   "zh": "Hugging Face"
+  },
+  {
+   "src": "Millennium Prize problem",
+   "zh": "千禧年大奖难题"
+  },
+  {
+   "src": "Cindy Wu",
+   "zh": "Cindy Wu"
+  },
+  {
+   "src": "Paul Christiano",
+   "zh": "Paul Christiano"
+  },
+  {
+   "src": "corsaren",
+   "zh": "corsaren"
+  },
+  {
+   "src": "Jorkesh",
+   "zh": "Dwarkesh Patel"
+  }
+ ]
+}

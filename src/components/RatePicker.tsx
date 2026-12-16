@@ -1,8 +1,10 @@
 // 语速 for read-aloud: a segmented control (Settings, the read-aloud popover) and a small "1.25×" button that opens it
 // beside a read-aloud button. A change applies to what is being read right away; the video's own speed doesn't stack.
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { useStore } from "../store";
 import { t } from "../lib/i18n";
+import { Popover } from "./Popover";
+import { Tooltip } from "./Tooltip";
 
 export const TTS_RATES = [0.8, 0.9, 1, 1.1, 1.25, 1.5];
 
@@ -30,31 +32,31 @@ export function RatePicker() {
   const rate = useStore((s) => s.settings.ttsRate ?? 1);
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const h = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
-    const k = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    document.addEventListener("pointerdown", h);
-    document.addEventListener("keydown", k);
-    return () => { document.removeEventListener("pointerdown", h); document.removeEventListener("keydown", k); };
-  }, [open]);
   return (
     <div className="tts-rate" ref={box}>
-      <button
-        className={`tts-rate-btn ${open ? "on" : ""}`}
-        title={t("朗读语速")}
-        aria-label={t("朗读语速")}
-        aria-expanded={open}
-        onClick={() => setOpen(!open)}
+      <Tooltip label={t("朗读语速")} disabled={open}>
+        <button
+          className={`tts-rate-btn ${open ? "on" : ""}`}
+          aria-label={t("朗读语速")}
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+        >
+          {rate}×
+        </button>
+      </Tooltip>
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={box}
+        align="right"
+        side="bottom"
+        className="tts-rate-pop"
+        role="dialog"
+        ariaLabel={t("朗读语速")}
       >
-        {rate}×
-      </button>
-      {open && (
-        <div className="tts-rate-pop" role="dialog" aria-label={t("朗读语速")}>
-          <p className="setup-title">{t("朗读语速")}</p>
-          <RateControl />
-        </div>
-      )}
+        <p className="setup-title">{t("朗读语速")}</p>
+        <RateControl />
+      </Popover>
     </div>
   );
 }

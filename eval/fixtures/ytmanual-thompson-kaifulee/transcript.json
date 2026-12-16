@@ -1,0 +1,358 @@
+{
+ "title": "Kai-Fu Lee on the US-China AI Race, the Quest for AGI, and What Humans Still Do Best",
+ "show": "Nicholas Thompson",
+ "kind": "youtube",
+ "source": "youtube",
+ "language": "en-US",
+ "slice": [
+  0,
+  600
+ ],
+ "segments": [
+  {
+   "start": 0.24,
+   "end": 10.54,
+   "text": "When Americans, whether the American government or the American AI lab say, \"My gosh, we have to get to AGI first because if we get to AGI first, it'll be a permanent 1991, democracy will reign supreme."
+  },
+  {
+   "start": 11.04,
+   "end": 19.48,
+   "text": "If China gets to AGI first, we're all going to be living under a totalitarian dictatorship.\" When you hear that in Beijing, what do you think?"
+  },
+  {
+   "start": 19.94,
+   "end": 22.02,
+   "text": "When I hear that in any country, I laugh."
+  },
+  {
+   "start": 22.48,
+   "end": 25.44,
+   "text": "I laugh because these are Chinese commercial companies."
+  },
+  {
+   "start": 26.14,
+   "end": 30.38,
+   "text": "There's not some invisible hand that manages them. They're running commercially."
+  },
+  {
+   "start": 30.48,
+   "end": 31.94,
+   "text": "They care about profit and loss."
+  },
+  {
+   "start": 32.6,
+   "end": 40.94,
+   "text": "And this only becomes a potential issue when one or the other country goes in and takes out the company, \"Your model is mine. I'm using it."
+  },
+  {
+   "start": 41.3,
+   "end": 49.04,
+   "text": "I'm using it for government, military, et cetera.\"."
+  },
+  {
+   "start": 50.12,
+   "end": 54.34,
+   "text": "Hi, I'm Nicholas Thompson. I'm the CEO of The Atlantic, and this is the Most Interesting Thing in AI."
+  },
+  {
+   "start": 54.52,
+   "end": 58,
+   "text": "One of my favorite people to interview over the last decade has been Kai-Fu Lee."
+  },
+  {
+   "start": 58.4,
+   "end": 73.94,
+   "text": "He's one of the pioneers of AI. He was born in Taiwan, educated in America, Columbia, PhD at Carnegie Mellon, became a top AI executive at Google, Apple, Microsoft, pioneer in speech recognition technology and AI, all kinds of stuff."
+  },
+  {
+   "start": 74.04,
+   "end": 81.76,
+   "text": "I once was doing a Zoom interview with him during the pandemic and the organizer said, \"Okay, if you can make sure to have QuickTime open, that'd be great."
+  },
+  {
+   "start": 81.78,
+   "end": 89.42,
+   "text": "Do you know how to use QuickTime?\" And Kai-Fu said, \"Well, I kind of helped invent QuickTime.\" So he's been everywhere."
+  },
+  {
+   "start": 89.44,
+   "end": 93.82,
+   "text": "He's now moved back to Beijing where he runs Sinovation Ventures and 01 AI."
+  },
+  {
+   "start": 94.18,
+   "end": 118.2,
+   "text": "He's also written three outstanding books the last few years: AI Superpowers, 2041, AI Native, which just came out. And he's, to me, one of the great experts in understanding the dynamics of the AI race between the United States and China, but also of understanding how to maintain human dignity in an age of AI."
+  },
+  {
+   "start": 118.48,
+   "end": 122.44,
+   "text": "He is extremely interesting, smart, and lots of fun to talk to."
+  },
+  {
+   "start": 122.86,
+   "end": 128.14,
+   "text": "This podcast is from my team on the business side of The Atlantic and independent of The Atlantic's editorial staff."
+  },
+  {
+   "start": 128.76,
+   "end": 132.6,
+   "text": "Here's my conversation with Kai-Fu Li. Kai-Fu Li, welcome to the Most Interesting Thing in AI."
+  },
+  {
+   "start": 133.06,
+   "end": 143.6,
+   "text": "Thank you. Lovely to see you. So I went back through my notes and the first time I interviewed you about the state of the AI race between the United States and China was in early 2018."
+  },
+  {
+   "start": 144.58,
+   "end": 151.94,
+   "text": "So eight years ago. And I went back through those notes and what you said, where China's ahead, US is ahead. And you were very prescient."
+  },
+  {
+   "start": 151.96,
+   "end": 154.32,
+   "text": "You made one massive error, but you were very prescient."
+  },
+  {
+   "start": 155.18,
+   "end": 161.54,
+   "text": "And before I get to what that error was, I want you to explain where we are right now. Where's China ahead?"
+  },
+  {
+   "start": 162.06,
+   "end": 164.1,
+   "text": "Where's the US ahead? How's that dynamic working?"
+  },
+  {
+   "start": 164.96,
+   "end": 177.34,
+   "text": "So I think AI is a lot more than just a large language model, but let's start with that. The American models are ahead of China, six to 12 months, depending on what was most recently released."
+  },
+  {
+   "start": 178.66,
+   "end": 181.66,
+   "text": "The Chinese models tend to be open weight models."
+  },
+  {
+   "start": 181.96,
+   "end": 194.513,
+   "text": "The American models tend to be closed models and the likelihood is the American models will make by far the most money, but the Chinese models will gain more share if things continue on the current status quo."
+  },
+  {
+   "start": 197.78,
+   "end": 204.58,
+   "text": "Most of the innovations come from the US, but the Chinese companies are very clever in learning from these models."
+  },
+  {
+   "start": 205.74,
+   "end": 211.24,
+   "text": "They can't access it. So some of them distill it, other ones try to figure out the first principles."
+  },
+  {
+   "start": 211.72,
+   "end": 231.18,
+   "text": "So they get pretty close and there are maybe five or six Chinese companies that are six to 12 months behind. Among them, I think DeepSeek deserves a special mention because they are so good at optimization. So they've set it as a goal that we're going to come close to the American models, but also make it super, super cheap."
+  },
+  {
+   "start": 231.78,
+   "end": 235.56,
+   "text": "So that gives them a sustainable value proposition."
+  },
+  {
+   "start": 236,
+   "end": 247.42,
+   "text": "The other companies are still spending too much training, not even close to a profit, not much of a business model, while the American models are being paid by large companies a lot of money."
+  },
+  {
+   "start": 247.58,
+   "end": 250.36,
+   "text": "So yes, they burn a lot, but they make a lot too."
+  },
+  {
+   "start": 250.94,
+   "end": 253.44,
+   "text": "But DeepSeek is a different story. They have enough."
+  },
+  {
+   "start": 253.98,
+   "end": 265.24,
+   "text": "They can turn up the price and still be cheaper and actually potentially make a profit or they can just go for share because they raise a lot of money and then charge later. So they're in a good position."
+  },
+  {
+   "start": 266.08,
+   "end": 268.56,
+   "text": "The other Chinese company to watch is ByteDance."
+  },
+  {
+   "start": 268.96,
+   "end": 291.22,
+   "text": "They're not currently the top four or five models, but they've got the money, they have the commitment, they got some great technical people, they have the greatest talent density, and the CEO himself is deeply involved. So I would put these two companies out as companies to watch. Now on the chips, there's no question US is way ahead,"
+  },
+  {
+   "start": 291.3,
+   "end": 294.6,
+   "text": "especially with NVIDIA and especially when it comes to training."
+  },
+  {
+   "start": 295.32,
+   "end": 312.8,
+   "text": "But the Chinese companies have worked hard to make inferior chips work okay for training. So that was not a surprise to me, but a surprise to a lot of people in the US. That was interesting, but there's a question how fast the Chinese chips will improve."
+  },
+  {
+   "start": 313.26,
+   "end": 320.06,
+   "text": "And my answer is they're way behind, but never ever underestimate Huawei. It's an amazing company."
+  },
+  {
+   "start": 320.2,
+   "end": 323.86,
+   "text": "So at some point, 10 years, 15 years, they'll come close."
+  },
+  {
+   "start": 324.48,
+   "end": 335.04,
+   "text": "And then for those inference chips in which China is not that far behind because it's not that hard. And I think China will take a decent share of the inference, but still much smaller than US."
+  },
+  {
+   "start": 335.9,
+   "end": 359.12,
+   "text": "Now when we move to embodied robotics and using AI for manufacturing and building humanoid robots, well, China's way ahead on that. Now the technologies are still largely invented in the US, but China is much better in hardware supply chain, building them cheaply, making them affordable."
+  },
+  {
+   "start": 359.68,
+   "end": 378.8,
+   "text": "So when I compare an equivalently valued robotic company in the US and China, the same value in China is getting a lot more business, building a lot better products. And that one China is likely to stay ahead just based on my estimate. One last thing is what I would call AI device."
+  },
+  {
+   "start": 379.76,
+   "end": 388.5,
+   "text": "And I believe there will be many glasses, watch, bracelet, necklace and so on. And China will be ahead in that too because..."
+  },
+  {
+   "start": 389.54,
+   "end": 402.88,
+   "text": "And also I believe the AI device will be the main device through which we use AI and we'll mainly use speech to drive it. And because we'll use speech, it allows the device to be always on, always listening."
+  },
+  {
+   "start": 403.36,
+   "end": 410.7,
+   "text": "So you don't have to open the iPhone, open the app, click to talk. That's wasting eight seconds to just give a command."
+  },
+  {
+   "start": 411.18,
+   "end": 431.6,
+   "text": "But when you start to have a device that has a long battery life and it's still using the phone as the primary processing engine, but the device is actually very smart, a microphone, then you have a device that's always listening, always on, therefore it remembers everything and therefore also it's getting smaller."
+  },
+  {
+   "start": 432.1,
+   "end": 445.6,
+   "text": "Now that device I think will be spooky to Europeans and possibly Americans, but my prediction is it will take off in China because it can manage to keep your data private on your phone."
+  },
+  {
+   "start": 445.9,
+   "end": 449.12,
+   "text": "So that's not completely destroying data to the world."
+  },
+  {
+   "start": 450.06,
+   "end": 455.8,
+   "text": "It does capture other people's speech, which clearly is a question about privacy."
+  },
+  {
+   "start": 456.44,
+   "end": 465.9,
+   "text": "But I think in China, privacy is important, but it's one of the nice-to-haves that can be traded off against convenience, safety or money."
+  },
+  {
+   "start": 466.5,
+   "end": 476.68,
+   "text": "And this is clearly convenience. So I'm going to predict that the AI device will be invented by China, popularized in countries that will accept that model of input."
+  },
+  {
+   "start": 476.92,
+   "end": 489.58,
+   "text": "So the areas where China has an advantage are manufacturing, supply chains, making things cheap, innovation within restraints and less of a concern about privacy."
+  },
+  {
+   "start": 490.48,
+   "end": 500.06,
+   "text": "Yes. And let me add another category though. When we talked back in 2018, we also talked about where the advantage was in academic research."
+  },
+  {
+   "start": 500.42,
+   "end": 503.54,
+   "text": "Where is that right now? China's caught up a lot."
+  },
+  {
+   "start": 504.32,
+   "end": 509.16,
+   "text": "So I think if you measure the number of papers, China's well ahead of US."
+  },
+  {
+   "start": 509.64,
+   "end": 518.24,
+   "text": "If you measure the number of top 10% of the papers, China's probably also ahead of US. If you measure the top 1%, I'm quite sure US is ahead."
+  },
+  {
+   "start": 518.76,
+   "end": 527.78,
+   "text": "And if you measure the two or three papers a year that really changed the world, they're still largely American, but China has a decent share."
+  },
+  {
+   "start": 527.9,
+   "end": 531.96,
+   "text": "And why is that? Well, US draws on smart people from all over the world."
+  },
+  {
+   "start": 532.18,
+   "end": 540.34,
+   "text": "So it's a much larger pipeline. China draws most of the smartest in China, some come to the US. So it's a larger pool."
+  },
+  {
+   "start": 540.58,
+   "end": 546.24,
+   "text": "The US has been working on equalizing that over the last couple of years by scaring away many of the smartest people around the world."
+  },
+  {
+   "start": 546.84,
+   "end": 558.44,
+   "text": "Yeah. I think that gap is smaller, partly because China's learning, the professors are getting better, the young professors, the overseas returnees who may have felt mistreated in the US."
+  },
+  {
+   "start": 559.06,
+   "end": 561.5,
+   "text": "And I think those increased China's chances."
+  },
+  {
+   "start": 561.86,
+   "end": 563.72,
+   "text": "The Chinese schools are probably good enough."
+  },
+  {
+   "start": 563.8,
+   "end": 572.3,
+   "text": "If I had a child who wanted to go into AI and they wanted to stay in China and get the education, I would say okay. 10 years ago I would say no way."
+  },
+  {
+   "start": 572.64,
+   "end": 577.393,
+   "text": "Yeah, that's interesting. I mean, I do think that America's greatest strength is its education system and its immigration system."
+  },
+  {
+   "start": 577.46,
+   "end": 587.5,
+   "text": "And ideally the retrenchment and the fear that we've seen in recent years will reverse. America will get that advantage back. Let me go to the thing, I made that joke in the beginning that you got one thing wrong."
+  },
+  {
+   "start": 587.74,
+   "end": 598.24,
+   "text": "Yes. You didn't exactly get it wrong, but what I was struck by when reading that first transcript is you said- again, this is 2018- that one of the big differences is that the American leading AI companies were going to be too cautious."
+  },
+  {
+   "start": 599.06,
+   "end": 613.16,
+   "text": "And the one advantage China had would be that they would be willing to be more aggressive. But actually that's flipped. That may have been the case in 2018, but clearly it's not the case with Anthropic and OpenAI, which if anything have turned that upside down."
+  }
+ ]
+}

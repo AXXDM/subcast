@@ -1,0 +1,97 @@
+{
+ "summary": "主持人Dwarkesh Patel与对齐研究中心负责人Paul Christiano对谈，讨论AI是否可能在一年内发展到足以推翻政府、令人类难以控制的超级智能，以及他为何估计当前轨迹下这一概率约为三分之一。Christiano主张前沿实验室应暂停进一步算法进展、先确保模型权重和研究机密安全，并分析智能爆炸期间的训练方式、对齐难题及现有对齐方法为何都难言稳操胜券。",
+ "speakers": [
+  {
+   "name": "Paul Christiano",
+   "zh": "保罗·克里斯蒂亚诺",
+   "role": "对齐研究中心负责人、AI安全研究者"
+  },
+  {
+   "name": "Dwarkesh Patel",
+   "zh": "德瓦克什·帕特尔",
+   "role": "播客主持人"
+  }
+ ],
+ "terms": [
+  {
+   "src": "Paul Christiano",
+   "zh": "保罗·克里斯蒂亚诺"
+  },
+  {
+   "src": "Alignment Research Center",
+   "zh": "对齐研究中心"
+  },
+  {
+   "src": "US AI Safety Institute",
+   "zh": "美国AI安全研究所"
+  },
+  {
+   "src": "OpenAI",
+   "zh": "OpenAI"
+  },
+  {
+   "src": "Anthropic",
+   "zh": "Anthropic"
+  },
+  {
+   "src": "RLHF",
+   "zh": "RLHF（基于人类反馈的强化学习）"
+  },
+  {
+   "src": "superintelligence",
+   "zh": "超级智能"
+  },
+  {
+   "src": "intelligence explosion",
+   "zh": "智能爆炸"
+  },
+  {
+   "src": "alignment",
+   "zh": "对齐"
+  },
+  {
+   "src": "reward hacks",
+   "zh": "奖励作弊"
+  },
+  {
+   "src": "graders",
+   "zh": "评分器"
+  },
+  {
+   "src": "recursive self-improvement",
+   "zh": "递归自我改进"
+  },
+  {
+   "src": "frontier labs",
+   "zh": "前沿实验室"
+  },
+  {
+   "src": "weights",
+   "zh": "模型权重"
+  },
+  {
+   "src": "AI R&D",
+   "zh": "AI研发"
+  },
+  {
+   "src": "misalignment",
+   "zh": "不对齐"
+  },
+  {
+   "src": "model generations",
+   "zh": "模型代际"
+  },
+  {
+   "src": "Jane Street",
+   "zh": "Jane Street"
+  },
+  {
+   "src": "Antithesis",
+   "zh": "Antithesis"
+  },
+  {
+   "src": "WorkOS",
+   "zh": "WorkOS"
+  }
+ ]
+}

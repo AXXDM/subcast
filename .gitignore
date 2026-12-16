@@ -28,3 +28,12 @@ dist-ssr
 src-tauri/windows/vcrt/*.dll
 /subcast-0*/
 __pycache__/
+
+# Android project (generated once by `tauri android init`; build output stays out of git)
+mobile/src-tauri/gen/android/**/build/
+mobile/src-tauri/gen/android/.gradle/
+mobile/src-tauri/gen/android/.kotlin/
+mobile/src-tauri/gen/android/buildSrc/build/
+mobile/src-tauri/gen/android/local.properties
+mobile/src-tauri/gen/android/app/src/main/jniLibs/
+mobile/src-tauri/gen/android/app/src/main/assets/

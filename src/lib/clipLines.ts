@@ -82,8 +82,8 @@ export const sameChars = (lines: string[], text: string) => bare(lines.join(""))
 export async function aiLineBreaks(texts: { i: number; text: string }[], max: number, signal?: AbortSignal): Promise<Record<number, string[]>> {
   const items = texts.filter((x) => isCjk(x.text) && x.text.trim());
   if (!items.length) return {};
-  if (!(await llmReady("chat"))) return {};
-  const provider = providerFor(useStore.getState().settings, "chat");
+  if (!(await llmReady("default"))) return {};
+  const provider = providerFor(useStore.getState().settings, "default");
   if (!provider?.model) return {};
   // i18n-ignore-start (prompt sent to the model)
   const system = `你是短视频字幕编辑。把每条口语字幕加上标点，再切成适合竖屏阅读的短句。
@@ -150,8 +150,8 @@ export function pairsToBreak(segments: Segment[], zh: (string | null | undefined
  *  the part counts match. Splitting one side by length pairs lines that don't mean the same thing. */
 export async function aiPairBreaks(items: { i: number; orig: string; tr: string }[], max: number, signal?: AbortSignal): Promise<Record<number, PairLines>> {
   if (!items.length) return {};
-  if (!(await llmReady("chat"))) return {};
-  const provider = providerFor(useStore.getState().settings, "chat");
+  if (!(await llmReady("default"))) return {};
+  const provider = providerFor(useStore.getState().settings, "default");
   if (!provider?.model) return {};
   const latin = Math.round(max * 2.3);
   // i18n-ignore-start (prompt sent to the model)

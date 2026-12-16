@@ -8,13 +8,13 @@
 //! request refused. It answers text only. Executables are started directly (never through a shell: a user alias
 //! such as `claude --dangerously-skip-permissions` must not apply), with a PATH that includes the usual install
 //! folders, since apps opened from the Dock don't get the terminal's PATH.
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -33,7 +33,30 @@ impl Kind {
     }
     fn exe(self) -> &'static str { if self == Kind::Antigravity { "agy" } else { self.id() } }
     /// Most parallel requests worth running: each is a process (or a session in one) on the user's subscription.
-    pub fn max_parallel(self) -> usize { match self { Kind::Codex => 2, _ => 2 } }
+    pub fn max_parallel(self) -> usize { max_parallel_limit() }
+}
+
+static MAX_PARALLEL: AtomicUsize = AtomicUsize::new(3);
+
+/// Returns the configured local CLI concurrency cap (clamped to 1..=6).
+pub fn max_parallel_limit() -> usize {
+    MAX_PARALLEL.load(Ordering::Relaxed).clamp(1, 6)
+}
+
+/// Updates the local CLI concurrency cap and immediately wakes queued waiters if capacity increased.
+pub fn set_max_parallel(n: usize) {
+    MAX_PARALLEL.store(n.clamp(1, 6), Ordering::Relaxed);
+    POOL.notify_waiters();
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolStatus {
+    pub kind: Kind,
+    pub active: usize,
+    pub queued: usize,
+    pub idle: usize,
+    pub max_parallel: usize,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -221,15 +244,45 @@ fn parse_codex_models(v: &Value) -> Vec<AgentModel> {
 /// session/new answers with models.availableModels (older agents) or a configOptions entry for "model".
 fn parse_acp_models(v: &Value) -> Vec<AgentModel> {
     let mut out: Vec<AgentModel> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for m in v["models"]["availableModels"].as_array().into_iter().flatten() {
-        if let Some(id) = m["modelId"].as_str() { out.push(AgentModel { id: id.into(), name: m["name"].as_str().unwrap_or(id).into() }); }
+        if let Some(id) = m["modelId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if seen.insert(id.to_string()) {
+                out.push(AgentModel { id: id.into(), name: m["name"].as_str().unwrap_or(id).into() });
+            }
+        }
     }
     if out.is_empty() {
-        for o in v["configOptions"].as_array().into_iter().flatten().filter(|o| o["id"].as_str() == Some("model") || o["category"].as_str() == Some("model")) {
+        let cfg_opts = v["configOptions"].as_array().cloned().unwrap_or_default();
+        let levels: Vec<String> = cfg_opts.iter()
+            .find(|o| o["id"].as_str() == Some("thought_level") || o["category"].as_str() == Some("thought_level"))
+            .and_then(|o| o["options"].as_array())
+            .map(|arr| {
+                arr.iter()
+                    .flat_map(|x| x["options"].as_array().cloned().unwrap_or_else(|| vec![x.clone()]))
+                    .filter_map(|x| x["value"].as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for o in cfg_opts.iter().filter(|o| o["id"].as_str() == Some("model") || o["category"].as_str() == Some("model")) {
             let opts = o["options"].as_array().cloned().unwrap_or_default();
             // Options may be grouped: [{ group, options: [...] }].
             for x in opts.iter().flat_map(|x| x["options"].as_array().cloned().unwrap_or_else(|| vec![x.clone()])) {
-                if let Some(id) = x["value"].as_str() { out.push(AgentModel { id: id.into(), name: x["name"].as_str().unwrap_or(id).into() }); }
+                if let Some(id) = x["value"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let name = x["name"].as_str().unwrap_or(id).to_string();
+                    if seen.insert(id.to_string()) {
+                        out.push(AgentModel { id: id.into(), name: name.clone() });
+                    }
+                    for lvl in &levels {
+                        if !EFFORTS.iter().any(|e| id.ends_with(&format!("-{e}"))) {
+                            let leveled_id = format!("{id}-{lvl}");
+                            if seen.insert(leveled_id.clone()) {
+                                out.push(AgentModel { id: leveled_id, name: format!("{name} ({lvl})") });
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -249,12 +302,27 @@ pub struct Request<'a> {
 }
 
 /// One answer from a local agent, streamed through `on_delta`. Uses a warm process when one is free.
-pub async fn complete(kind: Kind, path: &Path, mut req: Request<'_>, cancel: Arc<AtomicBool>, on_delta: impl Fn(&str) + Send) -> Result<String> {
+pub async fn complete(kind: Kind, path: &Path, req: Request<'_>, cancel: Arc<AtomicBool>, on_delta: impl Fn(&str) + Send) -> Result<String> {
+    complete_with_status(kind, path, req, cancel, on_delta, |_| {}).await
+}
+
+/// One answer from a local agent with FIFO queue status updates and RAII concurrency slot reclamation.
+pub async fn complete_with_status(
+    kind: Kind,
+    path: &Path,
+    mut req: Request<'_>,
+    cancel: Arc<AtomicBool>,
+    on_delta: impl Fn(&str) + Send,
+    on_status: impl Fn(&str) + Send,
+) -> Result<String> {
     let reminded;
     if req.json { reminded = format!("{}\n\n(Answer with the JSON only, no Markdown fences, no other text.)", req.user); req.user = &reminded; }
-    let conn = POOL.take(kind, path, req.system, req.model, &cancel).await.map_err(|e| friendly(kind, e))?;
+    let _guard = POOL.acquire(kind, cancel.clone(), &on_status).await.map_err(|e| friendly(kind, e))?;
+    on_status("");
+    let conn = POOL.take_conn(kind, path, req.system, req.model).await.map_err(|e| friendly(kind, e))?;
     let result = conn.ask(&req, cancel, &on_delta).await;
-    POOL.give_back(conn, result.is_ok()).await;
+    POOL.return_idle(conn, result.is_ok()).await;
+    drop(_guard);
     match result {
         // An agent can finish a turn with nothing to show (only thinking, a refusal, a cut-off): say so.
         Ok(text) if text.trim().is_empty() => Err(anyhow!("{} 没有给出回答（可能只输出了思考过程，或被中途打断），请重试或换一个模型", display(kind))),
@@ -338,8 +406,6 @@ pub fn display(kind: Kind) -> &'static str {
 // ---- the pool of warm processes ----------------------------------------------------------------------------
 
 const IDLE: Duration = Duration::from_secs(240);
-/// How long a request waits for a free process before saying the agent is busy.
-const BUSY_WAIT: Duration = Duration::from_secs(90);
 /// Claude Code keeps the conversation in one process; after this many requests it is restarted so old turns
 /// don't pile up in every new request.
 const CLAUDE_TURNS: u32 = 6;
@@ -348,68 +414,299 @@ enum Conn { Claude(ClaudeConn), Codex(Codex), Acp(Acp) }
 
 struct Pooled { kind: Kind, key: String, conn: Conn, idle_since: Instant, turns: u32 }
 
-struct Pool { idle: Mutex<Vec<Pooled>>, busy: Mutex<HashMap<Kind, usize>> }
+struct Waiter {
+    id: u64,
+    tx: oneshot::Sender<Result<SlotGuard>>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct KindState {
+    active: usize,
+    generation: u64,
+    waiters: VecDeque<Waiter>,
+    active_cancels: Vec<(u64, Arc<AtomicBool>)>,
+}
+
+struct Pool {
+    idle: Mutex<Vec<Pooled>>,
+    state: parking_lot::Mutex<HashMap<Kind, KindState>>,
+    next_id: AtomicU64,
+}
+
+struct SlotGuard {
+    kind: Kind,
+    generation: u64,
+    token_id: u64,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        let mut to_wake: Option<(oneshot::Sender<Result<SlotGuard>>, SlotGuard)> = None;
+        {
+            let mut map = POOL.state.lock();
+            if let Some(ks) = map.get_mut(&self.kind) {
+                ks.active_cancels.retain(|(id, _)| *id != self.token_id);
+                if ks.generation != self.generation {
+                    return;
+                }
+                let limit = max_parallel_limit();
+                if ks.active <= limit {
+                    while let Some(w) = ks.waiters.pop_front() {
+                        if w.tx.is_closed() || w.cancel.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        ks.active_cancels.push((w.id, w.cancel));
+                        let next_guard = SlotGuard {
+                            kind: self.kind,
+                            generation: ks.generation,
+                            token_id: w.id,
+                        };
+                        to_wake = Some((w.tx, next_guard));
+                        break;
+                    }
+                }
+                if to_wake.is_none() {
+                    ks.active = ks.active.saturating_sub(1);
+                }
+            }
+        }
+        // Send outside the mutex lock so if the receiver already closed and drops SlotGuard,
+        // Drop will re-acquire POOL.state cleanly without deadlocking.
+        if let Some((tx, guard)) = to_wake {
+            let _ = tx.send(Ok(guard));
+        }
+    }
+}
 
 static POOL: once_cell::sync::Lazy<Pool> = once_cell::sync::Lazy::new(|| {
-    tokio::spawn(async {
-        loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            let stale: Vec<Pooled> = { let mut v = POOL.idle.lock().await; let (old, keep) = v.drain(..).partition(|p| p.idle_since.elapsed() > IDLE); *v = keep; old };
-            for p in stale { p.conn.close().await; }
-        }
-    });
-    Pool { idle: Mutex::new(Vec::new()), busy: Mutex::new(HashMap::new()) }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let stale: Vec<Pooled> = {
+                    let mut v = POOL.idle.lock().await;
+                    let (old, keep) = v.drain(..).partition(|p| p.idle_since.elapsed() > IDLE);
+                    *v = keep;
+                    old
+                };
+                for p in stale { p.conn.close().await; }
+            }
+        });
+    }
+    Pool {
+        idle: Mutex::new(Vec::new()),
+        state: parking_lot::Mutex::new(HashMap::new()),
+        next_id: AtomicU64::new(1),
+    }
 });
 
 impl Pool {
-    async fn take(&self, kind: Kind, path: &Path, system: &str, model: Option<&str>, cancel: &AtomicBool) -> Result<Pooled> {
-        // Claude Code's system prompt is fixed per process; the others take it per request.
-        let key = if kind == Kind::Claude { format!("{}|{}", model.unwrap_or(""), crate::model::short_hash(system, 16)) } else { String::new() };
-        let waiting = Instant::now();
-        loop {
-            // Every process of this kind is busy (a long translation, say): wait a while, never forever.
-            if cancel.load(Ordering::Relaxed) { return Err(anyhow!("已取消")); }
-            if waiting.elapsed() > BUSY_WAIT { return Err(anyhow!("{} 正忙（可能在翻译整集），请稍后再试", display(kind))); }
-            {
-                let mut idle = self.idle.lock().await;
-                if let Some(i) = idle.iter().position(|p| p.kind == kind && p.key == key) {
-                    let p = idle.remove(i);
-                    *self.busy.lock().await.entry(kind).or_default() += 1;
-                    return Ok(p);
-                }
-                let busy = *self.busy.lock().await.get(&kind).unwrap_or(&0);
-                if busy < kind.max_parallel() {
-                    // A warm process of the same kind with another system prompt makes room for this one.
-                    if let Some(i) = idle.iter().position(|p| p.kind == kind) { let old = idle.remove(i); drop(idle); old.conn.close().await; }
-                    *self.busy.lock().await.entry(kind).or_default() += 1;
-                    break;
+    fn notify_waiters(&self) {
+        let mut to_wake: Vec<(oneshot::Sender<Result<SlotGuard>>, SlotGuard)> = Vec::new();
+        {
+            let mut map = self.state.lock();
+            let limit = max_parallel_limit();
+            for (&kind, ks) in map.iter_mut() {
+                while ks.active < limit {
+                    let Some(w) = ks.waiters.pop_front() else { break };
+                    if w.tx.is_closed() || w.cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    ks.active += 1;
+                    ks.active_cancels.push((w.id, w.cancel));
+                    let guard = SlotGuard {
+                        kind,
+                        generation: ks.generation,
+                        token_id: w.id,
+                    };
+                    to_wake.push((w.tx, guard));
                 }
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        for (tx, guard) in to_wake {
+            let _ = tx.send(Ok(guard));
+        }
+    }
+
+    async fn acquire(
+        &self,
+        kind: Kind,
+        cancel: Arc<AtomicBool>,
+        on_status: &(impl Fn(&str) + Send),
+    ) -> Result<SlotGuard> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("已取消"));
+        }
+        let token_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (mut rx, queue_msg) = {
+            let mut map = self.state.lock();
+            let ks = map.entry(kind).or_default();
+            let limit = max_parallel_limit();
+            if ks.active < limit && ks.waiters.is_empty() {
+                ks.active += 1;
+                ks.active_cancels.push((token_id, cancel.clone()));
+                return Ok(SlotGuard {
+                    kind,
+                    generation: ks.generation,
+                    token_id,
+                });
+            }
+            let (tx, rx) = oneshot::channel();
+            ks.waiters.push_back(Waiter { id: token_id, tx, cancel: cancel.clone() });
+            let pos = ks.waiters.len();
+            let msg = format!("排队中（前方第 {pos} 位，并发 {}/{}）…", ks.active, limit);
+            (rx, msg)
+        };
+        on_status(&queue_msg);
+        loop {
+            tokio::select! {
+                res = &mut rx => {
+                    return match res {
+                        Ok(Ok(guard)) => Ok(guard),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(anyhow!("AI 连接已重置")),
+                    };
+                }
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        let mut map = self.state.lock();
+                        if let Some(ks) = map.get_mut(&kind) {
+                            ks.waiters.retain(|w| w.id != token_id);
+                        }
+                        return Err(anyhow!("已取消"));
+                    }
+                }
+            }
+        }
+    }
+
+    async fn take_conn(&self, kind: Kind, path: &Path, system: &str, model: Option<&str>) -> Result<Pooled> {
+        // Claude Code's system prompt is fixed per process; the others take it per request.
+        let key = if kind == Kind::Claude { format!("{}|{}", model.unwrap_or(""), crate::model::short_hash(system, 16)) } else { String::new() };
+        loop {
+            let candidate = {
+                let mut idle = self.idle.lock().await;
+                if let Some(i) = idle.iter().position(|p| p.kind == kind && p.key == key) {
+                    Some(idle.remove(i))
+                } else {
+                    None
+                }
+            };
+            if let Some(p) = candidate {
+                if p.conn.verify_alive().await {
+                    return Ok(p);
+                }
+                p.conn.close().await;
+                continue;
+            }
+            // A warm process of the same kind with another system prompt makes room when idle pool is full.
+            let evicted = {
+                let mut idle = self.idle.lock().await;
+                let cap = max_parallel_limit().max(2);
+                if idle.iter().filter(|p| p.kind == kind).count() >= cap {
+                    idle.iter().position(|p| p.kind == kind).map(|i| idle.remove(i))
+                } else {
+                    None
+                }
+            };
+            if let Some(old) = evicted {
+                old.conn.close().await;
+            }
+            break;
         }
         let conn = match kind {
             Kind::Claude => ClaudeConn::start(path, system, model).await.map(Conn::Claude),
             Kind::Codex => Codex::start(path).await.map(Conn::Codex),
             _ => Acp::start(kind, path).await.map(Conn::Acp),
-        };
-        match conn {
-            Ok(conn) => Ok(Pooled { kind, key, conn, idle_since: Instant::now(), turns: 0 }),
-            Err(e) => { self.release(kind).await; Err(e) }
+        }?;
+        Ok(Pooled { kind, key, conn, idle_since: Instant::now(), turns: 0 })
+    }
+
+    async fn return_idle(&self, mut p: Pooled, ok: bool) {
+        p.turns += 1;
+        if !ok || !p.conn.verify_alive().await || (p.kind == Kind::Claude && p.turns >= CLAUDE_TURNS) {
+            p.conn.close().await;
+            return;
+        }
+        p.idle_since = Instant::now();
+        let cap = max_parallel_limit().max(2);
+        let mut idle = self.idle.lock().await;
+        let kind = p.kind;
+        idle.push(p);
+        while idle.iter().filter(|x| x.kind == kind).count() > cap {
+            if let Some(i) = idle.iter().position(|x| x.kind == kind) {
+                let old = idle.remove(i);
+                old.conn.close_now();
+            } else {
+                break;
+            }
         }
     }
+}
 
-    async fn release(&self, kind: Kind) { if let Some(n) = self.busy.lock().await.get_mut(&kind) { *n = n.saturating_sub(1); } }
+/// Returns live pool status for all detected/active local CLI agent kinds.
+pub fn pool_status() -> Vec<PoolStatus> {
+    let state_snap: HashMap<Kind, (usize, usize)> = {
+        let map = POOL.state.lock();
+        map.iter().map(|(&k, ks)| (k, (ks.active, ks.waiters.len()))).collect()
+    };
+    let idle_snap: HashMap<Kind, usize> = if let Ok(idle) = POOL.idle.try_lock() {
+        let mut counts = HashMap::new();
+        for p in idle.iter() {
+            *counts.entry(p.kind).or_insert(0) += 1;
+        }
+        counts
+    } else {
+        HashMap::new()
+    };
+    let limit = max_parallel_limit();
+    Kind::ALL.into_iter().filter_map(|k| {
+        let (active, queued) = state_snap.get(&k).copied().unwrap_or((0, 0));
+        let idle = idle_snap.get(&k).copied().unwrap_or(0);
+        if active > 0 || queued > 0 || idle > 0 || path_of(k).is_some() {
+            Some(PoolStatus { kind: k, active, queued, idle, max_parallel: limit })
+        } else {
+            None
+        }
+    }).collect()
+}
 
-    async fn give_back(&self, mut p: Pooled, ok: bool) {
-        self.release(p.kind).await;
-        p.turns += 1;
-        if !ok || !p.conn.alive() || (p.kind == Kind::Claude && p.turns >= CLAUDE_TURNS) { p.conn.close().await; return; }
-        p.idle_since = Instant::now();
-        let mut idle = self.idle.lock().await;
-        idle.push(p);
-        // At most two warm processes per kind.
-        while idle.iter().filter(|x| x.kind == idle.last().unwrap().kind).count() > 2 { let i = idle.iter().position(|x| x.kind == idle.last().unwrap().kind).unwrap(); let old = idle.remove(i); old.conn.close_now(); }
+/// Cancels all active/queued tasks and terminates warm processes for `target` (or all CLI kinds if `None`).
+pub async fn reset_pool(target: Option<Kind>) -> Vec<PoolStatus> {
+    let mut waiters_to_fail: Vec<oneshot::Sender<Result<SlotGuard>>> = Vec::new();
+    {
+        let mut map = POOL.state.lock();
+        for (&kind, ks) in map.iter_mut() {
+            if target.is_some_and(|t| t != kind) {
+                continue;
+            }
+            ks.generation = ks.generation.wrapping_add(1);
+            for (_, cancel) in ks.active_cancels.drain(..) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            while let Some(w) = ks.waiters.pop_front() {
+                w.cancel.store(true, Ordering::Relaxed);
+                waiters_to_fail.push(w.tx);
+            }
+            ks.active = 0;
+        }
     }
+    for tx in waiters_to_fail {
+        let _ = tx.send(Err(anyhow!("AI 连接已重置")));
+    }
+    let to_close: Vec<Pooled> = {
+        let mut idle = POOL.idle.lock().await;
+        let (drop_list, keep_list): (Vec<_>, Vec<_>) = idle
+            .drain(..)
+            .partition(|p| target.map_or(true, |t| p.kind == t));
+        *idle = keep_list;
+        drop_list
+    };
+    for p in to_close {
+        p.conn.close().await;
+    }
+    pool_status()
 }
 
 impl Pooled {
@@ -423,7 +720,13 @@ impl Pooled {
 }
 
 impl Conn {
-    fn alive(&self) -> bool { match self { Conn::Claude(c) => c.rpc.alive(), Conn::Codex(c) => c.rpc.alive(), Conn::Acp(c) => c.rpc.alive() } }
+    async fn verify_alive(&self) -> bool {
+        match self {
+            Conn::Claude(c) => c.rpc.verify_alive().await,
+            Conn::Codex(c) => c.rpc.verify_alive().await,
+            Conn::Acp(c) => c.rpc.verify_alive().await,
+        }
+    }
     async fn close(self) { match self { Conn::Claude(c) => c.rpc.close().await, Conn::Codex(c) => c.rpc.close().await, Conn::Acp(c) => c.close().await } }
     fn close_now(self) { tokio::spawn(self.close()); }
 }
@@ -431,7 +734,12 @@ impl Conn {
 /// Warms an agent up (opening the Q&A panel), so the first question doesn't wait for it to start.
 pub async fn warm(kind: Kind, path: &Path) {
     if kind == Kind::Claude { return; } // its process is bound to a system prompt; nothing to share yet
-    if let Ok(p) = POOL.take(kind, path, "", None, &AtomicBool::new(false)).await { POOL.give_back(p, true).await; }
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(_guard) = POOL.acquire(kind, cancel, &|_| {}).await {
+        if let Ok(p) = POOL.take_conn(kind, path, "", None).await {
+            POOL.return_idle(p, true).await;
+        }
+    }
 }
 
 // ---- line-oriented JSON over a child's stdio -------------------------------------------------------------------
@@ -454,7 +762,7 @@ impl Rpc {
     async fn spawn(path: &Path, args: &[&str]) -> Result<Rpc> {
         let mut c = command(path);
         c.args(args).current_dir(work_dir()?).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = c.spawn().with_context(|| format!("无法启动 {}", path.display()))?;
+        let mut child = c.spawn().map_err(|e| anyhow!("无法启动 {}：{e}", path.display()))?;
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
@@ -495,6 +803,26 @@ impl Rpc {
     }
 
     fn alive(&self) -> bool { !self.dead.load(Ordering::Relaxed) }
+
+    async fn verify_alive(&self) -> bool {
+        if self.dead.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut guard = self.child.lock().await;
+        match guard.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(None) => true,
+                _ => {
+                    self.dead.store(true, Ordering::Relaxed);
+                    false
+                }
+            },
+            None => {
+                self.dead.store(true, Ordering::Relaxed);
+                false
+            }
+        }
+    }
 
     /// Everything the child wrote to stderr, once it has exited (waiting a moment for the last lines); None while
     /// it still runs.
@@ -543,9 +871,20 @@ impl Rpc {
     }
 
     async fn close(&self) {
+        self.dead.store(true, Ordering::Relaxed);
         if let Some(mut c) = self.child.lock().await.take() {
             let _ = c.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(3), c.wait()).await;
+        }
+    }
+}
+
+impl Drop for Rpc {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.child.try_lock() {
+            if let Some(mut c) = guard.take() {
+                let _ = c.start_kill();
+            }
         }
     }
 }
@@ -554,7 +893,8 @@ impl Rpc {
 async fn next_event(rpc: &Rpc, cancel: &AtomicBool, started: Instant) -> Result<Value> {
     loop {
         if cancel.load(Ordering::Relaxed) { return Err(anyhow!("已取消")); }
-        if started.elapsed() > Duration::from_secs(300) { return Err(anyhow!("本机 AI 超过 5 分钟没有答完")); }
+        if !rpc.alive() { return Err(anyhow!("本机 AI 意外退出：{}", rpc.last_error())); }
+        if started.elapsed() > Duration::from_secs(600) { return Err(anyhow!("本机 AI 超过 10 分钟没有答完")); }
         match rpc.event(1).await {
             Ok(v) => return Ok(v),
             Err(e) if e.to_string().contains("长时间没有回应") => continue,
@@ -565,14 +905,38 @@ async fn next_event(rpc: &Rpc, cancel: &AtomicBool, started: Instant) -> Result<
 
 // ---- Claude Code: stream-json in, stream-json out ------------------------------------------------------------
 
-struct ClaudeConn { rpc: Rpc }
+struct ClaudeConn { rpc: Rpc, _system_file: TempPromptFile }
+
+struct TempPromptFile(PathBuf);
+
+impl Drop for TempPromptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_system_prompt_file(system: &str) -> Result<TempPromptFile> {
+    let path = std::env::temp_dir().join(format!("subcast-claude-sys-{}.txt", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        f.write_all(system.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(&path, system.as_bytes())?;
+    Ok(TempPromptFile(path))
+}
 
 impl ClaudeConn {
     async fn start(path: &Path, system: &str, model: Option<&str>) -> Result<ClaudeConn> {
+        let sys_file = write_system_prompt_file(system)?;
+        let sys_path = sys_file.0.to_string_lossy().into_owned();
         let mut args = vec!["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-            "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--system-prompt", system];
+            "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--system-prompt-file", &sys_path];
         if let Some(m) = model.filter(|m| !m.is_empty()) { args.extend(["--model", m]); }
-        Ok(ClaudeConn { rpc: Rpc::spawn(path, &args).await? })
+        Ok(ClaudeConn { rpc: Rpc::spawn(path, &args).await?, _system_file: sys_file })
     }
 
     async fn ask(&self, req: &Request<'_>, cancel: Arc<AtomicBool>, on_delta: &(impl Fn(&str) + Send)) -> Result<String> {
@@ -687,6 +1051,7 @@ fn agy_flags(help: &str) -> Result<Vec<&'static str>> {
     let mut v = Vec::new();
     if help.contains("--include-default-customizations") { v.push("--include-default-customizations=false"); }
     if help.contains("--disable-telemetry") || help.contains("--disable_telemetry") { v.push("--disable-telemetry"); }
+    if help.contains("--process-per-session") { v.push("--process-per-session"); }
     Ok(v)
 }
 
@@ -846,24 +1211,42 @@ impl Acp {
         self.rpc.waiting.lock().await.insert(id, tx);
         self.rpc.send(&json!({ "jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": { "sessionId": session, "prompt": [{ "type": "text", "text": prompt }] } })).await?;
         let started = Instant::now();
+        let mut last_activity = Instant::now();
         let mut text = String::new();
         loop {
-            if let Ok(done) = rx.try_recv() {
-                if let Some(e) = done.get("error") { return Err(anyhow!("{}", e["message"].as_str().unwrap_or("本机 AI 出错"))); }
-                // Late chunks can still be queued: take what is there.
-                while let Ok(v) = self.rpc.event(0).await { self.on_update(&v, &session, &mut text, on_delta).await; }
-                self.prepare_session().await;
-                // agy's failed model call is an ordinary reply: its last line is the error (friendly() words it).
-                if self.kind == Kind::Antigravity { if let Some(line) = agy_error_line(&text) { return Err(anyhow!("{line}")); } }
-                return Ok(text);
+            match rx.try_recv() {
+                Ok(done) => {
+                    if let Some(e) = done.get("error") { return Err(anyhow!("{}", e["message"].as_str().unwrap_or("本机 AI 出错"))); }
+                    // Late chunks can still be queued: take what is there.
+                    while let Ok(v) = self.rpc.event(0).await { self.on_update(&v, &session, &mut text, on_delta).await; }
+                    self.prepare_session().await;
+                    // agy's failed model call is an ordinary reply: its last line is the error (friendly() words it).
+                    if self.kind == Kind::Antigravity { if let Some(line) = agy_error_line(&text) { return Err(anyhow!("{line}")); } }
+                    return Ok(text);
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    return Err(anyhow!("本机 AI 意外退出：{}", self.rpc.last_error()));
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
             }
             if cancel.load(Ordering::Relaxed) {
                 let _ = self.rpc.notify("session/cancel", json!({ "sessionId": session })).await;
                 return Err(anyhow!("已取消"));
             }
-            if started.elapsed() > Duration::from_secs(300) { return Err(anyhow!("本机 AI 超过 5 分钟没有答完")); }
+            if !self.rpc.alive() {
+                return Err(anyhow!("本机 AI 意外退出：{}", self.rpc.last_error()));
+            }
+            if last_activity.elapsed() > Duration::from_secs(240) {
+                return Err(anyhow!("本机 AI 超过 4 分钟没有新响应"));
+            }
+            if started.elapsed() > Duration::from_secs(600) {
+                return Err(anyhow!("本机 AI 超过 10 分钟没有答完"));
+            }
             let v = match tokio::time::timeout(Duration::from_millis(200), async { self.rpc.events.lock().await.recv().await }).await {
-                Ok(Some(v)) => v,
+                Ok(Some(v)) => {
+                    last_activity = Instant::now();
+                    v
+                }
                 Ok(None) => return Err(anyhow!("本机 AI 意外退出：{}", self.rpc.last_error())),
                 Err(_) => continue,
             };
@@ -979,8 +1362,8 @@ mod agy_tests {
 
     #[test]
     fn optional_flags_follow_the_help() {
-        let new = "Usage: agy acp [flags]\n\nStart the Agent Client Protocol (ACP) stdio server\n  --agent  Agent\n  --disable-telemetry  If true\n  --include-default-customizations  Include default customizations (default true)\n";
-        assert_eq!(agy_flags(new).unwrap(), ["--include-default-customizations=false", "--disable-telemetry"]);
+        let new = "Usage: agy acp [flags]\n\nStart the Agent Client Protocol (ACP) stdio server\n  --agent  Agent\n  --disable-telemetry  If true\n  --include-default-customizations  Include default customizations (default true)\n  --process-per-session  Serve each session from an isolated worker process\n";
+        assert_eq!(agy_flags(new).unwrap(), ["--include-default-customizations=false", "--disable-telemetry", "--process-per-session"]);
         let older = "Usage: agy acp [flags]\n\nStart the Agent Client Protocol (ACP) stdio server\n  --agent  Agent\n";
         assert!(agy_flags(older).unwrap().is_empty());
         // No answer: not known to be old.
@@ -1052,6 +1435,17 @@ mod acp_flag_tests {
         assert!(too_old(Kind::Qwen, Path::new("qwen")).to_string().contains("@qwen-code/qwen-code"));
     }
 
+    #[test]
+    fn writes_and_cleans_up_claude_system_prompt_file() {
+        let path;
+        {
+            let f = write_system_prompt_file("long transcript\n中文测试").unwrap();
+            path = f.0.clone();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "long transcript\n中文测试");
+        }
+        assert!(!path.exists());
+    }
+
     /// GEMINI_PATH=/path/to/gemini : starts it the way SubCast does and prints the outcome and the flag it took.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
@@ -1059,5 +1453,89 @@ mod acp_flag_tests {
         let path = PathBuf::from(std::env::var("GEMINI_PATH").expect("GEMINI_PATH"));
         let r = probe(Kind::Gemini, &path).await;
         println!("probe: {r:?}\nflag: {:?}", ACP_FLAG.lock().get(&path));
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slot_guard_releases_on_future_drop_and_wakes_fifo_waiter() {
+        let _lock = TEST_LOCK.lock().await;
+        let _ = reset_pool(Some(Kind::Opencode)).await;
+        set_max_parallel(1);
+
+        let c1 = Arc::new(AtomicBool::new(false));
+        let g1 = POOL.acquire(Kind::Opencode, c1, &|_| {}).await.unwrap();
+
+        let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let status_seen = Arc::new(parking_lot::Mutex::new(String::new()));
+
+        let o1 = Arc::clone(&order);
+        let s1 = Arc::clone(&status_seen);
+        let h1 = tokio::spawn(async move {
+            let c = Arc::new(AtomicBool::new(false));
+            let _g = POOL.acquire(Kind::Opencode, c, &|msg| {
+                *s1.lock() = msg.to_string();
+            }).await.unwrap();
+            o1.lock().push(1usize);
+        });
+
+        // Give h1 a moment to enqueue before spawning h2 so FIFO order is deterministic.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let o2 = Arc::clone(&order);
+        let h2 = tokio::spawn(async move {
+            let c = Arc::new(AtomicBool::new(false));
+            let _g = POOL.acquire(Kind::Opencode, c, &|_| {}).await.unwrap();
+            o2.lock().push(2usize);
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(status_seen.lock().contains("排队中"));
+
+        // Simulate timeout dropping the active future while holding g1.
+        let timed_out = tokio::time::timeout(Duration::from_millis(20), async move {
+            let _held = g1;
+            std::future::pending::<()>().await;
+        }).await;
+        assert!(timed_out.is_err());
+
+        h1.await.unwrap();
+        h2.await.unwrap();
+        assert_eq!(*order.lock(), vec![1, 2]);
+        let snap = pool_status().into_iter().find(|s| s.kind == Kind::Opencode);
+        assert!(snap.is_none_or(|s| s.active == 0 && s.queued == 0));
+
+        set_max_parallel(3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reset_pool_clears_active_and_fails_queued_waiters() {
+        let _lock = TEST_LOCK.lock().await;
+        let _ = reset_pool(Some(Kind::Qwen)).await;
+        set_max_parallel(1);
+
+        let c1 = Arc::new(AtomicBool::new(false));
+        let g1 = POOL.acquire(Kind::Qwen, c1.clone(), &|_| {}).await.unwrap();
+
+        let h_wait = tokio::spawn(async move {
+            let c2 = Arc::new(AtomicBool::new(false));
+            POOL.acquire(Kind::Qwen, c2, &|_| {}).await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let _ = reset_pool(Some(Kind::Qwen)).await;
+        assert!(c1.load(Ordering::Relaxed));
+        let err = h_wait.await.unwrap().err().unwrap();
+        assert!(err.to_string().contains("重置"));
+
+        drop(g1);
+        let snap = pool_status().into_iter().find(|s| s.kind == Kind::Qwen);
+        assert!(snap.is_none_or(|s| s.active == 0 && s.queued == 0));
+
+        set_max_parallel(3);
     }
 }

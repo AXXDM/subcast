@@ -1,0 +1,577 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SubCast × 网盘（夸克 / 百度）· 接入实证报告</title>
+<style>
+  :root{
+    --bg:#f7f6f3; --panel:#ffffff; --ink:#1b1b19; --ink-2:#4a4a45; --ink-3:#7c7c74;
+    --line:#e6e4dd; --accent:#0d7a68; --accent-2:#0a5e50; --accent-soft:#e2f1ed;
+    --warn:#8a5a00; --warn-soft:#fdf3e0; --danger:#9b2c2c; --danger-soft:#fdecec;
+    --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+    --sans:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,-apple-system,"Segoe UI",sans-serif;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;background:
+      radial-gradient(1000px 500px at 85% -10%, #eef6f3 0%, transparent 60%),
+      radial-gradient(700px 400px at -10% 20%, #f3f1ea 0%, transparent 55%),
+      var(--bg);
+    color:var(--ink);font-family:var(--sans);line-height:1.75;-webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--accent-2);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .wrap{max-width:1080px;margin:0 auto;padding:0 28px}
+
+  header.hero{padding:64px 0 40px}
+  .kicker{display:flex;align-items:center;gap:10px;font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3)}
+  .kicker .dot{width:7px;height:7px;border-radius:50%;background:var(--accent)}
+  h1{font-size:42px;line-height:1.25;margin:16px 0 12px;letter-spacing:-.02em}
+  h1 em{font-style:normal;color:var(--accent)}
+  .lede{font-size:17px;color:var(--ink-2);max-width:790px;margin:0}
+  .meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:22px}
+  .chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:5px 11px;border-radius:999px;background:var(--panel);border:1px solid var(--line);color:var(--ink-2)}
+  .chip code{font-family:var(--mono);font-size:11.5px}
+  .chip.on{background:var(--accent-soft);border-color:#c9e6df;color:var(--accent-2)}
+
+  nav.toc{position:sticky;top:0;z-index:20;background:rgba(247,246,243,.86);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
+  nav.toc .inner{display:flex;gap:4px;overflow:auto;padding:10px 0;scrollbar-width:none}
+  nav.toc .inner::-webkit-scrollbar{display:none}
+  nav.toc a{white-space:nowrap;font-size:13px;padding:6px 12px;border-radius:8px;color:var(--ink-2)}
+  nav.toc a:hover{background:#eceae3;text-decoration:none}
+
+  section{padding:44px 0}
+  h2{font-size:13px;letter-spacing:.16em;text-transform:uppercase;color:var(--ink-3);font-weight:600;margin:0 0 8px}
+  h3{font-size:26px;line-height:1.35;margin:0 0 18px;letter-spacing:-.01em}
+  h4{font-size:17px;margin:0 0 8px}
+  p{margin:0 0 12px}
+
+  .grid-4{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+  .grid-2{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:20px;box-shadow:0 1px 2px rgba(20,25,20,.03)}
+  .card .big{font-family:var(--mono);font-size:26px;line-height:1.2;color:var(--accent-2);margin:6px 0 4px}
+  .card .lbl{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--ink-3)}
+  .card .sub{font-size:13px;color:var(--ink-2);margin:0}
+  .card.ok{background:linear-gradient(180deg,#fff,#f4faf8);border-color:#cfe6e0}
+
+  .tbl{width:100%;border-collapse:separate;border-spacing:0;background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden;font-size:13.5px}
+  .tbl th{text-align:left;font-weight:600;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-3);padding:12px 14px;background:#faf9f6;border-bottom:1px solid var(--line)}
+  .tbl td{padding:13px 14px;border-bottom:1px solid #f0eee8;vertical-align:top;color:var(--ink-2)}
+  .tbl tr:last-child td{border-bottom:0}
+  code{font-family:var(--mono);font-size:12px;background:#f4f2ec;border:1px solid #eae7df;border-radius:5px;padding:1px 6px;color:#3d3b36}
+  .tbl td code{white-space:nowrap}
+
+  .flow{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;align-items:stretch}
+  .step{background:var(--panel);border:1px solid var(--line);border-radius:13px;padding:14px 12px}
+  .step .n{font-family:var(--mono);font-size:10.5px;color:var(--accent);letter-spacing:.08em}
+  .step b{display:block;font-size:13.5px;margin:4px 0}
+  .step span{font-size:12px;color:var(--ink-3);line-height:1.6;display:block}
+  .step.new{border-color:#bfe0d7;background:linear-gradient(180deg,#fff,#f2faf7)}
+  .legend{display:flex;gap:16px;margin-top:12px;font-size:12.5px;color:var(--ink-3)}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+  .legend .a{background:#f2faf7;border:1px solid #bfe0d7}
+  .legend .b{background:#fff;border:1px solid var(--line)}
+
+  .note{border-radius:14px;padding:18px 20px;font-size:14px;color:var(--ink-2);background:#fbfaf7;border:1px solid var(--line)}
+  .note.good{background:var(--accent-soft);border-color:#c9e6df}
+  .note.warn{background:var(--warn-soft);border-color:#efe0c4}
+  .note b{color:var(--ink)}
+  .note + .note{margin-top:10px}
+
+  .plan{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}
+  .task{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px}
+  .task .top{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+  .task b{font-size:15px}
+  .task .days{font-family:var(--mono);font-size:12px;color:var(--accent-2);background:var(--accent-soft);padding:2px 8px;border-radius:999px;white-space:nowrap}
+  .task p{font-size:13.5px;color:var(--ink-2);margin:8px 0 0}
+  .task .files{margin-top:10px;display:flex;flex-wrap:wrap;gap:6px}
+  .task .files code{font-size:11.5px}
+
+  .checks{display:grid;grid-template-columns:repeat(2,1fr);gap:8px 26px;font-size:14px;color:var(--ink-2)}
+  .checks div{display:flex;gap:10px;align-items:flex-start;padding:9px 0;border-bottom:1px solid #efede6}
+  .checks .box{flex:0 0 auto;width:15px;height:15px;border:1.5px solid #c9c6bc;border-radius:4px;margin-top:4px}
+
+  .ask{background:linear-gradient(135deg,#0d7a68,#0a5e50);color:#fff;border-radius:20px;padding:30px 32px}
+  .ask h3{color:#fff;margin:0 0 8px}
+  .ask p{color:#d9ece7;margin:0 0 14px;font-size:15px}
+  .ask code{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.2);color:#eaf6f2}
+  .ask .row{display:flex;flex-wrap:wrap;gap:10px;font-size:13px;color:#cfe8e2}
+
+  footer{padding:36px 0 60px;color:var(--ink-3);font-size:12.5px}
+
+  @media (max-width:900px){
+    h1{font-size:31px}
+    .grid-4,.grid-2,.plan,.checks{grid-template-columns:1fr}
+    .flow{grid-template-columns:1fr 1fr}
+    .wrap{padding:0 18px}
+  }
+  @media print{ body{background:#fff} nav.toc{display:none} section{padding:22px 0;break-inside:avoid} }
+</style>
+</head>
+<body>
+
+<header class="hero wrap">
+  <div class="kicker"><span class="dot"></span> SubCast 二次开发 · 网盘接入实证 · 2026-12-02</div>
+  <h1>夸克网盘里的视频，<br/><em>已经能在此刻播放</em></h1>
+  <p class="lede">
+    不是纸面推演。我用本机已授权的夸克账号跑通了四步：列目录、取直链、带鉴权 Range 请求、ffprobe 解码。
+    结论是 <b>“App 内浏览网盘 → 点开就播 → 转写 → 学习”整条链路可行</b>，关键障碍只有一个：
+    直链必须带 Cookie，所以播放要走一条本地代理。百度网盘同样可做，代价是你得先花 10 分钟注册一个「个人使用」应用。
+  </p>
+  <div class="meta">
+    <span class="chip">账号 <code>已授权 · 88VIP</code></span>
+    <span class="chip on">接口 <code>open-api-drive.quark.cn</code></span>
+    <span class="chip">实测 <code>206 Range</code> · <code>md5 一致</code></span>
+    <span class="chip">百度 <code>端点已通 · 缺个人应用 token</code></span>
+    <span class="chip">结论 <b style="color:#0a5e50">夸克 10–14 人日 · 百度 +5–7</b></span>
+  </div>
+</header>
+
+<nav class="toc">
+  <div class="wrap inner">
+    <a href="#evidence">四条硬证据</a>
+    <a href="#matrix">能力矩阵</a>
+    <a href="#arch">架构</a>
+    <a href="#baidu">百度网盘</a>
+    <a href="#connector">WorkBuddy 连接器</a>
+    <a href="#baidu-options">百度可选方案</a>
+    <a href="#shipped">已落地</a>
+    <a href="#decisions">关键决策</a>
+    <a href="#plan">改造清单</a>
+    <a href="#risk">风险</a>
+    <a href="#next">下一步</a>
+  </div>
+</nav>
+
+<section id="evidence" class="wrap">
+  <h2>Evidence</h2>
+  <h3>今天实测到的四个数字</h3>
+  <div class="grid-4">
+    <div class="card ok"><div class="lbl">列目录</div><div class="big">7 项</div><p class="sub">根目录 7 个文件夹，返回名称 / fid / 大小 / 分类，子目录同样可列。</p></div>
+    <div class="card ok"><div class="lbl">直链有效期</div><div class="big">6 小时</div><p class="sub"><code>auth_key</code> 里带 <code>21600</code> 秒，过期需重新取链。</p></div>
+    <div class="card ok"><div class="lbl">Range 请求</div><div class="big">206</div><p class="sub">1 KB 首段 0.55 s 返回，<code>accept-ranges: bytes</code>，拖动进度条可用。</p></div>
+    <div class="card ok"><div class="lbl">完整性</div><div class="big">md5 一致</div><p class="sub">代理输出与 CLI 下载逐字节相同；ffprobe 读出 HEVC 1080p + AAC。</p></div>
+  </div>
+
+  <div class="note good" style="margin-top:16px">
+    <b>顺带修正一个认知：</b>开放平台的目录接口是 <code>POST /open/v1/file/list</code>，参数名是 <code>parent_fid</code>。
+    传 <code>pdir_fid</code> 不会报错，只会静默返回根目录——这类“不报错但答非所问”的坑，正是需要先做实证的原因。
+  </div>
+</section>
+
+<section id="matrix" class="wrap">
+  <h2>Matrix</h2>
+  <h3>官方接口能做什么、不能做什么</h3>
+  <table class="tbl">
+    <thead><tr><th style="width:24%">能力</th><th style="width:14%">状态</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>浏览目录</td><td><span style="color:#0a5e50;font-weight:600">可用</span></td><td><code>/open/v1/file/list</code> + <code>parent_fid</code>，返回文件夹与文件，含 <code>size / category / updated_at</code>。</td></tr>
+      <tr><td>搜索文件</td><td><span style="color:#0a5e50;font-weight:600">可用</span></td><td><code>/agent/v1/file/search</code>，支持 <code>category=1</code>（视频）与分页参数；本账号视频 3,085 个。</td></tr>
+      <tr><td>获取播放直链</td><td><span style="color:#0a5e50;font-weight:600">可用</span></td><td><code>/open/v1/file/get_download_url</code>，单文件与批量都有；直链自带签名，6 小时有效。</td></tr>
+      <tr><td>播放（Range）</td><td><span style="color:#0a5e50;font-weight:600">可用</span></td><td>需带 <code>Cookie: x_pan_client_id / x_pan_access_token / x_pan_client_token</code>；不带返回 412。</td></tr>
+      <tr><td>CORS</td><td><span style="color:#8a5a00;font-weight:600">部分</span></td><td>响应有 <code>access-control-allow-headers: Range</code>，但带凭证的跨域仍需显式 Origin；走本地代理更稳。</td></tr>
+      <tr><td>大目录分页</td><td><span style="color:#8a5a00;font-weight:600">待验证</span></td><td><code>size</code> 上限约 50，<code>page</code> 参数在本次样本里未生效，需要拿一个 50+ 文件的目录再确认。</td></tr>
+      <tr><td>缩略图</td><td><span style="color:#8a5a00;font-weight:600">待验证</span></td><td>部分视频有 <code>big_thumbnail</code>，是否同样需要 Cookie 未测；拿不到就退化为默认封面。</td></tr>
+      <tr><td>上传 / 分享 / 转存</td><td><span style="color:#7c7c74;font-weight:600">不在本期</span></td><td>接口存在，但与“学习”无关，第一期不做。</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="arch" class="wrap">
+  <h2>Architecture</h2>
+  <h3>一条视频从网盘到字幕，经过六步</h3>
+  <div class="flow">
+    <div class="step new"><span class="n">01</span><b>授权</b><span>OAuth 拿 access / refresh token，存 Keychain</span></div>
+    <div class="step new"><span class="n">02</span><b>列目录</b><span><code>file/list</code> 展示文件夹与视频</span></div>
+    <div class="step new"><span class="n">03</span><b>取直链</b><span><code>get_download_url</code>，6 小时有效</span></div>
+    <div class="step new"><span class="n">04</span><b>本地代理</b><span>注入 Cookie，透传 Range，返回 206</span></div>
+    <div class="step"><span class="n">05</span><b>播放 / 转写</b><span>播放器走代理；转写后台落盘再解码</span></div>
+    <div class="step"><span class="n">06</span><b>学习</b><span>字幕、跟读、生词、AI 问答全部复用</span></div>
+  </div>
+  <div class="legend"><span><i class="a"></i>需要新增</span><span><i class="b"></i>现有能力</span></div>
+
+  <div class="note" style="margin-top:16px">
+    <b>为什么必须走代理：</b><code>&lt;video src&gt;</code> 不能自定义请求头，而直链要求 Cookie。
+    现有 <code>hlsproxy</code> 的 <code>/a</code> 路由已经在做“转发 Range + 回写 <code>content-range</code> + 加 CORS”，
+    只要再加一条 <code>/q/&lt;id&gt;</code>：按 id 查内存里的 <code>(直链, Cookie)</code>，就复用了整套逻辑。
+    凭证不进 URL、不落日志。
+  </div>
+  <div class="note" style="margin-top:10px">
+    <b>两家共用一套骨架：</b>把「列目录 / 取直链 / 代理头 / 下载」抽成 <code>CloudProvider</code>，
+    夸克（Cookie 头）与百度（UA + access_token）只是两种实现。浏览 UI、播放器、转写、学习链路只写一次。
+  </div>
+</section>
+
+<section id="baidu" class="wrap">
+  <h2>Second provider</h2>
+  <h3>百度网盘：能做，但有三道自己的门槛</h3>
+  <div class="grid-3" style="display:grid;grid-template-columns:repeat(3,1fr);gap:14px">
+    <div class="card">
+      <div class="lbl">门槛 1 · 应用</div>
+      <h4>个人开发者可建 1 个应用</h4>
+      <p class="sub">实名认证后创建，用途选「个人使用」<b>免审核、立即上线</b>，限 10 个用户——自己用足够。需要 AppKey / SecretKey。</p>
+    </div>
+    <div class="card">
+      <div class="lbl">门槛 2 · 目录</div>
+      <h4>默认只能访问 /apps/{appname}</h4>
+      <p class="sub">官方 2026-06-03 起：新建应用的 <code>download / meta / move</code> 等接口<b>仅支持 /apps/{appname}</b>。目录授权虽可选「指定目录 / 全盘」，但与这条限制存在张力，需实测确认。</p>
+    </div>
+    <div class="card">
+      <div class="lbl">门槛 3 · 播放</div>
+      <h4>dlink 要三件套</h4>
+      <p class="sub">URL 拼 <code>&amp;access_token=</code>，Header 固定 <code>User-Agent: pan.baidu.com</code>，再带 <code>Range</code>。和夸克一样，必须走本地代理。</p>
+    </div>
+  </div>
+
+  <table class="tbl" style="margin-top:18px">
+    <thead><tr><th style="width:26%">环节</th><th>百度官方接口</th><th style="width:16%">状态</th></tr></thead>
+    <tbody>
+      <tr><td>授权（目录授权，推荐）</td><td><code>pan.baidu.com/union/oauth/authorize?show_dir=1</code> → 回调 code → <code>POST /xpan/oauth/code2token</code>；用户可勾选「指定目录」或「全盘」。</td><td>文档已核</td></tr>
+      <tr><td>授权（设备码，备选）</td><td><code>openapi.baidu.com/oauth/2.0/device/code</code> → 扫码/输码 → <code>token?grant_type=device_token</code>；Token 30 天，可刷新。</td><td>文档已核</td></tr>
+      <tr><td>列目录</td><td><code>GET /rest/2.0/xpan/file?method=list&amp;dir=/路径&amp;web=1</code>，返回 <code>fs_id / server_filename / size / isdir</code> 与缩略图。</td><td>文档已核</td></tr>
+      <tr><td>取播放地址</td><td><code>GET /rest/2.0/xpan/multimedia?method=filemetas&amp;dlink=1&amp;fsids=[…]</code>。</td><td>文档已核</td></tr>
+      <tr><td>拉流</td><td><code>&lt;dlink&gt;&amp;access_token=…</code> + <code>UA: pan.baidu.com</code> + <code>Range</code>；文档标注支持断点续传。</td><td>待实测</td></tr>
+      <tr><td>转写</td><td>没有必选的官方路径：可下载后走 SubCast 本地 ASR；百度也提供「音频转文稿」付费接口，暂不采用。</td><td>设计确定</td></tr>
+      <tr><td>官方 MCP</td><td>百度已提供网盘 MCP（SSE + Access Token），适合 Agent 场景，不适合播放器内嵌。</td><td>了解即可</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="connector" style="margin-top:30px">WorkBuddy 的百度网盘连接器，到底能不能借来用</h3>
+  <p class="sub" style="margin-top:6px">
+    本机确实装了官方连接器，位置在
+    <code>~/.workbuddy/connectors-marketplace/connectors/baidu-netdisk/</code>。
+    它不是本地插件，而是一个远端 MCP。我把它从配置、握手到工具清单完整探了一遍，结论先给：
+    <b>能连上，但不能拿来播放，也不建议复用它的凭证。</b>
+  </p>
+
+  <div class="grid-3" style="display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:14px">
+    <div class="card">
+      <div class="lbl">它的形态</div>
+      <h4>远端 SSE MCP</h4>
+      <p class="sub"><code>type: "sse"</code>，地址 <code>https://mcp-pan.baidu.com/sse</code>。没有本地二进制、没有本地缓存，所有文件操作都在百度侧完成。</p>
+    </div>
+    <div class="card">
+      <div class="lbl">它的鉴权</div>
+      <h4>Authorization 头 + 本地加密</h4>
+      <p class="sub">token 存在 <code>connector-states.json</code>，用 <b>AES-256-GCM + HKDF-SHA256</b> 加密，并带 <code>userIdCheck / keyCheck</code> 校验。不是可直接拷走的明文 token。</p>
+    </div>
+    <div class="card">
+      <div class="lbl">它的能力边界</div>
+      <h4>没有下载，也没有直链</h4>
+      <p class="sub">官方技能文档明确列出「未提供」：下载到本地、上传任意本地文件、删除。它能做的只有浏览、搜索、整理、分享、存文本、URL 转存。</p>
+    </div>
+  </div>
+
+  <table class="tbl" style="margin-top:18px">
+    <thead><tr><th style="width:30%">实测步骤</th><th>结果</th><th style="width:22%">说明</th></tr></thead>
+    <tbody>
+      <tr><td>读连接器配置</td><td><code>mcp.json</code> 只有一行 <code>type: sse</code> + 端点，没有任何 AppKey</td><td>已确认</td></tr>
+      <tr><td>无凭证 <code>GET /sse</code></td><td>HTTP 200，返回 <code>event: endpoint</code> 与 <code>/message?sessionId=…</code></td><td>端点可达</td></tr>
+      <tr><td>无凭证 <code>initialize</code></td><td>成功，返回 <code>protocolVersion 2024-11-05</code>、<code>tools.listChanged</code></td><td>握手不拦</td></tr>
+      <tr><td>无凭证 <code>tools/list</code></td><td><b>0 个工具</b></td><td>权限在工具层门控</td></tr>
+      <tr><td>带无效 Bearer <code>GET /sse</code></td><td><b>HTTP 400</b>，直接拒绝建流</td><td>确认是 token 校验，不是服务端没注册工具</td></tr>
+      <tr><td>本机 token 能否导出</td><td>不能（加密存储，密钥绑定账号）</td><td>也不应绕过</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note warn" style="margin-top:16px">
+    <b>为什么不能直接复用：</b>播放需要 <code>dlink</code>（带 <code>access_token</code> 的直链）。连接器的工具集里没有取直链，也没有下载；
+    它携带的 Authorization 大概率是绑定该 MCP 应用的会话凭证，不能假定可以直接拿去调 <code>xpan</code> 开放接口。
+    所以「用 WorkBuddy 的连接器让 SubCast 播百度视频」这条路，<b>在能力上就不成立</b>，不是配置问题。
+  </div>
+
+  <p class="sub" style="margin-top:14px">
+    <b>它能被借鉴的部分：</b>它证明了百度侧的「浏览 / 关键词搜索 / 语义搜索 / 缩略图」体验已经产品化。
+    SubCast 要做的是同一件事的另一半——自己拿一个「个人使用」应用的 OAuth token，直接调
+    <code>file?method=list</code> 与 <code>multimedia?method=filemetas&amp;dlink=1</code>。
+    这也解释了为什么我用一个无效 token 打真实端点会返回 <code>errno=-6</code>：通路是通的，只差一次授权。
+  </p>
+
+  <h3 style="margin-top:30px">两家放在一起看</h3>
+  <table class="tbl">
+    <thead><tr><th style="width:22%">维度</th><th style="width:39%">夸克</th><th>百度</th></tr></thead>
+    <tbody>
+      <tr><td class="em">今天能不能跑</td><td><b>能</b>——本机已有授权，四步全部实测通过</td><td><b>接口通、待授权</b>——缺一个你自己创建的 AppKey 和一次授权</td></tr>
+      <tr><td class="em">授权成本</td><td>复用已装 CLI 凭证；正式发布需自己的应用</td><td>实名认证 + 创建「个人使用」应用（免审核），约 10 分钟</td></tr>
+      <tr><td class="em">目录范围</td><td>全盘可列（实测根目录 7 项）</td><td>默认 /apps/{app}；全盘需目录授权，且受 2026-06-03 新规约束</td></tr>
+      <tr><td class="em">播放方式</td><td>直链 + Cookie + Range，已实测 206</td><td>dlink + access_token + UA + Range，文档支持</td></tr>
+      <tr><td class="em">Token</td><td>access + refresh，可静默续期</td><td>access 30 天；refresh_token 一次性，用完即换</td></tr>
+      <tr><td class="em">速度</td><td>取决于夸克会员（本账号 88VIP）</td><td>取决于百度会员；非会员限速明显</td></tr>
+      <tr><td class="em">额外能力</td><td>搜索、缩略图、6 小时直链</td><td>搜索、视频列表、官方 MCP、自有转写</td></tr>
+      <tr><td class="em">适配工时</td><td>10–14 人日（含浏览 UI 与代理）</td><td>在夸克基础上 +5–7 人日（复用同一套 UI/代理）</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note warn" style="margin-top:16px">
+    <b>建议的顺序：</b>先把夸克做完，因为它是唯一能立刻验证、且不需要你注册任何东西的。百度作为第二个 provider 接入，
+    复用同一套「浏览 → 直链 → 代理 → 转写」骨架，只多一个 OAuth 配置页和一套字段映射。
+  </div>
+</section>
+
+<section id="baidu-options" class="wrap">
+  <h2>Baidu paths</h2>
+  <h3>四条能走通的路，成熟度和风险差很多</h3>
+  <p class="sub" style="margin-top:6px">
+    我把能查到的方案都按同一组问题过了一遍：<b>怎么鉴权、能不能列全盘、能不能拿到可播放的直链、成熟度如何</b>。
+    结论是「百度没有现成的 skill」，但有三类可复用的基础设施。
+  </p>
+
+  <table class="tbl" style="margin-top:16px">
+    <thead>
+      <tr>
+        <th style="width:22%">方案</th>
+        <th style="width:20%">鉴权</th>
+        <th>全盘 / 直链</th>
+        <th style="width:16%">成熟度</th>
+        <th style="width:16%">适合</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td class="em">官方开放平台 OAuth<br/><span class="sub">自建「个人使用」应用</span></td>
+        <td>AppKey + 用户授权 → access_token</td>
+        <td>全盘（受 2026-06-03 <code>/apps/{app}</code> 新规约束）<br/>官方 <code>dlink</code>，稳定</td>
+        <td>高 · 官方</td>
+        <td><b>产品化首选</b></td>
+      </tr>
+      <tr>
+        <td class="em">OpenList（本地部署）<br/><span class="sub">AGPL · 活跃维护</span></td>
+        <td>refresh_token；三种获取方式，其中「OpenList 在线 API」<b>不需要开发者权限</b></td>
+        <td>全盘；<code>POST /api/fs/get</code> 直接返回 <code>raw_url</code>，<code>/d/*</code> 支持代理与 302</td>
+        <td>高 · 多驱动</td>
+        <td><b>最快跑通 / 通用后端</b></td>
+      </tr>
+      <tr>
+        <td class="em">BaiduPCS-Go v4<br/><span class="sub">6.0k stars · 2026-09 更新</span></td>
+        <td>BDUSS + STOKEN Cookie</td>
+        <td>全盘；README 明确有「获取下载直链」，支持 Range</td>
+        <td>中高 · 社区</td>
+        <td>个人自用</td>
+      </tr>
+      <tr>
+        <td class="em">baiduwangpan-cli（<code>bdp</code>）<br/><span class="sub">9 stars · 2026-11 更新</span></td>
+        <td>BDUSS / STOKEN，或扫码登录</td>
+        <td>全盘；直链约 8 小时，4MB 分块 Range，<code>--json</code></td>
+        <td>低 · 很新</td>
+        <td>参考实现 / 个人试用</td>
+      </tr>
+      <tr>
+        <td class="em">百度官方 MCP<br/><span class="sub">github.com/baidu-netdisk/mcp</span></td>
+        <td>Access Token</td>
+        <td><b>无下载、无直链</b>：只有列表、元信息、上传、管理、搜索、分享</td>
+        <td>官方 · 但能力窄</td>
+        <td>Agent 文本场景</td>
+      </tr>
+      <tr>
+        <td class="em">WorkBuddy 连接器</td>
+        <td>同一套官方 MCP，Authorization 加密</td>
+        <td><b>无下载、无直链</b>（已实测，见上一节）</td>
+        <td>—</td>
+        <td>不可用于播放</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h3 style="margin-top:30px">三个选择，对应三种目标</h3>
+  <div class="grid-3" style="display:grid;grid-template-columns:repeat(3,1fr);gap:14px">
+    <div class="card">
+      <div class="lbl">要发布给别人用</div>
+      <h4>官方 OAuth 个人应用</h4>
+      <p class="sub">唯一合规、可随 App 分发的路。代价是你要实名 + 建一个应用（免审核、限 10 用户），并且要按新规把访问限制在 <code>/apps/{app}</code> 或申请目录授权。</p>
+    </div>
+    <div class="card">
+      <div class="lbl">要今天就看到视频能播</div>
+      <h4>接本地 OpenList</h4>
+      <p class="sub">SubCast 只写一个「OpenList 兼容源」：登录拿 JWT → <code>fs/list</code> 浏览 → <code>fs/get</code> 拿 <code>raw_url</code> → 本地代理播放。百度、阿里云盘、115、OneDrive 等驱动一次全有。</p>
+    </div>
+    <div class="card">
+      <div class="lbl">只给自己用、不想建应用</div>
+      <h4>BaiduPCS-Go / bdp</h4>
+      <p class="sub">Cookie 即账号凭证，能列全盘、能出直链。但它是非官方接口，百度改协议就失效；Cookie 泄露等于账号泄露，绝不能打包进 App。</p>
+    </div>
+  </div>
+
+  <div class="note warn" style="margin-top:18px">
+    <b>一条不能碰的捷径：</b>OpenList 的 <code>Crack video</code> 与 <code>Crack</code> 下载接口是逆向的非官方通道，
+    文档自己写明「不保证 100% 可用」，并会出现 <code>31119 / 31329</code>「hit black userlist」。
+    它适合个人折腾，<b>不能作为 SubCast 的产品基础</b>——否则今天能播、明天全挂，且可能牵连用户账号。
+  </div>
+
+  <div class="note" style="margin-top:12px">
+    <b>我的建议：</b>把「百度」拆成两层。第一层是<b>通用网盘源</b>（OpenList / WebDAV 兼容），先让整条链路在真实视频上跑通，
+    验证播放、字幕、转写都成立；第二层才是<b>官方 OAuth provider</b>，等确定要分发时再补。
+    这样你不用先等应用审核，也不会把产品绑在 Cookie 或非官方接口上。
+  </div>
+</section>
+
+<section id="shipped" class="wrap">
+  <h2>Shipped</h2>
+  <h3>夸克集成已经进代码，并且真的播过一帧</h3>
+  <p class="sub" style="margin-top:6px">
+    不是原型脚本了。核心层、Tauri 命令、前端页签都已经接上；用真实账号跑通了「列目录 → 取直链 →
+    带 Cookie 与 Range 的本地代理 → 206 取到视频字节」。下面是实际落地的东西。
+  </p>
+
+  <div class="grid-3" style="display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:14px">
+    <div class="card">
+      <div class="lbl">核心层</div>
+      <h4><code>crates/subcast-core/src/quark.rs</code></h4>
+      <p class="sub">签名请求、列目录、取播放地址、本地代理、导入成单集。凭证只读不写，不落日志。</p>
+    </div>
+    <div class="card">
+      <div class="lbl">数据</div>
+      <h4><code>episodes.cloud</code></h4>
+      <p class="sub">新增一列标记 <code>quark:&lt;fid&gt;</code>，不复制文件。旧库启动时自动迁移，已有数据不动。</p>
+    </div>
+    <div class="card">
+      <div class="lbl">界面</div>
+      <h4>添加节目 → 网盘</h4>
+      <p class="sub">面包屑浏览夸克目录，视频一键「加入学习库」，随后和普通单集一样播放、转写、做笔记。</p>
+    </div>
+  </div>
+
+  <table class="tbl" style="margin-top:18px">
+    <thead><tr><th style="width:34%">验证项</th><th>结果</th><th style="width:18%">证据</th></tr></thead>
+    <tbody>
+      <tr><td>凭证解析（Rust）</td><td>从 <code>quark.json</code> / 本机夸克 CLI 读到并签名成功</td><td>真实账号</td></tr>
+      <tr><td>列目录</td><td>根目录 <b>7 项</b>，与 Node 原型一致</td><td>真实账号</td></tr>
+      <tr><td>播放代理</td><td><b>HTTP 206</b>，Range 0–1023 取回 1024 字节，<code>file</code> 识别为 QuickTime</td><td>真实视频</td></tr>
+      <tr><td>导入单集</td><td>落在「单集」，<code>cloud</code> 标记正确，时长/封面写入</td><td>单元测试</td></tr>
+      <tr><td>旧库迁移</td><td>没有 <code>cloud</code> 列的库启动后自动补列，重复启动不报错</td><td>单元测试</td></tr>
+      <tr><td>整套检查</td><td><code>tsc</code> / <code>i18n --strict</code> / <code>npm run build</code> / <code>cargo test</code> 全过</td><td>147+1 测试</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note" style="margin-top:16px">
+    <b>怎么试：</b>打开 <code>src-tauri/target/debug/bundle/macos/SubCast.app</code>（本次构建、ad-hoc 签名），
+    进入「添加节目 → 网盘」。当前凭证复用本机已登录的夸克 CLI；换机器时把
+    <code>{"accessToken":"…","clientToken":"…","signKey":"…"}</code> 写进应用数据目录的 <code>quark.json</code> 即可。
+  </div>
+
+  <div class="note warn" style="margin-top:12px">
+    <b>这一版还差的：</b>① 还没有应用内 OAuth 登录页，凭证来自本机 CLI（正式分发要换成自己的应用授权）；
+    ② 转写时会把整个视频下载到临时目录再抽音轨，长视频会占带宽与磁盘，下一步可改成 ffmpeg 带 Header 直读；
+    ③ 目录一次最多 50 项，深目录还没有分页。
+  </div>
+</section>
+
+<section id="decisions" class="wrap">
+  <h2>Decisions</h2>
+  <h3>四件必须先定的事</h3>
+  <div class="grid-2">
+    <div class="card">
+      <div class="lbl">决策 1 · 授权身份</div>
+      <h4>个人版复用 CLI 凭证，正式版申请自己的应用</h4>
+      <p class="sub">官方 CLI 用的是 Agent 渠道共享的 <code>third_party_agent</code> 凭证 + 内置签名密钥。本机复用可以让功能今天就跑起来，但这是别人的客户端身份，<b>不适合随 App 分发</b>。要发布，必须在夸克开放平台注册自己的应用，拿 <code>client_id / sign_key</code>。</p>
+    </div>
+    <div class="card">
+      <div class="lbl">决策 2 · 内容映射</div>
+      <h4>一个文件夹 = 一个节目，fid 作为单集身份</h4>
+      <p class="sub"><code>Show.kind="quark"</code>，<code>feed_url</code> 留空（自动避开同步与刷新）；目录 fid 存 show blob。单集用 <code>guid="quark:&lt;fid&gt;"</code>，路径类字段留空，播放入口由 fid 现取直链。重扫不丢进度。</p>
+    </div>
+    <div class="card">
+      <div class="lbl">决策 3 · 播放与转写分离</div>
+      <h4>边播边转，转写走“先落盘”</h4>
+      <p class="sub">播放只读 Range，不占磁盘；转写需要完整音频，后台下载到 <code>audio-cache</code> 后走现有 ASR。两者互不阻塞，一个 1 GB 视频也能先看后转。</p>
+    </div>
+    <div class="card">
+      <div class="lbl">决策 4 · 过期与刷新</div>
+      <h4>直链 6 小时、token 可静默续期</h4>
+      <p class="sub">播放中断时用 <code>get_download_url</code> 换一条新链（播放器已有 failed→fallback 机制可挂接）；<code>refresh_token + device_id</code> 可在不打扰用户的情况下换新 access token。</p>
+    </div>
+  </div>
+</section>
+
+<section id="plan" class="wrap">
+  <h2>Plan</h2>
+  <h3>落地清单（在现有 0.3.19 上增量）</h3>
+  <div class="plan">
+    <div class="task">
+      <div class="top"><b>① 授权与凭证</b><span class="days">2–3 天</span></div>
+      <p>Keychain 存 refresh/access token；启动时静默刷新；401/10001 自动重试一次；提供“重新授权 / 退出网盘”。</p>
+      <div class="files"><code>src-tauri/src/quark.rs</code><code>crates/subcast-core/src/quarkdrive.rs</code><code>src/lib/api.ts</code></div>
+    </div>
+    <div class="task">
+      <div class="top"><b>② 目录浏览与导入</b><span class="days">3–4 天</span></div>
+      <p>「添加订阅 → 夸克网盘」：面包屑浏览文件夹、多选视频、导入为节目；列表接口分页 + 加载更多；失败可重试。</p>
+      <div class="files"><code>src/components/QuarkBrowser.tsx</code><code>ImportPanel.tsx</code><code>src/locales/*.ts</code></div>
+    </div>
+    <div class="task">
+      <div class="top"><b>③ 带鉴权的本地代理</b><span class="days">2–3 天</span></div>
+      <p>hlsproxy 增加 <code>/q/&lt;id&gt;</code>：内存映射到直链 + Cookie，透传 Range / HEAD，206 与 <code>content-range</code> 已按现有 <code>/a</code> 逻辑复用。</p>
+      <div class="files"><code>crates/subcast-core/src/hlsproxy.rs</code><code>src/components/Players.tsx</code></div>
+    </div>
+    <div class="task">
+      <div class="top"><b>④ 转写落盘</b><span class="days">1–2 天</span></div>
+      <p>转写前把网盘文件下载到 <code>audio-cache</code>，进度复用现有 download 事件；中断可续；完成后清理策略沿用缓存上限。</p>
+      <div class="files"><code>crates/subcast-core/src/ops.rs</code><code>offline.rs</code></div>
+    </div>
+    <div class="task">
+      <div class="top"><b>⑤ 播放器适配</b><span class="days">1–2 天</span></div>
+      <p>网盘单集走 <code>NativeVideo</code>；隐藏“在 YouTube 打开 / 下载”，换成“在夸克打开”；直链过期自动换链并续播到原时间点。</p>
+      <div class="files"><code>src/components/Players.tsx</code><code>src/components/EpisodeView.tsx</code></div>
+    </div>
+    <div class="task">
+      <div class="top"><b>⑥ 回归与打包</b><span class="days">1 天</span></div>
+      <p>按 <code>docs/RELEASING.md</code> 走 app release；跑 tsc / i18n --strict / build / cargo test；验证 3 种文件（mp4-hevc / mp4-h264 / mkv）。</p>
+      <div class="files"><code>docs/RELEASING.md</code><code>scripts/release.sh</code></div>
+    </div>
+  </div>
+  <div class="note" style="margin-top:14px">
+    <b>合计 10–14 人日</b>（夸克），比上一版报告的 12–20 天下调，因为四个高风险点（授权、列目录、Range、解码）今天都已实证。
+    百度在完成授权申请后，追加 <b>5–7 人日</b>，主要是 OAuth 配置页与字段映射，浏览和代理直接复用。
+    建议切成两个 PR：<b>PR1</b> 授权 + 目录 + 导入 + 代理播放（可独立用）；<b>PR2</b> 转写落盘 + 播放器细节 + 打包。
+  </div>
+</section>
+
+<section id="risk" class="wrap">
+  <h2>Risks</h2>
+  <h3>还需要盯住的五件事</h3>
+  <table class="tbl">
+    <thead><tr><th style="width:24%">风险</th><th>影响</th><th style="width:32%">应对</th></tr></thead>
+    <tbody>
+      <tr><td>共享凭证不可分发</td><td><code>third_party_agent</code> 是 Agent 渠道身份，随 App 分发不合适，也可能被回收。</td><td>个人版先用 CLI 凭证；对外发布前注册自己的开放平台应用。</td></tr>
+      <tr><td>直链 6 小时过期</td><td>长视频看到一半 403；暂停后继续也可能失效。</td><td>播放器 <code>failed</code> 回调里重新取链；记录当前时间点续播。</td></tr>
+      <tr><td>目录分页未确认</td><td>大文件夹只能看到前 50 个。</td><td>先做“加载更多”，拿真实大目录验证；必要时用搜索接口兜底。</td></tr>
+      <tr><td>限速与并发</td><td>转写要整段下载，可能跑满带宽；多任务并发更明显。</td><td>队列串行 + 并发上限 1–2；下载前提示预计大小。</td></tr>
+      <tr><td>仅限自有文件</td><td>只应播放用户自己网盘里的内容，不处理分享链接转存。</td><td>接口层面只走 <code>file/list</code> 与自有 <code>fid</code>，不接 <code>share/</code> 系列。</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="wrap">
+  <h2>Acceptance</h2>
+  <h3>做完怎么算真的成了</h3>
+  <div class="checks">
+    <div><span class="box"></span><span>授权后能浏览网盘目录，面包屑可回上级</span></div>
+    <div><span class="box"></span><span>选中 3 个视频导入后，侧栏出现「夸克网盘」节目</span></div>
+    <div><span class="box"></span><span>点开即播，拖动进度条无黑屏、无 412</span></div>
+    <div><span class="box"></span><span>播到 6 小时边界（或手动换链）后仍能继续</span></div>
+    <div><span class="box"></span><span>转写完成，时间轴与口型对齐</span></div>
+    <div><span class="box"></span><span>双语字幕、跟读、生词、AI 问答全部可用</span></div>
+    <div><span class="box"></span><span>退出重进后 token 自动续期，不需重新授权</span></div>
+    <div><span class="box"></span><span>断网/限速时给出明确错误，不静默转圈</span></div>
+  </div>
+</section>
+
+<section id="next" class="wrap">
+  <div class="ask">
+    <h3>已经可以动手了</h3>
+    <p>原型在 <code>docs/research/quark-spike.mjs</code>：<code>--list</code> 列目录，<code>--serve &lt;fid&gt;</code> 起本地代理并打印可播放地址。上面的 206 / md5 / ffprobe 都是用它跑出来的。
+    百度侧同样有了一支 <code>docs/research/baidu-spike.mjs</code>：<code>--check</code> 验 token、<code>--list</code> 列目录、<code>--serve &lt;fs_id&gt;</code> 起代理。
+    我用无效 token 打真实端点已返回 <code>errno=-6</code>，说明通路正常；剩下的只差一次授权。</p>
+    <div class="row">
+      <span>下一步：开 <code>feat/cloud-drive</code> 分支 → PR1（CloudProvider 抽象 + 夸克授权/浏览/代理播放）→ 你在真机点一遍 → PR2 接百度 → PR3 接转写。</span>
+    </div>
+  </div>
+</section>
+
+<footer class="wrap">
+  <p>实测环境：macOS，账号已授权（88VIP），接口 <code>open-api-drive.quark.cn</code>；样本视频 HEVC 1920×1080 / AAC，6 小时直链。
+  文中不含任何 token、fid 或个人信息。</p>
+</footer>
+
+</body>
+</html>

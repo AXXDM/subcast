@@ -3,7 +3,10 @@
     "externalBin": ["binaries/subcast-cli"],
     "resources": { "windows/vcrt/": "vcrt/" },
     "windows": {
-      "webviewInstallMode": { "type": "embedBootstrapper" }
+      "webviewInstallMode": { "type": "embedBootstrapper" },
+      "nsis": {
+        "installerHooks": "windows/installer-hooks.nsh"
+      }
     }
   }
 }

@@ -4,7 +4,12 @@
 import { create } from "zustand";
 
 const KEY = "subcast-volume";
-interface Volume { level: number; muted: boolean }
+interface Volume {
+  level: number;
+  muted: boolean;
+  /** AI 配音 is speaking for the episode: the episode's own player goes silent (not saved). */
+  ducked?: boolean;
+}
 
 function load(): Volume {
   try {
@@ -17,8 +22,13 @@ function load(): Volume {
 export const useVolume = create<Volume>(() => load());
 useVolume.subscribe((s) => { try { localStorage.setItem(KEY, JSON.stringify({ level: s.level, muted: s.muted })); } catch { /* ignore */ } });
 
-/** The gain a player should use, 0–1. */
-export const gainOf = (s: Volume = useVolume.getState()) => (s.muted ? 0 : s.level ** 3);
+/** The gain the user set, 0–1 (what the AI 配音 voice plays at). */
+export const userGainOf = (s: Volume = useVolume.getState()) => (s.muted ? 0 : s.level ** 3);
+/** The gain the episode's player should use, 0–1. */
+export const gainOf = (s: Volume = useVolume.getState()) => (s.ducked ? 0 : userGainOf(s));
+
+/** Silences the episode's player while AI 配音 speaks for it. */
+export const setDucked = (ducked: boolean) => { if (!!useVolume.getState().ducked !== ducked) useVolume.setState({ ducked }); };
 
 /** Sets the slider position; dragging to zero is muting, dragging up from it unmutes. */
 export function setLevel(level: number) {

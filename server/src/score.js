@@ -15,6 +15,7 @@ export const REPORT_WEIGHTS = {
 };
 
 const ENGINE_WEIGHTS = { llm: 1.0, google: 0.75 };
+export const TIER_WEIGHTS = { refined: 1.15, fast: 1.0, google: 0.75 };
 
 export function qualityWeight(source, model) {
   const m = String(model || '').toLowerCase();
@@ -27,6 +28,10 @@ export function qualityWeight(source, model) {
       return /bigmodel|doubao/.test(m) ? 0.92 : 0.9;
     case 'qwen3':
       return 0.9;
+    case 'polished':
+      // YouTube's own recognition with punctuation and sentence breaks restored by an LLM: readable and well
+      // timed, but the words are YouTube's, so a full local or cloud transcription still ranks above it.
+      return 0.85;
     case 'whisper':
       if (/large|turbo/.test(m)) return /distil/.test(m) ? 0.85 : 0.9;
       if (/medium/.test(m)) return 0.8;
@@ -40,6 +45,10 @@ export function qualityWeight(source, model) {
 
 export function engineWeight(engine) {
   return ENGINE_WEIGHTS[engine] ?? 0.75;
+}
+
+export function tierWeight(tier, engine) {
+  return TIER_WEIGHTS[tier] ?? engineWeight(engine);
 }
 
 export function coverageFactor(c) {
@@ -60,13 +69,13 @@ export function median(values) {
 }
 
 /**
- * v: { quality, maxEnd, trRatio, trEngine, votes, reportWeight }
+ * v: { quality, maxEnd, trRatio, trEngine, trTier, votes, reportWeight }
  * refDuration: median of the durations declared by the episode's uploads, so one client
  * declaring a short duration cannot make its partial transcript look complete.
  */
 export function scoreOf(v, refDuration) {
   const coverage = refDuration > 0 ? Math.min(1, v.maxEnd / refDuration) : 1;
-  const translation = (v.trRatio || 0) * (v.trRatio ? engineWeight(v.trEngine) : 0);
+  const translation = (v.trRatio || 0) * (v.trRatio ? tierWeight(v.trTier, v.trEngine) : 0);
   const content = (0.7 * v.quality + 0.3 * translation) * coverageFactor(coverage);
   let score = CONTENT_WEIGHT * content + voteBonus(v.votes || 0) - (v.reportWeight || 0);
   // Below 80% coverage the score is capped under the lowest possible complete score (0.277),

@@ -5,6 +5,10 @@ import { ensureFont, familyOf, type CoverFontId } from "./webfonts";
 
 export type CoverTemplateId = "impact" | "marker" | "split" | "bold" | "quote" | "magazine" | "cinema" | "minimal";
 export type CoverAspect = "9:16" | "16:9" | "3:4" | "1:1";
+export type CoverSlotId = "kicker" | "title" | "sub" | "footer";
+export type CoverOffsets = Partial<Record<CoverSlotId, { x: number; y: number }>>;
+export interface CoverBox { x: number; y: number; w: number; h: number }
+export type CoverBoxes = Partial<Record<CoverSlotId, CoverBox>>;
 
 export interface CoverConfig {
   template: CoverTemplateId;
@@ -27,6 +31,8 @@ export interface CoverConfig {
   titleScale?: number;
   /** Extra space between characters, as a share of the type size (-0.05–0.2). */
   tracking?: number;
+  /** Interactive drag offsets normalized to canvas dimensions (-0.45..0.45). */
+  offsets?: CoverOffsets;
 }
 
 /** Dark ink on a light highlight, white on a dark one. */
@@ -37,7 +43,7 @@ const inkOn = (hex: string) => {
 };
 
 const SANS = '-apple-system, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif';
-const SERIF = '"Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", Georgia, serif';
+const SERIF = '"Noto Serif SC", "Source Han Serif SC", "LXGW WenKai", Georgia, serif';
 const NO_START = /^[，。、：；！？）」』》”’,.;:!?)\]…—]/;
 
 export function coverDimensions(aspect: CoverAspect): { width: number; height: number } {
@@ -52,9 +58,9 @@ interface RichToken {
   hi: boolean;
 }
 
-/** Parses `未来三年，【会提问的人】将淘汰写代码的人` into wrapping-ready highlighted tokens. */
+/** Parses `未来三年，【会提问的人】将淘汰写代码的人` into wrapping-ready highlighted tokens (preserves horizontal spacing only; newlines split upstream). */
 export function parseHighlightTokens(input: string): RichToken[] {
-  const clean = input.replace(/\s+/g, " ").trim();
+  const clean = input.replace(/[ \t]+/g, " ").trim();
   if (!clean) return [];
   const tokens: RichToken[] = [];
   const re = /【([^】]+)】/g;
@@ -118,6 +124,17 @@ function wrapRichLines(
 }
 
 function wrapPlain(g: CanvasRenderingContext2D, text: string, maxW: number, maxLines: number): string[] {
+  const manual = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (manual.length > 1) {
+    const cap = Math.min(4, Math.max(maxLines, manual.length));
+    const out: string[] = [];
+    for (const ln of manual) {
+      if (out.length >= cap) break;
+      const wrapped = wrapRichLines(g, ln.replace(/[【】]/g, ""), maxW, cap - out.length).map((r) => r.map((t) => t.text).join(""));
+      out.push(...wrapped);
+    }
+    return out.slice(0, cap);
+  }
   return wrapRichLines(g, text.replace(/[【】]/g, ""), maxW, maxLines).map((ln) => ln.map((t) => t.text).join(""));
 }
 
@@ -296,11 +313,38 @@ function drawHeavyLine(
 
 /** The biggest size (from `max` down) at which `text` fits in `lines` lines of `maxW`. */
 function fitTitle(g: CanvasRenderingContext2D, text: string, font: (s: number) => string, maxW: number, lines: number, max: number, min: number): { size: number; rows: RichToken[][] } {
+  const manualLines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (manualLines.length > 1) {
+    const maxRows = Math.min(6, Math.max(lines, manualLines.length));
+    const wrapManual = (size: number, capPerLine: number) => {
+      g.font = font(size);
+      const out: RichToken[][] = [];
+      let extraWrap = false;
+      for (const ln of manualLines) {
+        const part = wrapRichLines(g, ln, maxW, capPerLine);
+        if (part.length > 1) extraWrap = true;
+        out.push(...part);
+      }
+      return { rows: out, extraWrap };
+    };
+    for (let size = max; size >= Math.max(min, Math.round(max * 0.68)); size -= 2) {
+      const { rows, extraWrap } = wrapManual(size, maxRows);
+      if (!extraWrap && rows.length <= maxRows) return { size, rows };
+    }
+    for (let size = max; size >= min; size -= 2) {
+      const { rows } = wrapManual(size, maxRows);
+      if (rows.length <= maxRows) return { size, rows };
+    }
+    const { rows } = wrapManual(min, maxRows);
+    return { size: min, rows: rows.slice(0, maxRows) };
+  }
+
   // Phrases (split after punctuation outside 【】) each start a line when that still fits: titles read in
   // sense groups instead of breaking wherever the width runs out.
+  const single = manualLines[0] ?? text.trim();
   const phrases: string[] = [];
   let cur = "", depth = 0;
-  for (const ch of text) {
+  for (const ch of single) {
     cur += ch;
     if (ch === "【") depth++;
     if (ch === "】") depth = Math.max(0, depth - 1);
@@ -316,30 +360,71 @@ function fitTitle(g: CanvasRenderingContext2D, text: string, font: (s: number) =
   }
   for (let size = max; size >= min; size -= 2) {
     g.font = font(size);
-    const rows = wrapRichLines(g, text, maxW, lines + 1);
+    const rows = wrapRichLines(g, single, maxW, lines + 1);
     if (ok(rows)) return { size, rows };
   }
   g.font = font(min);
-  return { size: min, rows: wrapRichLines(g, text, maxW, lines) };
+  return { size: min, rows: wrapRichLines(g, single, maxW, lines) };
 }
 
 function pill(g: CanvasRenderingContext2D, text: string, x: number, y: number, size: number, bg: string, ink: string, align: "left" | "right" = "left", family = SANS) {
   g.font = `600 ${size}px ${family}`;
-  const w = g.measureText(text).width + size * 1.2;
-  const h = size * 1.9;
+  const padH = size * 0.65;
+  const w = g.measureText(text).width + padH * 2;
+  const h = size * 1.92;
   const px = align === "right" ? x - w : x;
+  g.save();
   g.fillStyle = bg;
   roundRect(g, px, y, w, h, h / 2);
   g.fill();
+  g.strokeStyle = ink === "#ffffff" || ink === "#fff" ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.08)";
+  g.lineWidth = Math.max(1, size * 0.04);
+  g.stroke();
+  g.textBaseline = "middle";
   g.fillStyle = ink;
-  g.fillText(text, px + size * 0.6, y + h * 0.66);
-  return w;
+  g.fillText(text, px + padH, y + h * 0.52);
+  g.restore();
+  return { x: px, y, w, h };
 }
 
-function shade(g: CanvasRenderingContext2D, W: number, y0: number, y1: number, from: string, to: string) {
+let cachedGrainCanvas: HTMLCanvasElement | null = null;
+function applySubtleGrain(g: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, alpha = 0.032) {
+  if (!cachedGrainCanvas) {
+    const gc = document.createElement("canvas");
+    gc.width = 128; gc.height = 128;
+    const gg = gc.getContext("2d");
+    if (gg) {
+      const imgData = gg.createImageData(128, 128);
+      const d = imgData.data;
+      let seed = 1337;
+      for (let i = 0; i < d.length; i += 4) {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        const v = (seed >>> 24) & 255;
+        d[i] = v; d[i + 1] = v; d[i + 2] = v; d[i + 3] = 255;
+      }
+      gg.putImageData(imgData, 0, 0);
+      cachedGrainCanvas = gc;
+    }
+  }
+  if (!cachedGrainCanvas) return;
+  const pat = g.createPattern(cachedGrainCanvas, "repeat");
+  if (!pat) return;
+  g.save();
+  g.globalAlpha = alpha;
+  g.fillStyle = pat;
+  g.fillRect(x, y, w, h);
+  g.restore();
+}
+
+/** 5-stop eased vertical scrim to avoid harsh gradient banding on photos. */
+function easeShade(g: CanvasRenderingContext2D, W: number, y0: number, y1: number, rgb: string, a0: number, a1: number) {
   const gr = g.createLinearGradient(0, y0, 0, y1);
-  gr.addColorStop(0, from);
-  gr.addColorStop(1, to);
+  for (let i = 0; i <= 4; i++) {
+    const t = i / 4;
+    const e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+    const a = a0 + (a1 - a0) * e;
+    gr.addColorStop(t, `rgba(${rgb},${a.toFixed(3)})`);
+  }
   g.fillStyle = gr;
   g.fillRect(0, y0, W, y1 - y0);
 }
@@ -387,8 +472,8 @@ export function subjectCenterX(img: HTMLImageElement, cropBottom = 0): number {
   return res;
 }
 
-/** Renders a share-ready cover for the style and aspect. */
-export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvasElement> {
+/** Renders a share-ready cover for the style and aspect, returning normalized slot hitboxes for interactive dragging. */
+export async function renderCoverWithLayout(config: CoverConfig): Promise<{ canvas: HTMLCanvasElement; boxes: CoverBoxes }> {
   const { width: W, height: H } = coverDimensions(config.aspect);
   const c = document.createElement("canvas");
   c.width = W;
@@ -419,89 +504,170 @@ export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvas
     if (face && faceReady) return familyOf(face, fallback);
     return fallback;
   };
-  // Tracking for every line of the cover (canvas letter-spacing), in pixels of the title scale.
   if (config.tracking) (g as CanvasRenderingContext2D & { letterSpacing?: string }).letterSpacing = `${Math.round(config.tracking * 64 * u)}px`;
   const ts = Math.min(1.25, Math.max(0.8, config.titleScale ?? 1));
-  // A wide canvas is measured by its short side: titles there get more room to stay prominent.
-  const fit = (text: string, font: (s: number) => string, width: number, lines: number, max: number, min: number) => fitTitle(g, text, font, width, lines, Math.round(max * ts * (land ? 1.3 : 1)), Math.round(min * ts * (land ? 1.2 : 1)));
-  const photo = (x: number, y: number, w: number, h: number, focus = 0.4) => { if (img) drawCoverImage(g, img, x, y, w, h, focus, config.cropBottom ?? 0, subjectX); else { g.save(); g.translate(x, y); drawFallbackBackdrop(g, w, h); g.restore(); } };
+  const fit = (text: string, font: (s: number) => string, width: number, lines: number, max: number, min: number) =>
+    fitTitle(g, text, font, width, lines, Math.round(max * ts * (land ? 1.3 : 1)), Math.round(min * ts * (land ? 1.2 : 1)));
+  const photo = (x: number, y: number, w: number, h: number, focus = 0.4) => {
+    if (img) drawCoverImage(g, img, x, y, w, h, focus, config.cropBottom ?? 0, subjectX);
+    else { g.save(); g.translate(x, y); drawFallbackBackdrop(g, w, h); g.restore(); }
+  };
+
+  const boxes: CoverBoxes = {};
+  const clampN = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+  const off = (slot: CoverSlotId) => {
+    const o = config.offsets?.[slot];
+    return {
+      dx: clampN(o?.x ?? 0, -0.45, 0.45) * W,
+      dy: clampN(o?.y ?? 0, -0.45, 0.45) * H,
+    };
+  };
+  const recordBox = (slot: CoverSlotId, x: number, y: number, w: number, h: number) => {
+    const pad = 8 * u;
+    const bx = clampN(x - pad, 0, W - 24 * u);
+    const by = clampN(y - pad, 0, H - 24 * u);
+    const bw = clampN(w + pad * 2, 48 * u, W - bx);
+    const bh = clampN(h + pad * 2, 32 * u, H - by);
+    boxes[slot] = { x: bx / W, y: by / H, w: bw / W, h: bh / H };
+  };
+
   const footer = (color: string, y: number, align: "center" | "left" = "center") => {
     const text = [brand, !brand ? config.showName : ""].filter(Boolean).join(" · ");
     if (!text) return;
-    // Seen at feed size (about an eighth): small print needs size and weight, and a shadow on photos.
-    g.font = `600 ${Math.round(28 * u)}px ${TF(SANS)}`;
+    const fSize = Math.round(28 * u);
+    const fo = off("footer");
+    g.font = `600 ${fSize}px ${TF(SANS)}`;
     g.fillStyle = color;
     g.save();
     if (color.startsWith("rgba(255")) { g.shadowColor = "rgba(0,0,0,0.6)"; g.shadowBlur = 8 * u; }
     const w = g.measureText(text).width;
-    g.fillText(text, align === "center" ? (W - w) / 2 : padX, y);
+    const fx = (align === "center" ? (W - w) / 2 : padX) + fo.dx;
+    const fy = y + fo.dy;
+    g.fillText(text, fx, fy);
     g.restore();
+    recordBox("footer", fx, fy - fSize, w, fSize * 1.3);
   };
   const subLines = (font: string, width: number) => { g.font = font; return sub ? wrapPlain(g, sub, width, 2) : []; };
 
+  const ko = off("kicker");
+  const to = off("title");
+  const so = off("sub");
+
   switch (config.template) {
     case "split": {
-      // Picture on top, a solid colour block with a huge left-aligned title below (knowledge-account style).
       const ph = Math.round(H * (land ? 1 : tall ? 0.5 : 0.52));
       const bx = land ? Math.round(W * 0.5) : 0;
       if (land) photo(0, 0, bx, H, 0.4); else photo(0, 0, W, ph, 0.38);
-      g.fillStyle = "#121214";
-      if (land) g.fillRect(bx, 0, W - bx, H); else g.fillRect(0, ph, W, H - ph);
+      g.fillStyle = "#111114";
+      if (land) {
+        g.fillRect(bx, 0, W - bx, H);
+        const gr = g.createLinearGradient(bx - 72 * u, 0, bx, 0);
+        gr.addColorStop(0, "rgba(17,17,20,0)");
+        gr.addColorStop(1, "#111114");
+        g.fillStyle = gr;
+        g.fillRect(bx - 72 * u, 0, 72 * u, H);
+        applySubtleGrain(g, bx, 0, W - bx, H, 0.025);
+      } else {
+        g.fillRect(0, ph, W, H - ph);
+        easeShade(g, W, ph - 88 * u, ph, "17,17,20", 0, 1);
+        applySubtleGrain(g, 0, ph, W, H - ph, 0.025);
+      }
       const left = (land ? bx : 0) + padX;
       const width = (land ? W - bx : W) - padX * 2;
-      const { size, rows } = fit(title, (s) => `700 ${s}px ${TF(SANS)}`, width, land ? 3 : 4, Math.round((tall ? 112 : 96) * u), Math.round(56 * u));
+      const { size, rows } = fit(title, (s) => `700 ${s}px ${TF(SANS)}`, width, land ? 3 : 4, Math.round((tall ? 112 : 96) * u), Math.round(52 * u));
       const slPre = subLines(`600 ${Math.round(40 * u)}px ${TF(SANS)}`, width);
-      // The words sit in the middle of their block.
-      const blockH = (kicker ? Math.round(84 * u) : 0) + rows.length * Math.round(size * 1.22) + (slPre.length ? Math.round(28 * u) + slPre.length * Math.round(56 * u) : 0);
+      const lh = Math.round(size * 1.24);
+      const blockH = (kicker ? Math.round(86 * u) : 0) + rows.length * lh + (slPre.length ? Math.round(28 * u) + slPre.length * Math.round(56 * u) : 0);
       const areaTop = land ? 0 : ph, areaH = (land ? H : H - ph) - Math.round(90 * u);
       let y = areaTop + Math.max(Math.round(50 * u), Math.round((areaH - blockH) / 2));
-      if (kicker) { pill(g, kicker, left, y, Math.round(28 * u), HOT("#ffd23f"), inkOn(HOT("#ffd23f"))); y += Math.round(84 * u); }
+      if (kicker) {
+        const pb = pill(g, kicker, left + ko.dx, y + ko.dy, Math.round(28 * u), HOT("#ffd23f"), inkOn(HOT("#ffd23f")));
+        recordBox("kicker", pb.x, pb.y, pb.w, pb.h);
+        y += Math.round(86 * u);
+      }
       g.font = `700 ${size}px ${TF(SANS)}`;
-      rows.forEach((r) => { y += Math.round(size * 1.22); drawHeavyLine(g, r, left, y, size, "#ffffff", HOT("#ffd23f")); });
+      const tTop = y + to.dy;
+      let tMaxW = 0;
+      rows.forEach((r) => {
+        y += lh;
+        tMaxW = Math.max(tMaxW, measureRichLine(g, r, size, false));
+        drawHeavyLine(g, r, left + to.dx, y + to.dy, size, "#ffffff", HOT("#ffd23f"));
+      });
+      if (rows.length) recordBox("title", left + to.dx, tTop + lh - size, tMaxW, rows.length * lh);
       const sl = subLines(`600 ${Math.round(40 * u)}px ${TF(SANS)}`, width);
-      y += Math.round(28 * u);
-      g.fillStyle = "rgba(255,255,255,0.86)";
-      sl.forEach((l) => { y += Math.round(56 * u); g.fillText(l, left, y); });
+      if (sl.length) {
+        y += Math.round(28 * u);
+        const sTop = y + so.dy;
+        let sMaxW = 0;
+        g.fillStyle = "rgba(255,255,255,0.86)";
+        sl.forEach((l) => {
+          y += Math.round(56 * u);
+          sMaxW = Math.max(sMaxW, g.measureText(l).width);
+          g.fillText(l, left + so.dx, y + so.dy);
+        });
+        recordBox("sub", left + so.dx, sTop + 16 * u, sMaxW, sl.length * Math.round(56 * u));
+      }
       if (dur) pill(g, dur, W - padX, Math.round(40 * u), Math.round(26 * u), "rgba(0,0,0,0.62)", "#fff", "right");
       footer("rgba(255,255,255,0.62)", H - Math.round(48 * u), land ? "left" : "center");
-      return c;
+      return { canvas: c, boxes };
     }
     case "bold": {
-      // 大字报: full picture, huge white words with a thick black outline across the middle, keyword in yellow.
       photo(0, 0, W, H, 0.38);
-      shade(g, W, 0, H, "rgba(0,0,0,0.12)", "rgba(0,0,0,0.32)");
-      const { size, rows } = fit(title, (s) => `700 ${s}px ${TF(SANS)}`, maxW, titleLines, Math.round((land ? 120 : 118) * u), Math.round(64 * u));
+      easeShade(g, W, 0, H * 0.25, "0,0,0", 0.36, 0);
+      easeShade(g, W, H * 0.28, H, "0,0,0", 0.04, 0.56);
+      const { size, rows } = fit(title, (s) => `700 ${s}px ${TF(SANS)}`, maxW, titleLines, Math.round((land ? 120 : 118) * u), Math.round(56 * u));
       g.font = `700 ${size}px ${TF(SANS)}`;
       const lh = Math.round(size * 1.18);
-      // Lower half: the face stays visible above the words.
       let y = Math.round(H * (land ? 0.52 : tall ? 0.64 : 0.6) - (rows.length * lh) / 2);
-      rows.forEach((r) => { y += lh; const w = measureRichLine(g, r, size, false); drawHeavyLine(g, r, (W - w) / 2, y, size, "#ffffff", HOT("#ffe14d"), { outline: "#111", outlineW: size * 0.2 }); });
+      const tStartY = y;
+      let tMinX = W, tMaxX = 0;
+      rows.forEach((r) => {
+        y += lh;
+        const w = measureRichLine(g, r, size, false);
+        const rx = (W - w) / 2 + to.dx;
+        tMinX = Math.min(tMinX, rx);
+        tMaxX = Math.max(tMaxX, rx + w);
+        drawHeavyLine(g, r, rx, y + to.dy, size, "#ffffff", HOT("#ffe14d"), { outline: "#111", outlineW: size * 0.14 });
+      });
+      if (rows.length) recordBox("title", tMinX, tStartY + lh - size + to.dy, tMaxX - tMinX, rows.length * lh);
       const sl = subLines(`600 ${Math.round(44 * u)}px ${TF(SANS)}`, maxW);
       if (sl.length) {
         y += Math.round(30 * u);
+        const sTop = y + so.dy;
+        let sMinX = W, sMaxX = 0;
         sl.forEach((l) => {
           g.font = `600 ${Math.round(44 * u)}px ${TF(SANS)}`;
-          const w = g.measureText(l).width + 40 * u;
+          const w = g.measureText(l).width + 44 * u;
           y += Math.round(72 * u);
-          g.fillStyle = "rgba(0,0,0,0.8)";
-          roundRect(g, (W - w) / 2, y - 52 * u, w, 68 * u, 10 * u);
+          const bx = (W - w) / 2 + so.dx;
+          sMinX = Math.min(sMinX, bx);
+          sMaxX = Math.max(sMaxX, bx + w);
+          g.fillStyle = "rgba(12,12,15,0.82)";
+          roundRect(g, bx, y + so.dy - 52 * u, w, 68 * u, 12 * u);
           g.fill();
           g.fillStyle = "#fff";
-          g.fillText(l, (W - w) / 2 + 20 * u, y);
+          g.fillText(l, bx + 22 * u, y + so.dy);
         });
+        recordBox("sub", sMinX, sTop + 20 * u, sMaxX - sMinX, sl.length * Math.round(72 * u));
       }
-      if (kicker) pill(g, kicker, padX, Math.round(56 * u), Math.round(28 * u), "rgba(0,0,0,0.66)", HOT("#ffe14d"));
-      footer("rgba(255,255,255,0.8)", H - Math.round(60 * u));
-      return c;
+      if (kicker) {
+        const pb = pill(g, kicker, padX + ko.dx, Math.round(56 * u) + ko.dy, Math.round(28 * u), "rgba(12,12,15,0.7)", HOT("#ffe14d"));
+        recordBox("kicker", pb.x, pb.y, pb.w, pb.h);
+      }
+      footer("rgba(255,255,255,0.82)", H - Math.round(60 * u));
+      return { canvas: c, boxes };
     }
     case "quote": {
-      // 金句卡: paper card, the speaker's round portrait, a big quote mark and the line in serif, centred.
-      g.fillStyle = "#f4efe6";
+      const bg = g.createRadialGradient(W * 0.3, H * 0.25, 0, W * 0.5, H * 0.5, Math.max(W, H) * 0.85);
+      bg.addColorStop(0, "#f7f2e9");
+      bg.addColorStop(1, "#ede4d5");
+      g.fillStyle = bg;
       g.fillRect(0, 0, W, H);
+      applySubtleGrain(g, 0, 0, W, H, 0.032);
       const r = Math.round((land ? 170 : tall ? 120 : 96) * u);
       const left = padX;
       const width = land ? W - padX * 3 - r * 2 : maxW;
-      const { size, rows } = fit(title, (s) => `700 ${s}px ${TF(SERIF)}`, width, titleLines, Math.round((tall ? 96 : 80) * u), Math.round(48 * u));
+      const { size, rows } = fit(title, (s) => `700 ${s}px ${TF(SERIF)}`, width, titleLines, Math.round((tall ? 96 : 80) * u), Math.round(46 * u));
       const lh = Math.round(size * 1.38);
       const sl = subLines(`500 ${Math.round(38 * u)}px ${TF(SANS)}`, width);
       const markH = Math.round(110 * u);
@@ -512,128 +678,287 @@ export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvas
       if (img) {
         g.save();
         g.beginPath();
+        g.arc(cx, cy, r + 6 * u, 0, Math.PI * 2);
+        g.strokeStyle = "rgba(24,24,27,0.12)";
+        g.lineWidth = Math.max(1.5, 2 * u);
+        g.stroke();
+        g.beginPath();
         g.arc(cx, cy, r, 0, Math.PI * 2);
         g.clip();
         drawCoverImage(g, img, cx - r, cy - r, r * 2, r * 2, 0.25, config.cropBottom ?? 0, subjectX);
         g.restore();
       }
       if (!land) y += r * 2 + Math.round(60 * u);
+      g.save();
       g.font = `700 ${Math.round(160 * u)}px ${TF(SERIF)}`;
       g.fillStyle = HOT("#d9480f");
-      g.fillText("“", left - 8 * u, y + Math.round(120 * u));
+      g.globalAlpha = 0.24;
+      g.fillText("“", left - 8 * u + to.dx, y + Math.round(120 * u) + to.dy);
+      g.restore();
       y += markH;
       g.font = `700 ${size}px ${TF(SERIF)}`;
-      rows.forEach((row) => { y += lh; drawRichLine(g, row, left, y - lh * 0.2, size, "#18181b", HOT("#d9480f")); });
-      y += Math.round(30 * u);
-      g.font = `500 ${Math.round(38 * u)}px ${TF(SANS)}`;
-      g.fillStyle = "#44403c";
-      sl.forEach((l) => { y += Math.round(54 * u); g.fillText(l, left, y); });
+      const tTop = y + to.dy;
+      let tMaxW = 0;
+      rows.forEach((row) => {
+        y += lh;
+        tMaxW = Math.max(tMaxW, measureRichLine(g, row, size, false));
+        drawRichLine(g, row, left + to.dx, y - lh * 0.2 + to.dy, size, "#18181b", HOT("#d9480f"));
+      });
+      if (rows.length) recordBox("title", left + to.dx, tTop - size * 0.15, tMaxW, rows.length * lh);
+      if (sl.length) {
+        y += Math.round(30 * u);
+        const sTop = y + so.dy;
+        let sMaxW = 0;
+        g.font = `500 ${Math.round(38 * u)}px ${TF(SANS)}`;
+        g.fillStyle = "#44403c";
+        sl.forEach((l) => {
+          y += Math.round(54 * u);
+          sMaxW = Math.max(sMaxW, g.measureText(l).width);
+          g.fillText(l, left + so.dx, y + so.dy);
+        });
+        recordBox("sub", left + so.dx, sTop + 14 * u, sMaxW, sl.length * Math.round(54 * u));
+      }
       g.fillStyle = "rgba(24,24,27,0.16)";
-      g.fillRect(left, H - Math.round(118 * u), Math.round(80 * u), Math.max(2, 3 * u));
-      g.font = `600 ${Math.round(30 * u)}px ${TF(SANS)}`;
-      g.fillStyle = "#3f3f46";
-      g.fillText(kicker, left, H - Math.round(70 * u));
-      if (brand) { g.font = `600 ${Math.round(28 * u)}px ${TF(SANS)}`; g.fillStyle = "#57534e"; const w = g.measureText(brand).width; g.fillText(brand, W - padX - w, H - Math.round(70 * u)); }
-      return c;
+      g.fillRect(left + ko.dx, H - Math.round(118 * u) + ko.dy, Math.round(80 * u), Math.max(2, 3 * u));
+      if (kicker) {
+        const kSize = Math.round(30 * u);
+        g.font = `600 ${kSize}px ${TF(SANS)}`;
+        g.fillStyle = "#3f3f46";
+        g.fillText(kicker, left + ko.dx, H - Math.round(70 * u) + ko.dy);
+        recordBox("kicker", left + ko.dx, H - Math.round(70 * u) + ko.dy - kSize, g.measureText(kicker).width, kSize * 1.3);
+      }
+      if (brand) {
+        const fSize = Math.round(28 * u);
+        const fo = off("footer");
+        g.font = `600 ${fSize}px ${TF(SANS)}`;
+        g.fillStyle = "#57534e";
+        const w = g.measureText(brand).width;
+        const fx = W - padX - w + fo.dx;
+        const fy = H - Math.round(70 * u) + fo.dy;
+        g.fillText(brand, fx, fy);
+        recordBox("footer", fx, fy - fSize, w, fSize * 1.3);
+      }
+      return { canvas: c, boxes };
     }
     case "magazine": {
       const ph = Math.round(H * (land ? 0.6 : 0.52));
-      g.fillStyle = "#faf7f2";
+      g.fillStyle = "#f8f4ec";
       g.fillRect(0, 0, W, H);
+      applySubtleGrain(g, 0, 0, W, H, 0.028);
       photo(0, 0, W, ph, 0.36);
-      shade(g, W, ph - 90 * u, ph, "rgba(250,247,242,0)", "#faf7f2");
+      easeShade(g, W, ph - 110 * u, ph, "248,244,236", 0, 1);
       if (dur) pill(g, dur, W - padX, Math.round(44 * u), Math.round(26 * u), "rgba(18,18,22,0.72)", "#fff", "right");
       let y = ph + Math.round((land ? 40 : 64) * u);
-      g.font = `700 ${Math.round(30 * u)}px ${TF(SANS)}`;
+      const kSize = Math.round(30 * u);
+      g.font = `700 ${kSize}px ${TF(SANS)}`;
       g.fillStyle = HOT("#d9481a");
-      if (kicker) { g.fillText(kicker, padX, y); y += Math.round(20 * u); }
-      const { size, rows } = fit(title, (s) => `700 ${s}px ${TF(SANS)}`, maxW, land ? 2 : 3, Math.round(82 * u), Math.round(52 * u));
+      if (kicker) {
+        g.fillText(kicker, padX + ko.dx, y + ko.dy);
+        recordBox("kicker", padX + ko.dx, y + ko.dy - kSize, g.measureText(kicker).width, kSize * 1.3);
+        y += Math.round(20 * u);
+      }
+      const { size, rows } = fit(title, (s) => `700 ${s}px ${TF(SANS)}`, maxW, land ? 2 : 3, Math.round(82 * u), Math.round(48 * u));
       g.font = `700 ${size}px ${TF(SANS)}`;
-      rows.forEach((r) => { y += Math.round(size * 1.24); drawHeavyLine(g, r, padX, y, size, "#18181b", HOT("#d9481a")); });
+      const lh = Math.round(size * 1.24);
+      const tTop = y + to.dy;
+      let tMaxW = 0;
+      rows.forEach((r) => {
+        y += lh;
+        tMaxW = Math.max(tMaxW, measureRichLine(g, r, size, false));
+        drawHeavyLine(g, r, padX + to.dx, y + to.dy, size, "#18181b", HOT("#d9481a"));
+      });
+      if (rows.length) recordBox("title", padX + to.dx, tTop + lh - size, tMaxW, rows.length * lh);
       const sl = subLines(`500 ${Math.round(38 * u)}px ${TF(SANS)}`, maxW);
-      y += Math.round(20 * u);
-      g.fillStyle = "#44403c";
-      sl.forEach((l) => { y += Math.round(54 * u); g.fillText(l, padX, y); });
-      g.fillStyle = "#e6e0d6";
-      g.fillRect(padX, H - Math.round(100 * u), maxW, Math.max(2, 2 * u));
+      if (sl.length) {
+        y += Math.round(20 * u);
+        const sTop = y + so.dy;
+        let sMaxW = 0;
+        g.fillStyle = "#44403c";
+        sl.forEach((l) => {
+          y += Math.round(54 * u);
+          sMaxW = Math.max(sMaxW, g.measureText(l).width);
+          g.fillText(l, padX + so.dx, y + so.dy);
+        });
+        recordBox("sub", padX + so.dx, sTop + 14 * u, sMaxW, sl.length * Math.round(54 * u));
+      }
+      g.fillStyle = "#e4ddd2";
+      g.fillRect(padX, H - Math.round(100 * u), maxW, Math.max(1.5, 2 * u));
       footer("#57534e", H - Math.round(54 * u), "left");
-      return c;
+      return { canvas: c, boxes };
     }
     case "cinema": {
-      g.fillStyle = "#121113";
+      g.fillStyle = "#111013";
       g.fillRect(0, 0, W, H);
+      const glow = g.createRadialGradient(W * 0.5, H * 0.36, 10, W * 0.5, H * 0.36, W * 0.72);
+      glow.addColorStop(0, "rgba(255,255,255,0.06)");
+      glow.addColorStop(1, "rgba(255,255,255,0)");
+      g.fillStyle = glow;
+      g.fillRect(0, 0, W, H);
+      applySubtleGrain(g, 0, 0, W, H, 0.025);
       const fw = W - padX * 2;
       const fh = Math.round(land ? H * 0.52 : (fw * 9) / 16);
       const top = Math.round(land ? 96 * u : H * (tall ? 0.16 : 0.12));
-      g.font = `600 ${Math.round(28 * u)}px ${TF(SANS)}`;
+      const kSize = Math.round(28 * u);
+      g.font = `600 ${kSize}px ${TF(SANS)}`;
       g.fillStyle = "rgba(255,255,255,0.82)";
-      if (kicker) g.fillText(kicker, padX, top - 26 * u);
-      if (dur) { const dw = g.measureText(dur).width; g.fillStyle = "#f5a623"; g.fillText(dur, W - padX - dw, top - 26 * u); }
+      if (kicker) {
+        g.fillText(kicker, padX + ko.dx, top - 26 * u + ko.dy);
+        recordBox("kicker", padX + ko.dx, top - 26 * u + ko.dy - kSize, g.measureText(kicker).width, kSize * 1.3);
+      }
+      if (dur) { const dw = g.measureText(dur).width; g.fillStyle = HOT("#f5a623"); g.fillText(dur, W - padX - dw, top - 26 * u); }
+      g.save();
+      g.shadowColor = "rgba(0,0,0,0.55)"; g.shadowBlur = 32 * u; g.shadowOffsetY = 12 * u;
+      roundRect(g, padX, top, fw, fh, 14 * u);
+      g.fillStyle = "#1a191d";
+      g.fill();
+      g.restore();
+      g.save();
+      roundRect(g, padX, top, fw, fh, 14 * u);
+      g.clip();
       photo(padX, top, fw, fh, 0.42);
-      const { size, rows } = fit(title, (s) => `700 ${s}px ${TF(SERIF)}`, fw, titleLines, Math.round((tall ? 92 : 80) * u), Math.round(48 * u));
+      g.restore();
+      g.save();
+      roundRect(g, padX, top, fw, fh, 14 * u);
+      g.strokeStyle = "rgba(255,255,255,0.16)";
+      g.lineWidth = Math.max(1, 1.5 * u);
+      g.stroke();
+      g.restore();
+      const { size, rows } = fit(title, (s) => `700 ${s}px ${TF(SERIF)}`, fw, titleLines, Math.round((tall ? 92 : 80) * u), Math.round(46 * u));
       const slPre = subLines(`500 ${Math.round(38 * u)}px ${TF(SANS)}`, fw);
-      const blockH = rows.length * Math.round(size * 1.32) + (slPre.length ? Math.round(18 * u) + slPre.length * Math.round(54 * u) : 0);
+      const lh = Math.round(size * 1.32);
+      const blockH = rows.length * lh + (slPre.length ? Math.round(18 * u) + slPre.length * Math.round(54 * u) : 0);
       const below = H - (top + fh) - Math.round(100 * u);
       let y = top + fh + Math.max(Math.round((land ? 20 : 50) * u), Math.round((below - blockH) / 2));
       g.font = `700 ${size}px ${TF(SERIF)}`;
-      rows.forEach((r) => { y += Math.round(size * 1.32); const w = measureRichLine(g, r, size, false); drawRichLine(g, r, (W - w) / 2, y, size, "#f5f2eb", HOT("#fbbf24")); });
+      const tTop = y + to.dy;
+      let tMinX = W, tMaxX = 0;
+      rows.forEach((r) => {
+        y += lh;
+        const w = measureRichLine(g, r, size, false);
+        const rx = (W - w) / 2 + to.dx;
+        tMinX = Math.min(tMinX, rx);
+        tMaxX = Math.max(tMaxX, rx + w);
+        drawRichLine(g, r, rx, y + to.dy, size, "#f5f2eb", HOT("#fbbf24"));
+      });
+      if (rows.length) recordBox("title", tMinX, tTop + lh - size, tMaxX - tMinX, rows.length * lh);
       const sl = subLines(`500 ${Math.round(38 * u)}px ${TF(SANS)}`, fw);
-      y += Math.round(18 * u);
-      g.fillStyle = "rgba(245,242,235,0.88)";
-      sl.forEach((l) => { y += Math.round(54 * u); g.fillText(l, (W - g.measureText(l).width) / 2, y); });
+      if (sl.length) {
+        y += Math.round(18 * u);
+        const sTop = y + so.dy;
+        let sMinX = W, sMaxX = 0;
+        g.fillStyle = "rgba(245,242,235,0.88)";
+        sl.forEach((l) => {
+          y += Math.round(54 * u);
+          const w = g.measureText(l).width;
+          const sx = (W - w) / 2 + so.dx;
+          sMinX = Math.min(sMinX, sx);
+          sMaxX = Math.max(sMaxX, sx + w);
+          g.fillText(l, sx, y + so.dy);
+        });
+        recordBox("sub", sMinX, sTop + 14 * u, sMaxX - sMinX, sl.length * Math.round(54 * u));
+      }
       footer("rgba(255,255,255,0.6)", H - Math.round(54 * u));
-      return c;
+      return { canvas: c, boxes };
     }
     case "minimal": {
-      // Quiet: the picture, a soft bottom shade, a modest serif title bottom-left.
       photo(0, 0, W, H, 0.4);
-      shade(g, W, H * 0.4, H, "rgba(0,0,0,0)", "rgba(0,0,0,0.88)");
-      const { size, rows } = fit(title, (s) => `600 ${s}px ${TF(SERIF)}`, maxW, land ? 2 : 3, Math.round(84 * u), Math.round(48 * u));
+      easeShade(g, W, 0, H * 0.22, "0,0,0", 0.34, 0);
+      easeShade(g, W, H * 0.36, H, "0,0,0", 0, 0.88);
+      const { size, rows } = fit(title, (s) => `600 ${s}px ${TF(SERIF)}`, maxW, land ? 2 : 3, Math.round(84 * u), Math.round(46 * u));
       g.font = `600 ${size}px ${TF(SERIF)}`;
       const sl = subLines(`500 ${Math.round(36 * u)}px ${TF(SANS)}`, maxW);
       const lh = Math.round(size * 1.34);
       let y = H - Math.round((brand || config.showName ? 130 : 90) * u) - rows.length * lh - sl.length * Math.round(52 * u);
       g.shadowColor = "rgba(0,0,0,0.5)"; g.shadowBlur = 12 * u;
       g.font = `600 ${size}px ${TF(SERIF)}`;
-      rows.forEach((r) => { y += lh; drawRichLine(g, r, padX, y, size, "#ffffff", HOT("#ffd27a")); });
-      g.font = `500 ${Math.round(36 * u)}px ${TF(SANS)}`;
-      g.fillStyle = "rgba(255,255,255,0.9)";
-      y += Math.round(10 * u);
-      sl.forEach((l) => { y += Math.round(52 * u); g.fillText(l, padX, y); });
+      const tTop = y + to.dy;
+      let tMaxW = 0;
+      rows.forEach((r) => {
+        y += lh;
+        tMaxW = Math.max(tMaxW, measureRichLine(g, r, size, false));
+        drawRichLine(g, r, padX + to.dx, y + to.dy, size, "#ffffff", HOT("#ffd27a"));
+      });
+      if (rows.length) recordBox("title", padX + to.dx, tTop + lh - size, tMaxW, rows.length * lh);
+      if (sl.length) {
+        g.font = `500 ${Math.round(36 * u)}px ${TF(SANS)}`;
+        g.fillStyle = "rgba(255,255,255,0.9)";
+        y += Math.round(10 * u);
+        const sTop = y + so.dy;
+        let sMaxW = 0;
+        sl.forEach((l) => {
+          y += Math.round(52 * u);
+          sMaxW = Math.max(sMaxW, g.measureText(l).width);
+          g.fillText(l, padX + so.dx, y + so.dy);
+        });
+        recordBox("sub", padX + so.dx, sTop + 14 * u, sMaxW, sl.length * Math.round(52 * u));
+      }
       g.shadowColor = "transparent"; g.shadowBlur = 0;
-      if (kicker) { g.font = `600 ${Math.round(28 * u)}px ${TF(SANS)}`; g.fillStyle = "rgba(255,255,255,0.88)"; g.fillText(kicker.toUpperCase(), padX, Math.round(80 * u)); }
+      if (kicker) {
+        const kSize = Math.round(28 * u);
+        const kText = kicker.toUpperCase();
+        g.font = `600 ${kSize}px ${TF(SANS)}`;
+        g.fillStyle = "rgba(255,255,255,0.88)";
+        g.fillText(kText, padX + ko.dx, Math.round(80 * u) + ko.dy);
+        recordBox("kicker", padX + ko.dx, Math.round(80 * u) + ko.dy - kSize, g.measureText(kText).width, kSize * 1.3);
+      }
       footer("rgba(255,255,255,0.78)", H - Math.round(56 * u), "left");
-      return c;
+      return { canvas: c, boxes };
     }
     default: {
-      // impact / marker: full picture, strong bottom shade, a big centred headline.
+      // impact / marker: full picture, smooth bottom scrim, big centred headline.
       const marker = config.template === "marker";
       photo(0, 0, W, H, 0.38);
-      shade(g, W, 0, H * 0.3, "rgba(8,8,12,0.55)", "rgba(8,8,12,0)");
-      shade(g, W, H * 0.38, H, "rgba(8,8,12,0)", "rgba(8,8,12,0.92)");
+      easeShade(g, W, 0, H * 0.28, "8,8,12", 0.56, 0);
+      easeShade(g, W, H * 0.34, H, "8,8,12", 0, 0.92);
       const top = Math.round(56 * u);
-      if (kicker) pill(g, kicker, padX, top, Math.round(28 * u), "rgba(18,18,22,0.74)", HOT("#ffd23f"));
+      if (kicker) {
+        const pb = pill(g, kicker, padX + ko.dx, top + ko.dy, Math.round(28 * u), "rgba(18,18,22,0.74)", HOT("#ffd23f"));
+        recordBox("kicker", pb.x, pb.y, pb.w, pb.h);
+      }
       if (dur) pill(g, dur, W - padX, top, Math.round(28 * u), "rgba(18,18,22,0.74)", "#fff", "right");
-      const { size, rows } = fit(title, (s) => `700 ${s}px ${TF(SANS)}`, maxW, titleLines, Math.round((land ? 96 : 100) * u), Math.round(56 * u));
+      const { size, rows } = fit(title, (s) => `700 ${s}px ${TF(SANS)}`, maxW, titleLines, Math.round((land ? 96 : 100) * u), Math.round(52 * u));
       const sl = subLines(`600 ${Math.round(44 * u)}px ${TF(SANS)}`, maxW);
       const lh = Math.round(size * 1.26);
       const subH = sl.length ? sl.length * Math.round(60 * u) + Math.round(26 * u) : 0;
       let y = H - Math.round((land ? 100 : tall ? 220 : 130) * u) - rows.length * lh - subH;
       g.font = `700 ${size}px ${TF(SANS)}`;
       g.shadowColor = "rgba(0,0,0,0.6)"; g.shadowBlur = 20 * u; g.shadowOffsetY = 3 * u;
+      const tTop = y + to.dy;
+      let tMinX = W, tMaxX = 0;
       rows.forEach((r) => {
         y += lh;
         const w = measureRichLine(g, r, size, marker);
-        drawHeavyLine(g, r, (W - w) / 2, y, size, "#ffffff", HOT("#ffd23f"), marker ? { marker: HOT("#ffd23f"), markerInk: inkOn(HOT("#ffd23f")) } : {});
+        const rx = (W - w) / 2 + to.dx;
+        tMinX = Math.min(tMinX, rx);
+        tMaxX = Math.max(tMaxX, rx + w);
+        drawHeavyLine(g, r, rx, y + to.dy, size, "#ffffff", HOT("#ffd23f"), marker ? { marker: HOT("#ffd23f"), markerInk: inkOn(HOT("#ffd23f")) } : {});
       });
-      g.font = `600 ${Math.round(44 * u)}px ${TF(SANS)}`;
-      g.fillStyle = "rgba(255,255,255,0.94)";
-      g.shadowBlur = 12 * u; g.shadowOffsetY = 2 * u;
-      y += Math.round(26 * u);
-      sl.forEach((l) => { y += Math.round(60 * u); g.fillText(l, (W - g.measureText(l).width) / 2, y); });
+      if (rows.length) recordBox("title", tMinX, tTop + lh - size, tMaxX - tMinX, rows.length * lh);
+      if (sl.length) {
+        g.font = `600 ${Math.round(44 * u)}px ${TF(SANS)}`;
+        g.fillStyle = "rgba(255,255,255,0.94)";
+        g.shadowBlur = 12 * u; g.shadowOffsetY = 2 * u;
+        y += Math.round(26 * u);
+        const sTop = y + so.dy;
+        let sMinX = W, sMaxX = 0;
+        sl.forEach((l) => {
+          y += Math.round(60 * u);
+          const w = g.measureText(l).width;
+          const sx = (W - w) / 2 + so.dx;
+          sMinX = Math.min(sMinX, sx);
+          sMaxX = Math.max(sMaxX, sx + w);
+          g.fillText(l, sx, y + so.dy);
+        });
+        recordBox("sub", sMinX, sTop + 16 * u, sMaxX - sMinX, sl.length * Math.round(60 * u));
+      }
       g.shadowColor = "transparent"; g.shadowBlur = 0; g.shadowOffsetY = 0;
       footer("rgba(255,255,255,0.75)", H - Math.round((land ? 40 : 70) * u));
-      return c;
+      return { canvas: c, boxes };
     }
   }
+}
+
+/** Renders a share-ready cover for the style and aspect. */
+export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvasElement> {
+  return (await renderCoverWithLayout(config)).canvas;
 }

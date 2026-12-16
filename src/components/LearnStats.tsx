@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Flame } from "lucide-react";
-import { dayOf, isMastered, useWords, type DayLog, type Word } from "../lib/words";
+import { dayOf, isMastered, own, useWords, type DayLog, type Word } from "../lib/words";
 import { t, useLang } from "../lib/i18n";
 
 const DAY = 86_400_000;
@@ -96,7 +96,7 @@ export function LearnStats({ onOpen }: { onOpen: (id: string) => void }) {
     return r && n ? t("{day}：复习 {r} 次，新加 {n} 个词", { day, r, n }) : r ? t("{day}：复习 {r} 次", { day, r }) : t("{day}：新加 {n} 个词", { day, n });
   };
   const sel = picked ? days.get(picked) : null;
-  const chips = sel ? [...new Set([...sel.added, ...sel.reviewed])].filter((id) => words[id]) : [];
+  const chips = sel ? [...new Set([...sel.added, ...sel.reviewed])].filter((id) => own(words, id)) : [];
 
   return (
     <section className="hm-box">

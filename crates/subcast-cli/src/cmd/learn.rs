@@ -365,7 +365,7 @@ pub async fn run_shadow(ctx: &CoreCtx, args: ShadowArgs, out: Out) -> Result<(),
     match args.action {
         ShadowAction::Ready { model } => {
             let wanted = model.as_deref().unwrap_or(&default_model);
-            let ready = shadow::ready(&ctx.data, wanted);
+            let ready = shadow::ready(ctx, wanted);
             out.ok(&json!({ "model": wanted, "ready": ready }), || {
                 println!("Shadowing model {wanted}: {}", if ready { "ready" } else { "not installed" });
             });
@@ -376,7 +376,7 @@ pub async fn run_shadow(ctx: &CoreCtx, args: ShadowArgs, out: Out) -> Result<(),
             shadow::start(|_| {})?;
             tokio::time::sleep(std::time::Duration::from_secs(seconds.clamp(1, 60))).await;
             shadow::stop();
-            let text = shadow::hear(&ctx.data, wanted, &language).await?;
+            let text = shadow::hear(ctx, wanted, &language).await?;
             out.ok(&json!({ "text": text, "seconds": seconds }), || println!("{text}"));
         }
         ShadowAction::Clear => {

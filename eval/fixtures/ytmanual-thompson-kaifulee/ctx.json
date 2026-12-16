@@ -1,0 +1,97 @@
+{
+ "summary": "尼古拉斯·汤普森与李开复围绕中美 AI 竞赛展开对话，比较两国在模型、芯片、机器人与落地部署上的优势与短板。李开复还谈到 AGI“赢家通吃”论的缺陷、中国公众对 AI 的乐观态度，以及 AI 如何改变他对人类技能与信仰的看法。",
+ "speakers": [
+  {
+   "name": "Nicholas Thompson",
+   "zh": "尼古拉斯·汤普森",
+   "role": "《大西洋月刊》CEO、播客主持人"
+  },
+  {
+   "name": "Kai-Fu Lee",
+   "zh": "李开复",
+   "role": "创新工场与零一万物创始人、AI 专家"
+  }
+ ],
+ "terms": [
+  {
+   "src": "Kai-Fu Lee",
+   "zh": "李开复"
+  },
+  {
+   "src": "Kai-Fu Li",
+   "zh": "李开复"
+  },
+  {
+   "src": "Nicholas Thompson",
+   "zh": "尼古拉斯·汤普森"
+  },
+  {
+   "src": "The Atlantic",
+   "zh": "《大西洋月刊》"
+  },
+  {
+   "src": "Sinovation Ventures",
+   "zh": "创新工场"
+  },
+  {
+   "src": "01.AI",
+   "zh": "零一万物"
+  },
+  {
+   "src": "01 AI",
+   "zh": "零一万物"
+  },
+  {
+   "src": "AGI",
+   "zh": "通用人工智能（AGI）"
+  },
+  {
+   "src": "DeepSeek",
+   "zh": "DeepSeek（深度求索）"
+  },
+  {
+   "src": "ByteDance",
+   "zh": "字节跳动"
+  },
+  {
+   "src": "NVIDIA",
+   "zh": "英伟达"
+  },
+  {
+   "src": "Huawei",
+   "zh": "华为"
+  },
+  {
+   "src": "open weight models",
+   "zh": "开放权重模型"
+  },
+  {
+   "src": "closed models",
+   "zh": "闭源模型"
+  },
+  {
+   "src": "inference chips",
+   "zh": "推理芯片"
+  },
+  {
+   "src": "embodied robotics",
+   "zh": "具身机器人"
+  },
+  {
+   "src": "humanoid robots",
+   "zh": "人形机器人"
+  },
+  {
+   "src": "winner-take-all",
+   "zh": "赢家通吃"
+  },
+  {
+   "src": "AI Superpowers",
+   "zh": "《AI·未来》"
+  },
+  {
+   "src": "QuickTime",
+   "zh": "QuickTime"
+  }
+ ]
+}

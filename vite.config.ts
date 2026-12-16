@@ -5,8 +5,12 @@ import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
+const mobile = process.env.TAURI_ENV_PLATFORM === "android" || process.env.TAURI_ENV_PLATFORM === "ios";
+
 export default defineConfig(() => ({
   plugins: [react()],
+  // The phone build (`tauri android build`) renders the thin-client shell instead of the desktop window.
+  define: { __MOBILE__: JSON.stringify(mobile) },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

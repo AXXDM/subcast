@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-official-transcript-doc"
+description = "Enables the official_transcript_doc command without any pre-configured scope."
+commands.allow = ["official_transcript_doc"]
+
+[[permission]]
+identifier = "deny-official-transcript-doc"
+description = "Denies the official_transcript_doc command without any pre-configured scope."
+commands.deny = ["official_transcript_doc"]

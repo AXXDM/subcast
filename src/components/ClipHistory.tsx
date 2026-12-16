@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { FolderOpen, History, X } from "lucide-react";
 import { api } from "../lib/api";
 import { clock } from "../lib/format";
 import { t } from "../lib/i18n";
 import { forgetExport, useClipHistory, type ExportedClip } from "../lib/clipHistory";
 import { useStore } from "../store";
+import { Popover } from "./Popover";
 
 function ago(at: number): string {
   const m = Math.round((Date.now() - at) / 60000);
@@ -38,12 +39,6 @@ export function ClipHistory({ episodeId }: { episodeId: string }) {
   const items = useClipHistory((s) => s.items);
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
-    document.addEventListener("pointerdown", away);
-    return () => document.removeEventListener("pointerdown", away);
-  }, [open]);
   if (!items.length) return null;
   const mine = items.filter((c) => c.episodeId === episodeId);
   const others = items.filter((c) => c.episodeId !== episodeId).slice(0, 12);
@@ -52,14 +47,22 @@ export function ClipHistory({ episodeId }: { episodeId: string }) {
       <button type="button" className="link-btn" aria-expanded={open} onClick={() => setOpen(!open)}>
         <History size={12} /> {t("最近导出")}{mine.length ? ` ${mine.length}` : ""}
       </button>
-      {open && (
-        <div className="menu right clip-hist" role="dialog" aria-label={t("最近导出")}>
-          {mine.length > 0 && <p className="menu-note">{t("这一集")}</p>}
-          {mine.map((c) => <Row key={c.path} c={c} here />)}
-          {others.length > 0 && <p className="menu-note">{t("其他节目")}</p>}
-          {others.map((c) => <Row key={c.path} c={c} here={false} />)}
-        </div>
-      )}
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={box}
+        align="right"
+        side="bottom"
+        gap={4}
+        className="menu right clip-hist"
+        role="dialog"
+        ariaLabel={t("最近导出")}
+      >
+        {mine.length > 0 && <p className="menu-note">{t("这一集")}</p>}
+        {mine.map((c) => <Row key={c.path} c={c} here />)}
+        {others.length > 0 && <p className="menu-note">{t("其他节目")}</p>}
+        {others.map((c) => <Row key={c.path} c={c} here={false} />)}
+      </Popover>
     </div>
   );
 }

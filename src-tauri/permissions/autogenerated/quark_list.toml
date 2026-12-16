@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-quark-list"
+description = "Enables the quark_list command without any pre-configured scope."
+commands.allow = ["quark_list"]
+
+[[permission]]
+identifier = "deny-quark-list"
+description = "Denies the quark_list command without any pre-configured scope."
+commands.deny = ["quark_list"]

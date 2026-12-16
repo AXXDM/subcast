@@ -2,6 +2,7 @@
 // Thresholds mirror `IS_WATCHED_SQL` in `src-tauri/src/db.rs` exactly.
 import { create } from "zustand";
 import { api, type Episode } from "./api";
+import { scheduleAutoSync } from "./sync";
 import { useStore } from "../store";
 
 export type WatchStatus = "unseen" | "in-progress" | "watched";
@@ -82,7 +83,33 @@ export async function markWatched(ep: Episode, done: boolean): Promise<void> {
   }
 
   await api.setWatched(ep.id, done ? "done" : "unseen");
+  scheduleAutoSync();
   void useStore.getState().reloadShows();
+}
+
+/** Returns Monday YYYY-MM-DD of the current local week so weekly counts roll over cleanly every Monday. */
+function currentWeekKey(): string {
+  const d = new Date();
+  const diff = (d.getDay() + 6) % 7;
+  d.setDate(d.getDate() - diff);
+  return d.toLocaleDateString("sv");
+}
+
+function recordWeeklyCompletion(epId: string): { prevCount: number; count: number } | null {
+  try {
+    const KEY = "subcast-week-done-v1";
+    const week = currentWeekKey();
+    const raw = localStorage.getItem(KEY);
+    const parsed = raw ? (JSON.parse(raw) as { week?: string; ids?: string[] }) : null;
+    const ids = parsed?.week === week && Array.isArray(parsed.ids) ? [...parsed.ids] : [];
+    const prevCount = ids.length;
+    if (!ids.includes(epId)) ids.push(epId);
+    const count = ids.length;
+    localStorage.setItem(KEY, JSON.stringify({ week, ids: ids.slice(-200) }));
+    return { prevCount, count };
+  } catch {
+    return null;
+  }
 }
 
 /** Called when playback reaches the end (`onEnded`): guarantees episodes without RSS duration become watched too. */
@@ -90,6 +117,25 @@ export function markEnded(ep: Episode, seconds?: number): void {
   const finalSec = seconds && seconds > 0 ? seconds : (ep.duration ?? ep.progress ?? 0);
   if (finalSec > 0) void api.setProgress(ep.id, finalSec);
   void markWatched(ep, true);
+  if (useStore.getState().settings.autoCacheClean) {
+    // Only this episode's files: the cache of the others (being listened to) stays.
+    void import("./offline").then(({ clearCachedEpisode, isSaved, removeDownload, useOffline }) => {
+      if (isSaved(ep.id)) void removeDownload(ep.id);
+      if (useOffline.getState().cached[ep.id]) void clearCachedEpisode(ep.id);
+    }).catch(() => {});
+  }
+  const week = recordWeeklyCompletion(ep.id);
+  if (week) {
+    useStore.setState({
+      finishedCard: {
+        id: ep.id,
+        title: ep.title,
+        prevCount: week.prevCount,
+        count: week.count,
+        nonce: Date.now(),
+      },
+    });
+  }
 }
 
 /** Keeps in-memory watch status and sidebar counts synced as playback progress is saved. */
@@ -132,6 +178,7 @@ export async function markShowAllWatched(showId: string, episodes: Episode[]): P
     st.set({ current: { ...st.current, watchedOverride: "done" } });
   }
   const n = await api.markShowWatched(showId);
+  scheduleAutoSync();
   await useStore.getState().reloadShows();
   return n;
 }

@@ -1,3 +1,5 @@
+import { detectZhScript, normalizeGuideLang, resolveChineseLang } from './lang.js';
+
 export class HttpError extends Error {
   constructor(status, code, detail, headers) {
     super(detail || code);
@@ -10,8 +12,10 @@ export class HttpError extends Error {
 
 const invalid = (detail) => new HttpError(400, 'invalid_request', detail);
 
-export const SOURCES_UPLOAD = new Set(['whisper', 'qwen3', 'cloud']);
+// polished: YouTube's auto captions with punctuation and sentence breaks restored by an LLM (times from YouTube).
+export const SOURCES_UPLOAD = new Set(['whisper', 'qwen3', 'cloud', 'polished']);
 export const ENGINES = new Set(['google', 'llm']);
+export const TIERS = new Set(['google', 'fast', 'refined']);
 export const REPORT_REASONS = new Set(['wrong_episode', 'bad_text', 'bad_translation', 'other']);
 
 export const MAX_KEYS = 4;
@@ -88,21 +92,92 @@ export function validateKeys(list) {
 
 const GUIDE_FIELDS = new Set(['keys', 'title', 'show', 'lang', 'model', 'text', 'client']);
 
-// A 导读 (Markdown, Chinese). Line breaks are kept; control characters go.
-export function validateGuide(body) {
+// A 导读 / 精读 (Markdown). Line breaks are kept; control characters go.
+function validateDoc(body, minChars, maxChars) {
   if (!isPlainObject(body)) throw invalid('body must be a JSON object');
   checkFields(body, GUIDE_FIELDS, '');
   const keys = validateKeys(body.keys);
   const title = optString(body.title, 'title', 300);
   const show = optString(body.show, 'show', 300);
-  if (typeof body.lang !== 'string' || !/^zh(-[A-Za-z]{2,4})?$/.test(body.lang)) throw invalid('lang must be zh or zh-XX');
+  const normLang = normalizeGuideLang(body.lang);
+  if (!normLang) throw invalid('lang must be zh, zh-CN, zh-TW, en, or ja');
   if (typeof body.model !== 'string') throw invalid('model must be a string');
   const model = body.model.replace(CONTROL, '').trim().slice(0, 120);
   if (typeof body.text !== 'string') throw invalid('text must be a string');
   const text = body.text.replace(CONTROL, '').trim();
-  if (text.length < 200 || text.length > 60000) throw invalid('text must be 200 to 60000 characters');
-  if ((text.match(/[\u4e00-\u9fff]/g) ?? []).length < 100) throw invalid('text must be mostly Chinese');
-  return { keys, title, show, lang: body.lang, model, text, client: validateClient(body.client) };
+  if (text.length < minChars || text.length > maxChars) throw invalid(`text must be ${minChars} to ${maxChars} characters`);
+  let lang = normLang;
+  if (normLang === 'zh-CN' || normLang === 'zh-TW') {
+    if ((text.match(/[\u4e00-\u9fff]/g) ?? []).length < 100) throw invalid('text must be mostly Chinese');
+    lang = detectZhScript(text) || normLang;
+  } else if (normLang === 'en') {
+    if ((text.match(/[A-Za-z]/g) ?? []).length < 100) throw invalid('text must be mostly English');
+  } else if (normLang === 'ja') {
+    if ((text.match(/[\u3040-\u30ff\u4e00-\u9fff]/g) ?? []).length < 80) throw invalid('text must be mostly Japanese');
+  }
+  return { keys, title, show, lang, model, text, client: validateClient(body.client) };
+}
+
+export function validateGuide(body) {
+  return validateDoc(body, 200, 60000);
+}
+
+export function validateArticle(body) {
+  return validateDoc(body, 400, 120000);
+}
+
+const CHAPTERS_FIELDS = new Set(['keys', 'title', 'show', 'lang', 'model', 'chapters', 'client']);
+const CHAPTER_ITEM_FIELDS = new Set(['start', 'title']);
+
+export function validateChapters(body) {
+  if (!isPlainObject(body)) throw invalid('body must be a JSON object');
+  checkFields(body, CHAPTERS_FIELDS, '');
+  const keys = validateKeys(body.keys);
+  const title = optString(body.title, 'title', 300);
+  const show = optString(body.show, 'show', 300);
+  const normLang = normalizeGuideLang(body.lang);
+  if (!normLang) throw invalid('lang must be zh, zh-CN, zh-TW, en, or ja');
+  if (typeof body.model !== 'string') throw invalid('model must be a string');
+  const model = clean(body.model).slice(0, 120);
+  if (!model) throw invalid('model must be non-empty');
+  if (!Array.isArray(body.chapters) || body.chapters.length < 2 || body.chapters.length > 60) {
+    throw invalid('chapters must be an array of 2 to 60 items');
+  }
+  const parsed = [];
+  for (let i = 0; i < body.chapters.length; i++) {
+    const ch = body.chapters[i];
+    const where = `chapters[${i}]`;
+    if (!isPlainObject(ch)) throw invalid(`${where} must be an object`);
+    checkFields(ch, CHAPTER_ITEM_FIELDS, where);
+    const start = finiteNonNeg(ch.start, `${where}.start`);
+    if (start >= MAX_DURATION) throw invalid(`${where}.start out of range`);
+    if (typeof ch.title !== 'string') throw invalid(`${where}.title must be a string`);
+    const chTitle = clean(ch.title).slice(0, 140);
+    if (!chTitle) throw invalid(`${where}.title must be non-empty`);
+    parsed.push({ start: round3(start), title: chTitle });
+  }
+  parsed.sort((a, b) => a.start - b.start);
+  const deduped = [];
+  for (const ch of parsed) {
+    if (!deduped.some((x) => Math.abs(x.start - ch.start) < 1)) deduped.push(ch);
+  }
+  if (deduped.length < 2) throw invalid('chapters must contain at least 2 distinct entries');
+  let lang = normLang;
+  if (normLang === 'zh-CN' || normLang === 'zh-TW') {
+    const joined = deduped.map((c) => c.title).join(' ');
+    lang = detectZhScript(joined) || normLang;
+  }
+  return { keys, title, show, lang, model, chapters: deduped, client: validateClient(body.client) };
+}
+
+export function validateQueryLang(raw) {
+  if (raw === undefined || raw === null) return 'zh-CN';
+  if (typeof raw !== 'string') throw invalid('lang must be zh-CN, zh-TW, en, or ja');
+  const trimmed = raw.trim();
+  if (!trimmed) return 'zh-CN';
+  const norm = normalizeGuideLang(trimmed);
+  if (!norm) throw invalid('lang must be zh-CN, zh-TW, en, or ja');
+  return norm;
 }
 
 export const MAX_EXISTS_KEYS = 400;
@@ -135,7 +210,9 @@ function finiteNonNeg(v, name) {
 }
 
 const round3 = (x) => Math.round(x * 1000) / 1000;
-const SEGMENT_FIELDS = new Set(['start', 'end', 'text']);
+// Apps 0.3.21–0.3.23 send word timings and speaker labels with each line. The library keeps only
+// start/end/text, so those two fields are accepted and dropped instead of failing the whole upload.
+const SEGMENT_FIELDS = new Set(['start', 'end', 'text', 'words', 'speaker']);
 
 function validateSegments(segs, duration) {
   if (!Array.isArray(segs) || segs.length < 1 || segs.length > MAX_SEGMENTS) {
@@ -168,7 +245,7 @@ function validateSegments(segs, duration) {
   return { segments: out, maxEnd };
 }
 
-const TRANSLATION_FIELDS = new Set(['lang', 'engine', 'model', 'items']);
+const TRANSLATION_FIELDS = new Set(['lang', 'engine', 'tier', 'promptVersion', 'model', 'items']);
 
 function validateTranslation(t, segCount) {
   if (t === undefined || t === null) return null;
@@ -176,6 +253,14 @@ function validateTranslation(t, segCount) {
   checkFields(t, TRANSLATION_FIELDS, 'translation');
   const lang = validLang(t.lang, 'translation.lang', false);
   if (!ENGINES.has(t.engine)) throw invalid('translation.engine must be "google" or "llm"');
+  const tier = t.tier === undefined || t.tier === null ? (t.engine === 'google' ? 'google' : 'fast') : t.tier;
+  if (typeof tier !== 'string' || !TIERS.has(tier)) throw invalid('translation.tier must be "google", "fast", or "refined"');
+  if (t.engine === 'google' && tier !== 'google') throw invalid('translation.tier must be "google" when engine is "google"');
+  if (t.engine === 'llm' && tier === 'google') throw invalid('translation.tier cannot be "google" when engine is "llm"');
+  const promptVersion = t.promptVersion === undefined || t.promptVersion === null ? 1 : t.promptVersion;
+  if (!Number.isSafeInteger(promptVersion) || promptVersion < 1 || promptVersion > 100) {
+    throw invalid('translation.promptVersion must be an integer between 1 and 100');
+  }
   const model = optString(t.model, 'translation.model', 100);
   if (!Array.isArray(t.items)) throw invalid('translation.items must be an array');
   if (t.items.length !== segCount) {
@@ -193,7 +278,9 @@ function validateTranslation(t, segCount) {
     if (s) translated++;
   }
   if (!translated) return null;
-  return { lang, engine: t.engine, model, items, ratio: translated / segCount };
+  const trSample = items.filter(Boolean).slice(0, 200).join(' ');
+  const resolvedLang = lang.toLowerCase().startsWith('zh') ? resolveChineseLang(lang, trSample) : lang;
+  return { lang: resolvedLang, engine: t.engine, tier, promptVersion, model, items, ratio: translated / segCount };
 }
 
 const CLIENT_FIELDS = new Set(['app', 'version', 'install']);
@@ -251,12 +338,14 @@ export function validateUpload(body) {
   if (typeof d !== 'number' || !Number.isFinite(d) || d <= 0 || d >= MAX_DURATION) {
     throw invalid('duration must be a number of seconds between 0 and 86400');
   }
-  if (!SOURCES_UPLOAD.has(body.source)) throw invalid('source must be one of whisper, qwen3, cloud');
+  if (!SOURCES_UPLOAD.has(body.source)) throw invalid('source must be one of whisper, qwen3, cloud, polished');
   if (typeof body.model !== 'string') throw invalid('model must be a string');
   const model = clean(body.model);
   if (!model || model.length > 100) throw invalid('model must be 1 to 100 characters');
-  const language = validLang(body.language, 'language', true);
+  const rawLanguage = validLang(body.language, 'language', true);
   const { segments, maxEnd } = validateSegments(body.segments, d);
+  const segSample = segments.slice(0, 200).map((s) => s.text).join(' ');
+  const language = resolveChineseLang(rawLanguage, segSample);
   const translation = validateTranslation(body.translation, segments.length);
   const client = validateClient(body.client);
   const audio = validateAudio(body.audio);

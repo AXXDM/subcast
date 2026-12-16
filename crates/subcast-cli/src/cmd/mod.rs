@@ -252,11 +252,11 @@ pub async fn ensure_transcript(
         return Ok(t);
     }
     if allow_shared {
-        if let Some(t) = core_ops::shared_transcript(ctx, &ep.id).await? {
+        if let Some(t) = core_ops::shared_transcript(ctx, &ep.id, None).await? {
             return Ok(t);
         }
     }
-    if let Some(t) = core_ops::fetch_official_transcript(ctx, &ep.id).await? {
+    if let Some(t) = core_ops::fetch_official_transcript(ctx, &ep.id, None).await? {
         return Ok(t);
     }
     if allow_youtube && ep.video_id.is_some() {
@@ -267,7 +267,7 @@ pub async fn ensure_transcript(
             .or_else(|| tracks.iter().find(|t| !t.auto))
             .or_else(|| tracks.first())
         {
-            return Ok(core_ops::use_youtube_track(ctx, &ep.id, &pick.language, pick.auto).await?);
+            return Ok(core_ops::use_youtube_track(ctx, &ep.id, &pick.language, pick.auto, None).await?);
         }
     }
     Err(CliError::not_found(format!(

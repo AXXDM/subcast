@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sync-cloud-join"
+description = "Enables the sync_cloud_join command without any pre-configured scope."
+commands.allow = ["sync_cloud_join"]
+
+[[permission]]
+identifier = "deny-sync-cloud-join"
+description = "Denies the sync_cloud_join command without any pre-configured scope."
+commands.deny = ["sync_cloud_join"]

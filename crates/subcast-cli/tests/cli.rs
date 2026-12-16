@@ -83,8 +83,8 @@ fn seed_library(dir: &Path) {
         source: "rss".into(),
         language: "en".into(),
         segments: vec![
-            Segment { start: 0.5, end: 3.2, text: "Small teams move faster.".into() },
-            Segment { start: 3.4, end: 6.8, text: "Sharp tools beat complexity.".into() },
+            Segment { start: 0.5, end: 3.2, text: "Small teams move faster.".into(), words: None, speaker: None },
+            Segment { start: 3.4, end: 6.8, text: "Sharp tools beat complexity.".into(), words: None, speaker: None },
         ],
     };
     db::save_transcript(&conn, &tr).unwrap();

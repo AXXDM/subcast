@@ -1,0 +1,280 @@
+/* Floating bottom-right per-launch micro-tip card (Scheme A) — `.ltip-` prefixed */
+
+.ltip-card {
+  position: fixed;
+  right: 18px;
+  bottom: 24px;
+  z-index: 53;
+  width: 268px;
+  padding: 12px 12px 11px;
+  border-radius: 13px;
+  background: var(--pop-surface, var(--panel));
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-md, var(--shadow));
+  backdrop-filter: blur(18px) saturate(1.25);
+  -webkit-backdrop-filter: blur(18px) saturate(1.25);
+  color: var(--text);
+  overflow: hidden;
+  transform-origin: bottom right;
+}
+
+.ltip-card.above-mini {
+  bottom: 84px;
+}
+
+.ltip-k {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--accent-text);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.ltip-x {
+  margin-left: auto;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+  font-size: 11px;
+}
+.ltip-x:hover {
+  background: var(--soft);
+  color: var(--text);
+}
+
+.ltip-t {
+  font-size: 13.5px;
+  font-weight: 600;
+  margin-top: 4px;
+}
+
+.ltip-s {
+  font-size: 12px;
+  color: var(--text-2);
+  margin-top: 3px;
+  line-height: 1.5;
+}
+
+.ltip-demo {
+  position: relative;
+  height: 64px;
+  margin-top: 9px;
+  border-radius: 9px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ltip-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+}
+.ltip-row .btn {
+  height: 26px;
+  font-size: 12px;
+  padding: 0 10px;
+}
+
+.ltip-life {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  transform-origin: left;
+  opacity: 0.55;
+}
+
+/* Mini-demo primitives */
+.ltip-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  width: 196px;
+}
+.ltip-search .ltip-tx {
+  clip-path: inset(0 100% 0 0);
+  white-space: nowrap;
+}
+.ltip-res {
+  position: absolute;
+  left: 50%;
+  top: 38px;
+  margin-left: -98px;
+  width: 196px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  opacity: 0;
+  white-space: nowrap;
+}
+.ltip-res .ltip-nm {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.ltip-res .ltip-cv {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  flex: none;
+  background-color: #e8582a;
+  background-size: cover;
+  background-position: center;
+}
+.ltip-go {
+  margin-left: auto;
+  white-space: nowrap;
+  flex: none;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--ink);
+  color: var(--on-ink);
+}
+
+.ltip-cap {
+  text-align: center;
+  line-height: 1.45;
+  padding: 0 8px;
+}
+.ltip-cap .ltip-en {
+  font-size: 12px;
+  color: var(--text);
+}
+.ltip-cap .ltip-zh {
+  font-size: 11.5px;
+  color: var(--text-2);
+  opacity: 0;
+}
+.ltip-cap .ltip-ts {
+  color: var(--accent-text);
+  font-size: 10.5px;
+  margin-right: 5px;
+}
+
+.ltip-qa {
+  width: 214px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ltip-q {
+  align-self: flex-end;
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 9px 9px 3px 9px;
+  background: var(--ink);
+  color: var(--on-ink);
+  opacity: 0;
+}
+.ltip-a {
+  align-self: flex-start;
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 9px 9px 9px 3px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  opacity: 0;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.ltip-chip {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-radius: 4px;
+  padding: 0 5px;
+  font-size: 10.5px;
+}
+
+.ltip-word {
+  font-size: 13px;
+}
+.ltip-word .ltip-w {
+  background: var(--mark);
+  border-radius: 4px;
+  padding: 0 3px;
+}
+.ltip-plus {
+  position: absolute;
+  left: 0;
+  top: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent-text);
+  opacity: 0;
+}
+.ltip-book {
+  position: absolute;
+  right: 10px;
+  top: 7px;
+  font-size: 11px;
+  color: var(--text-2);
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+.ltip-book b {
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--ink);
+  color: var(--on-ink);
+  font-size: 10.5px;
+  display: inline-block;
+}
+
+.ltip-clip {
+  width: 80px;
+  height: 45px;
+  border-radius: 6px;
+  background-color: #2b2b28;
+  background-size: cover;
+  background-position: center 30%;
+  position: relative;
+  overflow: hidden;
+}
+.ltip-clip i {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 5px;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.85);
+}
+.ltip-clip i + i {
+  bottom: 11px;
+  left: 14px;
+  right: 14px;
+  opacity: 0.6;
+}
+.ltip-ok {
+  position: absolute;
+  font-size: 11px;
+  color: var(--ok);
+  opacity: 0;
+  right: 14px;
+  bottom: 8px;
+}

@@ -7,9 +7,12 @@ import { buildPlatformPost, clearHighlightsError, loadHighlights, montageClip, p
 import { t, tk, useLang } from "../lib/i18n";
 import { useJobs } from "../lib/jobs";
 import { isZh, useZh } from "../lib/zh";
+import { triggerVideoCache } from "../lib/offline";
 import { useStore } from "../store";
 import { openVideoClipDialog } from "./VideoClipDialog";
 import { ClipHistory } from "./ClipHistory";
+import { Popover } from "./Popover";
+import { Tooltip } from "./Tooltip";
 
 /** Renders a highlight card's opening quote, automatically fetching a Chinese translation for English lines. */
 function HighlightQuote({ zh, orig }: { zh?: string; orig: string }) {
@@ -38,7 +41,10 @@ export function useClipWarm(ep: Episode, segments: Segment[]) {
     .map((c) => [Math.max(0, (segments[c.startIdx]?.start ?? c.start) - 0.25), (segments[c.endIdx]?.end ?? c.end) + 0.4] as [number, number]), [bundle, segments]);
   const key = topRanges.map((r) => r.join("-")).join("|");
   useEffect(() => {
-    if (ep.videoId && bundle?.clips.length) void api.videoClipWarm(ep.videoId, topRanges).catch(() => {});
+    if (ep.videoId && bundle?.clips.length) {
+      void api.videoClipWarm(ep.videoId, topRanges).catch(() => {});
+      triggerVideoCache(ep.videoId);
+    }
   }, [ep.videoId, key]); // eslint-disable-line react-hooks/exhaustive-deps
 }
 
@@ -59,6 +65,7 @@ export function HighlightsPanel({
   const error = useHighlights((s) => s.error[ep.id]);
   const needsSetup = useHighlights((s) => !!s.needsSetup[ep.id]);
   const liveZh = useJobs((s) => s.translations[ep.id]?.items);
+  const transcriptUpdatedAt = useJobs((s) => s.transcriptUpdatedAt[ep.id]);
   const mergedZh = liveZh ?? zh;
   const { notify, openSettings, isCurrent, playing, playTime } = useStore(useShallow((s) => ({
     notify: s.notify,
@@ -95,6 +102,7 @@ export function HighlightsPanel({
   const startRun = (customIntent?: string) => {
     clearHighlightsError(ep.id);
     setReasking(false);
+    if (ep.videoId) triggerVideoCache(ep.videoId);
     void runHighlights(ep, segments, mergedZh, customIntent ?? intent);
   };
 
@@ -150,7 +158,7 @@ export function HighlightsPanel({
     openMontage(out.map((c) => c.id));
   };
 
-  if (loading) {
+  if (loading && !bundle?.clips.length) {
     return (
       <div className="hl-empty">
         <div className="hl-card-intro">
@@ -231,6 +239,25 @@ export function HighlightsPanel({
           onReask={() => setReasking(!reasking)}
         />
       </div>
+
+      {loading && (
+        <div className="hl-pickbar">
+          <Loader2 size={14} className="spin" />
+          <span className="small">{t("正在继续提取更多高光…")}</span>
+          <span className="spacer" />
+          <button type="button" className="btn ghost sm" onClick={() => stopHighlights(ep.id)}>
+            <Square size={12} fill="currentColor" /> {t("停止")}
+          </button>
+        </div>
+      )}
+
+      {bundle && transcriptUpdatedAt && transcriptUpdatedAt > bundle.createdAt && (
+        <div className="hl-pickbar">
+          <span className="small">{t("字幕已更新，建议重新提取高光")}</span>
+          <span className="spacer" />
+          <button type="button" className="btn primary sm" onClick={() => startRun()}>{t("重新提取")}</button>
+        </div>
+      )}
 
       {reasking && (
         <div className="hl-reask">
@@ -359,23 +386,26 @@ export function SeekHighlights({
 function HighlightMore({ canPick, sortBy, onPick, onSort, onReask }: { canPick: boolean; sortBy: "score" | "time"; onPick: () => void; onSort: () => void; onReask: () => void }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
-    document.addEventListener("pointerdown", away);
-    return () => document.removeEventListener("pointerdown", away);
-  }, [open]);
   const pick = (f: () => void) => () => { setOpen(false); f(); };
   return (
     <div className="menu-wrap" ref={box}>
-      <button type="button" className="icon-btn sm" aria-haspopup="menu" aria-expanded={open} title={t("更多")} aria-label={t("更多")} onClick={() => setOpen(!open)}><MoreHorizontal size={15} /></button>
-      {open && (
-        <div className="menu right" role="menu">
-          {canPick && <button role="menuitem" onClick={pick(onPick)}><Layers size={14} /> {t("自选拼接")}</button>}
-          <button role="menuitem" onClick={pick(onSort)}><ArrowDownUp size={14} /> {sortBy === "score" ? t("按时间顺序") : t("按传播度")}</button>
-          <button role="menuitem" onClick={pick(onReask)}><RefreshCw size={14} /> {t("换方向重选")}</button>
-        </div>
-      )}
+      <Tooltip label={t("更多")} disabled={open}>
+        <button type="button" className="icon-btn sm" aria-haspopup="menu" aria-expanded={open} aria-label={t("更多")} onClick={() => setOpen(!open)}><MoreHorizontal size={15} /></button>
+      </Tooltip>
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={box}
+        align="right"
+        side="bottom"
+        gap={6}
+        className="menu right"
+        role="menu"
+      >
+        {canPick && <button role="menuitem" onClick={pick(onPick)}><Layers size={14} /> {t("自选拼接")}</button>}
+        <button role="menuitem" onClick={pick(onSort)}><ArrowDownUp size={14} /> {sortBy === "score" ? t("按时间顺序") : t("按传播度")}</button>
+        <button role="menuitem" onClick={pick(onReask)}><RefreshCw size={14} /> {t("换方向重选")}</button>
+      </Popover>
     </div>
   );
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-episode"
+description = "Enables the episode command without any pre-configured scope."
+commands.allow = ["episode"]
+
+[[permission]]
+identifier = "deny-episode"
+description = "Denies the episode command without any pre-configured scope."
+commands.deny = ["episode"]

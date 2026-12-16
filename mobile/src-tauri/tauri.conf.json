@@ -1,0 +1,38 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SubCast",
+  "version": "0.1.0",
+  "identifier": "ai.qiaomu.subcast",
+  "build": {
+    "beforeDevCommand": "npm --prefix .. run dev -- --host",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm --prefix .. run build",
+    "frontendDist": "../../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "SubCast",
+        "width": 420,
+        "height": 860,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "shortDescription": "海外播客与 YouTube 双语字幕、AI 问答",
+    "category": "Education"
+  }
+}

@@ -1,12 +1,15 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import MobileApp from "./mobile/MobileApp";
 import "./styles.css";
 import "./polish.css";
 import { IS_MAC } from "./lib/i18n";
+import { initThemeFromCache } from "./lib/theme";
 
 // Only macOS draws its window buttons inside the page (overlay title bar); Windows and Linux have a native title bar.
 document.documentElement.classList.toggle("is-mac", IS_MAC);
+initThemeFromCache();
 
 // Never leave a blank window: show startup failures.
 const showFatal = (msg: string) => {
@@ -22,6 +25,6 @@ window.addEventListener("unhandledrejection", (e) => { if (!benign(e.reason)) sh
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <App />
+    {__MOBILE__ ? <MobileApp /> : <App />}
   </React.StrictMode>,
 );

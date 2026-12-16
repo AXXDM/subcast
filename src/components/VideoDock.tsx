@@ -12,19 +12,22 @@ import { useStore } from "../store";
 import { t } from "../lib/i18n";
 
 interface Slot { ep: Episode; el: HTMLElement; overlay?: React.ReactNode; onUnplayable?: () => void }
-interface Dock { slot: Slot | null; /** The episode playing in the floating window after its page closed. */ floating: { ep: Episode; overlay?: React.ReactNode } | null }
+interface Dock { slot: Slot | null; /** The episode playing in the floating window after its page closed. */ floating: { ep: Episode; overlay?: React.ReactNode; onUnplayable?: () => void } | null }
 export const useVideoDock = create<Dock>(() => ({ slot: null, floating: null }));
 
 /** The episode page's place for its video. Leaving the page while it plays keeps it playing, floating. */
 export function VideoSlot({ ep, overlay, onUnplayable }: Omit<Slot, "el">) {
   const ref = useRef<HTMLDivElement>(null);
+  const latestRef = useRef({ overlay, onUnplayable });
+  latestRef.current = { overlay, onUnplayable };
   useEffect(() => {
     const el = ref.current!;
     useVideoDock.setState({ slot: { ep, el, overlay, onUnplayable }, floating: null });
     return () => {
       const s = useStore.getState();
-      const playing = s.current?.id === ep.id && s.playing;
-      useVideoDock.setState((d) => (d.slot?.el === el ? { slot: null, floating: playing ? { ep, overlay } : null } : d));
+      const active = s.current?.id === ep.id && (s.playing || !!s.loadingSince || s.playWhenReady === ep.id);
+      const { overlay: ov, onUnplayable: unp } = latestRef.current;
+      useVideoDock.setState((d) => (d.slot?.el === el ? { slot: null, floating: active ? { ep, overlay: ov, onUnplayable: unp } : null } : d));
     };
   }, [ep.id]);
   useEffect(() => { useVideoDock.setState((d) => (d.slot?.el === ref.current ? { slot: { ...d.slot!, overlay, onUnplayable } } : d)); }, [overlay, onUnplayable]);
@@ -103,7 +106,7 @@ export function VideoDock() {
   };
   return (
     <div ref={box} className={`video-dock ${slot ? "docked" : "floating"} ${theater ? "theater-host" : ""}`}>
-      <YouTubePlayer key={ep.id} ep={ep} overlay={slot?.overlay ?? floating?.overlay} onUnplayable={slot?.onUnplayable} />
+      <YouTubePlayer key={ep.id} ep={ep} overlay={slot?.overlay ?? floating?.overlay} onUnplayable={slot?.onUnplayable ?? floating?.onUnplayable} />
       {!slot && (
         <div className="video-float-bar">
           <button className="icon-btn sm" title={t("回到这一集")} aria-label={t("回到这一集")} onClick={() => useStore.getState().openEpisode(ep)}><ExternalLink size={14} /></button>

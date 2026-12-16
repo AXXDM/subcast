@@ -1,0 +1,348 @@
+{
+ "title": "AIs might overthrow the government within a year – Paul Christiano",
+ "show": "Dwarkesh Patel",
+ "kind": "youtube",
+ "source": "youtube",
+ "language": "en",
+ "slice": [
+  0,
+  600
+ ],
+ "segments": [
+  {
+   "start": 0.08,
+   "end": 3.36,
+   "text": "My guest today is Paul Christiano. He is the head of the Alignment Research Center."
+  },
+  {
+   "start": 3.36,
+   "end": 15.52,
+   "text": "He recently joined OpenAI’s board. Before that, he was the head of the US Government AI Safety Institute, and before that, he led alignment at OpenAI, where he helped invent RLHF."
+  },
+  {
+   "start": 15.52,
+   "end": 19.76,
+   "text": "Paul, what is your assessment of our situation today?"
+  },
+  {
+   "start": 20.48,
+   "end": 23.84,
+   "text": "A couple things are on my mind, especially over the last few weeks."
+  },
+  {
+   "start": 25.2,
+   "end": 47.04,
+   "text": "Probably the most salient possibility is that we seem to be on this trajectory to build very, very powerful AI, potentially very, very soon. If you asked me, I’d say there’s a reasonable chance that in a year we will produce AI systems much better than humans at almost everything, where humans would have very little chance of competing with them or controlling them."
+  },
+  {
+   "start": 48.08,
+   "end": 65.28,
+   "text": "That’s the first big thing on my mind. I think that puts us in a potentially really dangerous situation, even in the short term. It’s quite likely that if we have a rapid intelligence explosion leading to superintelligence, at some point during that process we’ll be unable to control the AI systems we’re producing."
+  },
+  {
+   "start": 66.96,
+   "end": 72.96,
+   "text": "Then I am worried that it will be very costly and painful for us to slow down during that process."
+  },
+  {
+   "start": 72.96,
+   "end": 78.64,
+   "text": "In part because the security of frontier labs is not strong enough."
+  },
+  {
+   "start": 78.64,
+   "end": 88.08,
+   "text": "I think if we produced very powerful AI and then tried to delay deployment for safety reasons, there is a good chance those systems would leak or be stolen, or the techniques to build them would leak or be stolen."
+  },
+  {
+   "start": 88.08,
+   "end": 97.04,
+   "text": "I think our risk assessment and governance are also probably not mature enough to notice when things are starting to go off the rails and to respond in an appropriate way."
+  },
+  {
+   "start": 97.04,
+   "end": 100.96,
+   "text": "At a high level, that is mostly what is on my mind right now."
+  },
+  {
+   "start": 100.96,
+   "end": 115.68,
+   "text": "We have moved from there being some hypothetical risk at some point in the future to there being a pretty severe risk even over the next 6-12 months. A risk of takeover, of AIs taking over or disempowering humanity within the next 6-12 months?"
+  },
+  {
+   "start": 115.68,
+   "end": 118,
+   "text": "That’s right. Where would you place that risk?"
+  },
+  {
+   "start": 118,
+   "end": 124.24,
+   "text": "I would say we are looking more like a 10% risk than a 1% risk over the next year."
+  },
+  {
+   "start": 124.88,
+   "end": 135.6,
+   "text": "I think if you said AI developers will move full speed ahead without taking precautions that would significantly slow them down, you’re looking at significantly more than a 10% risk."
+  },
+  {
+   "start": 136.4,
+   "end": 144.48,
+   "text": "I think we’re looking at something like maybe a 1/3 chance that we have superintelligence within one year on the current development trajectory, if we do not slow."
+  },
+  {
+   "start": 144.48,
+   "end": 147.6,
+   "text": "If you believe that, things just look very dire holistically."
+  },
+  {
+   "start": 147.6,
+   "end": 150.8,
+   "text": "From almost any perspective, you’re like, \"That would be crazy.\""
+  },
+  {
+   "start": 150.8,
+   "end": 152.8,
+   "text": "Lots of things are going to go wrong if that happens."
+  },
+  {
+   "start": 152.8,
+   "end": 155.84,
+   "text": "It is pretty likely we’re going to need to, in some way, slow that process."
+  },
+  {
+   "start": 155.84,
+   "end": 160.32,
+   "text": "There’s very little chance we’re going to make that transition in a way that looks smooth."
+  },
+  {
+   "start": 160.32,
+   "end": 173.76,
+   "text": "What is it that you’re imagining happening over the next year, from the systems we have right now to the systems you expect over the next year? What evidence have you seen that makes it a live possibility that very crazy things happen over the next year?"
+  },
+  {
+   "start": 175.04,
+   "end": 197.12,
+   "text": "For the very short term, the main worry on my mind is that the process of AI development itself is increasingly automated, and that automation then results in rapid increases in the quality and quantity of labor applied to AI R&D. So changes in AI capabilities that you might have thought would take four or six years might instead get compressed into a very short time period."
+  },
+  {
+   "start": 197.84,
+   "end": 212.08,
+   "text": "I don’t want to overemphasize any one data point, and I do want to spend some time talking about the limitations of what we actually know. I do think a natural response to the situation is to say, \"We need to figure out what is going on.\" It is plausible enough that it is an urgent priority to understand if we are three months or six months or 12"
+  },
+  {
+   "start": 212.08,
+   "end": 214.88,
+   "text": "months away from AI that could overthrow the government, which I think is the situation."
+  },
+  {
+   "start": 214.88,
+   "end": 217.28,
+   "text": "I think that is the obvious top priority right now."
+  },
+  {
+   "start": 217.28,
+   "end": 221.28,
+   "text": "It is insane if we are six months away from AI systems that can overthrow the government."
+  },
+  {
+   "start": 221.28,
+   "end": 230.64,
+   "text": "Whether you’re concerned about misalignment or abuse by a company, that is just holistically an extremely important fact about the world, in order to do our jobs and protect Americans."
+  },
+  {
+   "start": 230.64,
+   "end": 235.44,
+   "text": "So that’s one thing. I want to talk about the limitations and the need for more evidence."
+  },
+  {
+   "start": 235.44,
+   "end": 246.4,
+   "text": "But in terms of what we know right now: first, if you had asked me one year ago, I would have said we are on a trajectory where recursive self-improvement looks fairly likely."
+  },
+  {
+   "start": 246.4,
+   "end": 255.36,
+   "text": "We’re seeing very rapid progress on AI systems, including for things like computer science research, software engineering, and debugging machine learning runs."
+  },
+  {
+   "start": 255.36,
+   "end": 259.84,
+   "text": "In all the steps involved in AI development, we are seeing extremely rapid progress."
+  },
+  {
+   "start": 260.8,
+   "end": 271.12,
+   "text": "In principle, it does seem like that rapid progress should allow you to automate further AI development. That has, for decades, seemed like the likely outcome of this technology. It has seemed like the trajectory it’s been on."
+  },
+  {
+   "start": 271.76,
+   "end": 280.16,
+   "text": "If I look back at my history of AI predictions, I’m generally very happy with many of the things I wrote. But the most obvious way I’ve been wrong is that things have moved way faster than I anticipated, especially on these technologies."
+  },
+  {
+   "start": 281.28,
+   "end": 284.32,
+   "text": "That was true a year ago, without any recent data points."
+  },
+  {
+   "start": 285.52,
+   "end": 296.72,
+   "text": "There are two big things that have happened over the last two months that, for me, have been large updates about how quickly this could go. One of them has been the level of performance of AI systems on computer science and math research tasks."
+  },
+  {
+   "start": 301.04,
+   "end": 318.8,
+   "text": "Over roughly the last month, we have seen hundreds of results in math coming out of recent OpenAI systems, as well as Anthropic systems. If you had taken the last month and said that was a decade of progress, it would have been an unusually productive decade."
+  },
+  {
+   "start": 318.8,
+   "end": 322.56,
+   "text": "The last month of results is a lot of results for a decade."
+  },
+  {
+   "start": 322.56,
+   "end": 334.88,
+   "text": "So if you are wondering what AI systems are generally capable of on tasks where humans are thinking about algorithms and how to make algorithms better, we just got this incredible data point saying it is actually possible in one month to have a decade of progress."
+  },
+  {
+   "start": 334.88,
+   "end": 338.64,
+   "text": "The thing we have always been worried about is that maybe that will happen in machine learning."
+  },
+  {
+   "start": 338.64,
+   "end": 342.16,
+   "text": "There are reasons machine learning is harder than other parts of computer science."
+  },
+  {
+   "start": 342.16,
+   "end": 346,
+   "text": "It is more messy and empirical. It involves compute bottlenecks."
+  },
+  {
+   "start": 346,
+   "end": 349.04,
+   "text": "But we are also seeing extremely strong performance on other aspects."
+  },
+  {
+   "start": 349.04,
+   "end": 363.12,
+   "text": "We’re seeing really good software engineering performance, maybe lagging behind mathematics, but not by that far. We’re seeing good performance on other aspects of machine learning. My guess, if you had asked me a month ago, would have been that machine learning lags something like one year behind math."
+  },
+  {
+   "start": 363.12,
+   "end": 366.64,
+   "text": "So I am very scared of seeing something like 10 years of ideas in machine learning"
+  },
+  {
+   "start": 369.04,
+   "end": 373.68,
+   "text": "in the relatively near future. That was the situation a month ago."
+  },
+  {
+   "start": 374.24,
+   "end": 384.32,
+   "text": "The main update over the last few days has been reporting from Anthropic and METR on the net effect of AI systems on Anthropic’s rate of progress."
+  },
+  {
+   "start": 387.2,
+   "end": 392.96,
+   "text": "We could talk about where exactly the evidence quality is on this, because I think that’s one of the big questions. We don’t really know what’s going on."
+  },
+  {
+   "start": 392.96,
+   "end": 412.48,
+   "text": "One of the big themes I’ll be pushing on is just that it is very hard to tell publicly what’s going on. But we are seeing data consistent with the pace of AI progress having roughly doubled over the last 6-12 months, even including the effects of diminishing returns and compute bottlenecks. Unfortunately, most of what we have to go on"
+  },
+  {
+   "start": 412.48,
+   "end": 416.24,
+   "text": "in the METR and Anthropic reporting is METR saying, \"We had some conclusions."
+  },
+  {
+   "start": 416.24,
+   "end": 420,
+   "text": "We promise we have a full report, but the entire report has been redacted.\""
+  },
+  {
+   "start": 420.72,
+   "end": 424.16,
+   "text": "Benchmark scores are a terrible way to assess the overall rate of progress."
+  },
+  {
+   "start": 424.16,
+   "end": 437.52,
+   "text": "There are a bunch of much more smoothly varying metrics recorded internally through the AI development process, where we understand better how they work: what is happening with pre-training perplexity, what is happening with the performance and compute efficiency of RL algorithms."
+  },
+  {
+   "start": 438.48,
+   "end": 457.6,
+   "text": "The claim from METR and Anthropic is that METR looked at all of that data and said it paints the same picture as this very noisy benchmark data. They also looked at inputs and said, \"If you look at the actual production function, how much research time and how much compute went into these training runs, those are also consistent with this story of what we are seeing as ML automation.\""
+  },
+  {
+   "start": 458.96,
+   "end": 462.88,
+   "text": "Mostly we just have them saying that, which is not a very good situation."
+  },
+  {
+   "start": 462.88,
+   "end": 474.32,
+   "text": "But against this backdrop of thinking this already looked fairly likely to happen, we are seeing this evidence from OpenAI suggesting that it is reasonably likely to happen in something like the next 6-12 months, if machine learning does not lag that far behind math."
+  },
+  {
+   "start": 474.32,
+   "end": 485.76,
+   "text": "Then you are seeing data which is, if noisy, roughly exactly the data you would expect to see 6-12 months before producing superintelligence. There are just a lot of sources of evidence suggesting that at least this should not be a surprise."
+  },
+  {
+   "start": 485.76,
+   "end": 488.4,
+   "text": "If we produce superintelligence in one year, we could debate the probability."
+  },
+  {
+   "start": 488.4,
+   "end": 496.72,
+   "text": "Is that 90% or 50% or 10%? But I think at this point, there is no way anyone could say that was a really surprising, trend-breaking development."
+  },
+  {
+   "start": 496.72,
+   "end": 500.88,
+   "text": "We are seeing exactly the set of metrics you would expect to see 6-12 months in advance."
+  },
+  {
+   "start": 500.88,
+   "end": 523.2,
+   "text": "It’s hard to think of anything else you would expect to see at this range before superintelligence. Generally, how do you think about our situation in the world where things go this fast? If we actually have this trajectory of capabilities progress, if you actually see many years of AI progress compressed into a short period of time, and possibly more than that, it is really quite likely"
+  },
+  {
+   "start": 523.2,
+   "end": 543.36,
+   "text": "that something very disruptive will happen. It’s fairly likely the government will be overthrown, fairly likely many people will die. I do think the probability of seeing that kind of extremely rapid progress driven by recursive self-improvement over the next 6-12 months is reasonably high. So there’s a reasonable chance right now that"
+  },
+  {
+   "start": 543.36,
+   "end": 564.4,
+   "text": "we’re in a world where, in six months, there’s a disaster that kills very large numbers of people, or where the government is overthrown. Maybe a really important general point is that if we do a good job, we may observe the danger increasing over that time period."
+  },
+  {
+   "start": 564.4,
+   "end": 578.72,
+   "text": "As we’re building AI systems, we can maybe tell whether they are adequately controlled and how quickly the capabilities are improving. But in order for that to actually translate into stopping in a way that is non-disastrous, you need a couple of things to go right."
+  },
+  {
+   "start": 578.72,
+   "end": 583.12,
+   "text": "It needs to be the case that you’re able to tell the systems are not well controlled."
+  },
+  {
+   "start": 583.12,
+   "end": 587.36,
+   "text": "It also needs to be the case that if you stop, that fixes the problem."
+  },
+  {
+   "start": 587.36,
+   "end": 607.12,
+   "text": "On the second bucket, probably the single most likely negative scenario is that developers proceed and recognize that they have a serious problem. But at the time they recognize it — maybe they’ve produced a powerful AI they can’t adequately control — both the algorithms to develop that AI and quite possibly the weights of"
+  }
+ ]
+}

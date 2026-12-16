@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-aligner-status"
+description = "Enables the aligner_status command without any pre-configured scope."
+commands.allow = ["aligner_status"]
+
+[[permission]]
+identifier = "deny-aligner-status"
+description = "Denies the aligner_status command without any pre-configured scope."
+commands.deny = ["aligner_status"]

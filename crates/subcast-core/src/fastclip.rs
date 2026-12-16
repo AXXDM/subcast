@@ -81,23 +81,35 @@ pub fn covering(fr: &[Fragment], start: f64, end: f64) -> &[Fragment] {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct Pair { video: String, audio: String, #[serde(default)] headers: Vec<(String, String)> }
+struct Pair {
+    video: String,
+    audio: String,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+    #[serde(default)]
+    from_innertube: bool,
+}
 
-/// The best H.264 video up to `max_h` and the best AAC audio, as direct addresses (cached until they expire).
-async fn resolve(ytdlp: &Path, video_id: &str, max_h: u32) -> Result<Pair> {
-    let key = format!("{video_id}|dash{max_h}");
-    // One yt-dlp run per video at a time: a warm-up and a download asking together share its answer.
-    let lock = {
-        static LOCKS: once_cell::sync::Lazy<parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = once_cell::sync::Lazy::new(Default::default);
-        LOCKS.lock().entry(key.clone()).or_default().clone()
-    };
-    let _held = lock.lock().await;
-    if let Some(p) = asr::streams::get(&key).and_then(|j| serde_json::from_str::<Pair>(&j).ok()) { return Ok(p); }
+static SIDX_CACHE: once_cell::sync::Lazy<parking_lot::Mutex<Vec<(String, Vec<u8>, Index)>>> =
+    once_cell::sync::Lazy::new(Default::default);
+
+fn cached_sidx(url: &str) -> Option<(Vec<u8>, Index)> {
+    SIDX_CACHE.lock().iter().find(|(u, _, _)| u == url).map(|(_, b, i)| (b.clone(), i.clone()))
+}
+
+fn put_sidx(url: String, init: Vec<u8>, ix: Index) {
+    let mut g = SIDX_CACHE.lock();
+    g.retain(|(u, _, _)| u != &url);
+    if g.len() >= 64 { g.remove(0); }
+    g.push((url, init, ix));
+}
+
+async fn resolve_ytdlp(ytdlp: &Path, video_id: &str, max_h: u32) -> Result<Pair> {
     let info: serde_json::Value = asr::with_bot_fallback(|extra| async move {
         let mut cmd = asr::ytdlp_command(ytdlp);
         cmd.args(["-j", "--no-playlist", "--no-warnings"]).args(&extra).arg(format!("https://www.youtube.com/watch?v={video_id}"));
         let out = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output()).await.map_err(|_| anyhow!("获取视频地址超时"))?.context("无法启动 yt-dlp")?;
-        serde_json::from_slice(&out.stdout).map_err(|_| anyhow!("无法获取视频地址：{}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("").chars().take(200).collect::<String>()))
+        serde_json::from_slice(&out.stdout).map_err(|_| anyhow!("无法获取视频地址：{}", asr::pick_ytdlp_error(&out.stderr).chars().take(200).collect::<String>()))
     }).await?;
     let formats = info["formats"].as_array().cloned().unwrap_or_default();
     let https = |f: &&serde_json::Value| f["protocol"].as_str() == Some("https") && f["url"].is_string();
@@ -115,7 +127,32 @@ async fn resolve(ytdlp: &Path, video_id: &str, max_h: u32) -> Result<Pair> {
         .max_by_key(|f| (asr::audio_rank(f), (f["abr"].as_f64().unwrap_or(0.0) * 10.0) as i64, !f["format_id"].as_str().unwrap_or("").contains("drc")))
         .and_then(|f| f["url"].as_str().map(String::from))
         .ok_or_else(|| anyhow!("这个视频没有可分段下载的音频"))?;
-    let pair = Pair { video, audio, headers };
+    Ok(Pair { video, audio, headers, from_innertube: false })
+}
+
+/// The best H.264 video up to `max_h` and the best AAC audio, as direct addresses (cached until they expire).
+/// Tries native InnerTube first (~0.5 s vs ~20 s for yt-dlp cold start), falling back to yt-dlp.
+async fn resolve(data: &Path, ytdlp: Option<&Path>, video_id: &str, max_h: u32, skip_innertube: bool) -> Result<Pair> {
+    let key = format!("{video_id}|dash{max_h}");
+    // One resolve per video at a time: a warm-up and a download asking together share its answer.
+    let lock = {
+        static LOCKS: once_cell::sync::Lazy<parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = once_cell::sync::Lazy::new(Default::default);
+        LOCKS.lock().entry(key.clone()).or_default().clone()
+    };
+    let _held = lock.lock().await;
+    if !skip_innertube {
+        if let Some(p) = asr::streams::get(&key).and_then(|j| serde_json::from_str::<Pair>(&j).ok()) { return Ok(p); }
+        if let Some((video, audio, headers)) = crate::youtube::adaptive_pair(video_id, max_h).await {
+            let pair = Pair { video, audio, headers, from_innertube: true };
+            asr::streams::put(&key, &serde_json::to_string(&pair)?);
+            return Ok(pair);
+        }
+    }
+    let bin = match ytdlp {
+        Some(b) => b.to_path_buf(),
+        None => asr::ytdlp(data).await?,
+    };
+    let pair = resolve_ytdlp(&bin, video_id, max_h).await?;
     // Cached as JSON; the stored text still carries the addresses' `expire=`, which sets how long it is kept.
     asr::streams::put(&key, &serde_json::to_string(&pair)?);
     Ok(pair)
@@ -129,7 +166,9 @@ async fn range(url: &str, headers: &[(String, String)], a: u64, b: u64, cancel: 
         let mut req = net::client().get(url).header("Range", format!("bytes={a}-{b}"));
         // yt-dlp's browser headers (Sec-Fetch-Mode: navigate, text/html Accept) get 403 on range requests; only
         // headers that describe the media request itself go along.
-        for (k, v) in headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("Origin") || k.eq_ignore_ascii_case("Referer")) { req = req.header(k.as_str(), v.as_str()); }
+        for (k, v) in headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("Origin") || k.eq_ignore_ascii_case("Referer") || k.eq_ignore_ascii_case("User-Agent")) {
+            req = req.header(k.as_str(), v.as_str());
+        }
         match req.send().await {
             Ok(r) if r.status().is_success() => match r.bytes().await {
                 Ok(bytes) if bytes.len() as u64 == b - a + 1 => return Ok(bytes.to_vec()),
@@ -144,9 +183,10 @@ async fn range(url: &str, headers: &[(String, String)], a: u64, b: u64, cancel: 
     Err(last.unwrap_or_else(|| anyhow!("下载失败")))
 }
 
-/// Downloads the init segment and the fragments covering `[start, end]` into `out` (a playable fragmented MP4).
-/// Returns the time (in the source) where `out` begins.
-async fn fetch_stretch(url: &str, headers: &[(String, String)], start: f64, end: f64, out: &Path, cancel: &AtomicBool, got: &AtomicU64, total: &AtomicU64) -> Result<f64> {
+async fn fetch_index_cached(url: &str, headers: &[(String, String)], cancel: &AtomicBool) -> Result<(Vec<u8>, Index)> {
+    if let Some(hit) = cached_sidx(url) {
+        return Ok(hit);
+    }
     let mut want = 256 * 1024u64;
     let (head, index) = loop {
         let head = range(url, headers, 0, want - 1, cancel).await?;
@@ -156,6 +196,15 @@ async fn fetch_stretch(url: &str, headers: &[(String, String)], start: f64, end:
             Err(_) => bail!("视频没有分段索引"),
         }
     };
+    let init = head[..index.init_end as usize].to_vec();
+    put_sidx(url.to_string(), init.clone(), index.clone());
+    Ok((init, index))
+}
+
+/// Downloads the init segment and the fragments covering `[start, end]` into `out` (a playable fragmented MP4).
+/// Returns the time (in the source) where `out` begins.
+async fn fetch_stretch(url: &str, headers: &[(String, String)], start: f64, end: f64, out: &Path, cancel: &AtomicBool, got: &AtomicU64, total: &AtomicU64) -> Result<f64> {
+    let (init, index) = fetch_index_cached(url, headers, cancel).await?;
     let frs = covering(&index.fragments, start, end);
     let (first, last) = (frs.first().ok_or_else(|| anyhow!("找不到这一段"))?, frs.last().unwrap());
     let (a, b) = (first.offset, last.offset + last.size - 1);
@@ -171,25 +220,179 @@ async fn fetch_stretch(url: &str, headers: &[(String, String)], start: f64, end:
         .collect::<Vec<_>>().await
         .into_iter().collect::<Result<_>>()?;
     parts.sort_by_key(|p| p.0);
-    let mut file = Vec::with_capacity((index.init_end + b - a + 1) as usize);
-    file.extend_from_slice(&head[..index.init_end as usize]);
+    let mut file = Vec::with_capacity(init.len() + (b - a + 1) as usize);
+    file.extend_from_slice(&init);
     for (_, p) in parts { file.extend_from_slice(&p); }
     tokio::fs::write(out, file).await?;
     Ok(first.start)
 }
 
-/// Resolves the addresses ahead of time (the slow part, ~30 s), so cutting a clip later only downloads.
+async fn stream_total_bytes(url: &str, headers: &[(String, String)], cancel: &AtomicBool) -> Result<u64> {
+    if cancel.load(Ordering::Relaxed) { bail!("已取消"); }
+    let mut req = net::client().get(url).header("Range", "bytes=0-0");
+    for (k, v) in headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("Origin") || k.eq_ignore_ascii_case("Referer") || k.eq_ignore_ascii_case("User-Agent")) {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let r = req.send().await?;
+    if r.status().as_u16() == 403 { bail!("视频地址已失效"); }
+    if !r.status().is_success() { bail!("请求失败（{}）", r.status().as_u16()); }
+    r.headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit('/').next())
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| anyhow!("无法获取视频总大小"))
+}
+
+/// Fast YouTube audio-only download via native InnerTube (`adaptive_audio`), falling back to callers on failure.
+pub async fn download_youtube_audio(
+    video_id: &str,
+    out: &Path,
+    cancel: &AtomicBool,
+    on_progress: impl Fn(f64) + Send + Sync,
+) -> Result<()> {
+    let (url, headers) = crate::youtube::adaptive_audio(video_id)
+        .await
+        .ok_or_else(|| anyhow!("未能快速获取音频流"))?; // i18n-ignore
+    let (got, total) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let done = Arc::new(AtomicBool::new(false));
+    let fetch = async {
+        let r = download_full_stream(&url, &headers, out, cancel, &got, &total).await;
+        done.store(true, Ordering::Relaxed);
+        r
+    };
+    let report = async {
+        while !done.load(Ordering::Relaxed) {
+            let t = total.load(Ordering::Relaxed);
+            if t > 0 {
+                on_progress((got.load(Ordering::Relaxed) as f64 / t as f64).min(0.99));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    };
+    let (res, _) = tokio::join!(fetch, report);
+    res
+}
+
+/// Bounded connections for background full-video caching so it never saturates live video streaming.
+const BG_CACHE_CONNECTIONS: usize = 3;
+
+async fn download_full_stream(url: &str, headers: &[(String, String)], out: &Path, cancel: &AtomicBool, got: &AtomicU64, total: &AtomicU64) -> Result<()> {
+    let size = stream_total_bytes(url, headers, cancel).await?;
+    total.fetch_add(size, Ordering::Relaxed);
+    let chunk_size = 2 << 20;
+    let chunks: Vec<(u64, u64)> = (0..).map(|k| k * chunk_size).take_while(|s| *s < size).map(|s| (s, (s + chunk_size - 1).min(size - 1))).collect();
+    use tokio::io::AsyncWriteExt;
+    let mut f = tokio::fs::File::create(out).await?;
+    // `.buffered()` preserves chunk order while keeping memory bounded to at most BG_CACHE_CONNECTIONS * 2 MiB.
+    let mut st = stream::iter(chunks)
+        .map(|(s, e)| range(url, headers, s, e, cancel))
+        .buffered(BG_CACHE_CONNECTIONS);
+    while let Some(part) = st.next().await {
+        let bytes = part?;
+        got.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        f.write_all(&bytes).await?;
+    }
+    f.flush().await?;
+    Ok(())
+}
+
+async fn cleanup_stale_vcache_dirs(work_root: &Path) {
+    let Ok(mut rd) = tokio::fs::read_dir(work_root).await else { return };
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 60);
+    while let Ok(Some(e)) = rd.next_entry().await {
+        if !e.file_name().to_string_lossy().starts_with("vcache-") { continue; }
+        let stale = e.metadata().await.ok().and_then(|m| m.modified().ok()).is_some_and(|t| t < cutoff);
+        if stale { let _ = tokio::fs::remove_dir_all(e.path()).await; }
+    }
+}
+
+/// Downloads the full video + original audio gently in sequence and stream-copies into `dest` (.mp4).
+pub async fn download_full_video(
+    data: &Path,
+    ffmpeg: &Path,
+    video_id: &str,
+    max_h: u32,
+    dest: &Path,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: impl FnMut(f64),
+) -> Result<()> {
+    cleanup_stale_vcache_dirs(&data.join("work")).await;
+    for skip_innertube in [false, true] {
+        let pair = resolve(data, None, video_id, max_h, skip_innertube).await?;
+        let work = data.join("work").join(format!("vcache-{}", uuid::Uuid::new_v4().simple()));
+        tokio::fs::create_dir_all(&work).await?;
+        let res = async {
+            let (vp, ap) = (work.join("v.mp4"), work.join("a.m4a"));
+            let (got, total) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+            let done = Arc::new(AtomicBool::new(false));
+            let fetch = async {
+                let r = async {
+                    download_full_stream(&pair.video, &pair.headers, &vp, &cancel, &got, &total).await?;
+                    download_full_stream(&pair.audio, &pair.headers, &ap, &cancel, &got, &total).await
+                }.await;
+                done.store(true, Ordering::Relaxed);
+                r
+            };
+            let report = async {
+                while !done.load(Ordering::Relaxed) {
+                    let (g, t) = (got.load(Ordering::Relaxed), total.load(Ordering::Relaxed).max(1));
+                    on_progress((g as f64 / t as f64).min(0.95));
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+            };
+            let (fetched, ()) = tokio::join!(fetch, report);
+            fetched?;
+            on_progress(0.97);
+            let tmp = work.join("mux.mp4");
+            let mut cmd = tokio::process::Command::new(ffmpeg);
+            #[cfg(windows)]
+            { cmd.creation_flags(0x08000000); }
+            cmd.kill_on_drop(true)
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&vp)
+                .arg("-i")
+                .arg(&ap)
+                .args(["-c", "copy", "-movflags", "+faststart"])
+                .arg(&tmp);
+            let status = cmd.status().await.context("无法启动 ffmpeg")?;
+            if !status.success() { bail!("合并视频流失败"); }
+            if let Some(p) = dest.parent() { tokio::fs::create_dir_all(p).await?; }
+            if tokio::fs::rename(&tmp, dest).await.is_err() {
+                tokio::fs::copy(&tmp, dest).await?;
+            }
+            on_progress(1.0);
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        let _ = tokio::fs::remove_dir_all(&work).await;
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
+            Err(e) if !skip_innertube && (pair.from_innertube || e.to_string().contains("视频地址已失效")) => {
+                asr::streams::forget(&format!("{video_id}|dash{max_h}"));
+                continue;
+            }
+            Err(e) => {
+                asr::streams::forget(&format!("{video_id}|dash{max_h}"));
+                return Err(e);
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Resolves the addresses ahead of time, so cutting a clip later only downloads.
 pub async fn warm(data: &Path, video_id: &str) -> Result<()> {
-    let bin = asr::ytdlp(data).await?;
-    resolve(&bin, video_id, 1080).await.map(|_| ())
+    resolve(data, None, video_id, 1080, false).await.map(|_| ())
 }
 
 /// `[start, end]` of `video_id` at `dest`: the picture copied from the keyframe before `start` (see
-/// `mux_copy`), with the lead recorded beside it. An address that answers 403 (YouTube sometimes hands out
-/// ones that can't be fetched directly) is resolved again once before giving up.
+/// `mux_copy`), with the lead recorded beside it. An address that answers 403 or fails on InnerTube
+/// resolves again via yt-dlp before giving up.
 pub async fn fetch_section(
     data: &Path,
-    ytdlp: &Path,
+    ytdlp: Option<&Path>,
     ffmpeg: &Path,
     video_id: &str,
     start: f64,
@@ -198,9 +401,9 @@ pub async fn fetch_section(
     cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(f64, &str),
 ) -> Result<()> {
-    match fetch_once(data, ytdlp, ffmpeg, video_id, start, end, dest, cancel.clone(), &mut on_progress).await {
-        Err(e) if !cancel.load(Ordering::Relaxed) && e.to_string().contains("视频地址已失效") => {
-            fetch_once(data, ytdlp, ffmpeg, video_id, start, end, dest, cancel, &mut on_progress).await
+    match fetch_once(data, ytdlp, ffmpeg, video_id, start, end, dest, false, cancel.clone(), &mut on_progress).await {
+        Err(e) if !cancel.load(Ordering::Relaxed) && (e.to_string().contains("视频地址已失效") || e.to_string().contains("403")) => {
+            fetch_once(data, ytdlp, ffmpeg, video_id, start, end, dest, true, cancel, &mut on_progress).await
         }
         r => r,
     }
@@ -209,18 +412,19 @@ pub async fn fetch_section(
 #[allow(clippy::too_many_arguments)]
 async fn fetch_once(
     data: &Path,
-    ytdlp: &Path,
+    ytdlp: Option<&Path>,
     ffmpeg: &Path,
     video_id: &str,
     start: f64,
     end: f64,
     dest: &Path,
+    skip_innertube: bool,
     cancel: Arc<AtomicBool>,
     on_progress: &mut impl FnMut(f64, &str),
 ) -> Result<()> {
-    // Resolving can take ~30 s the first time: the bar keeps creeping (a slowing curve) instead of sitting at 0.
+    // Resolving is ~0.5 s with InnerTube, or ~20 s with yt-dlp fallback.
     let pair = {
-        let fut = resolve(ytdlp, video_id, 1080);
+        let fut = resolve(data, ytdlp, video_id, 1080, skip_innertube);
         tokio::pin!(fut);
         let started = std::time::Instant::now();
         loop {
@@ -228,7 +432,7 @@ async fn fetch_once(
                 r = &mut fut => break r?,
                 _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {
                     let t = started.elapsed().as_secs_f64();
-                    on_progress(0.3 * (1.0 - (-t / 14.0).exp()), "第一次剪这个视频，正在解析视频地址…");
+                    on_progress(0.3 * (1.0 - (-t / 14.0).exp()), "正在解析视频地址…");
                 }
             }
         }
@@ -327,7 +531,7 @@ mod tests {
         let ffmpeg = crate::videoclip::find_ffmpeg(&data).unwrap();
         let dest = std::env::temp_dir().join("subcast-fast-test.mp4");
         let t = std::time::Instant::now();
-        fetch_section(&data, &ytdlp, &ffmpeg, "xgAJkGC89rM", 541.39, 571.39, &dest, Arc::new(AtomicBool::new(false)), |p, m| eprintln!("T+{:.1}s {p:.2} {m}", t.elapsed().as_secs_f64())).await.unwrap();
+        fetch_section(&data, Some(&ytdlp), &ffmpeg, "xgAJkGC89rM", 541.39, 571.39, &dest, Arc::new(AtomicBool::new(false)), |p, m| eprintln!("T+{:.1}s {p:.2} {m}", t.elapsed().as_secs_f64())).await.unwrap();
         eprintln!("took {:?}, {} bytes", t.elapsed(), std::fs::metadata(&dest).unwrap().len());
     }
 }

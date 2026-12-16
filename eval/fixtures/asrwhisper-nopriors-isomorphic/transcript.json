@@ -1,0 +1,543 @@
+{
+ "title": "Powering AI-Driven Drug Discovery with President of Isomorphic Labs Max Jaderberg",
+ "show": "No Priors: Artificial Intelligence | Technology | Startups",
+ "kind": "asr",
+ "source": "whisper",
+ "language": "en",
+ "slice": [
+  0,
+  600
+ ],
+ "segments": [
+  {
+   "start": 0,
+   "end": 4.32,
+   "text": "The large part of the industry makes medicines is this very empirically driven process."
+  },
+  {
+   "start": 4.32,
+   "end": 14.6,
+   "text": "Where things really fail is in the clinic because we never could see the problems until we get to the point where we put these drugs in patients and we say, oh no, like there's toxicity that we didn't account for."
+  },
+  {
+   "start": 14.6,
+   "end": 19.92,
+   "text": "And so the really big opportunity is to have much more of that understanding before you go into patients."
+  },
+  {
+   "start": 19.92,
+   "end": 22.4,
+   "text": "How can we bring all of that drug discovery work onto a computer?"
+  },
+  {
+   "start": 22.4,
+   "end": 24.2,
+   "text": "So, how can we get out of the real world?"
+  },
+  {
+   "start": 24.2,
+   "end": 33.14,
+   "text": "I'd be really disappointed if we fast-forward even five years time, like the predictive understanding of disease biology has not stepped change in like a massive way."
+  },
+  {
+   "start": 33.14,
+   "end": 39.34,
+   "text": "Do you have a prediction on when you think, for example, 80% of human cancers will be treatable?"
+  },
+  {
+   "start": 39.34,
+   "end": 48.06,
+   "text": "Sedando priors were joined by Max Yadberg."
+  },
+  {
+   "start": 48.06,
+   "end": 52.26,
+   "text": "Max is the president and part of the founding team of Isomorphic Labs."
+  },
+  {
+   "start": 52.26,
+   "end": 61.14,
+   "text": "Isomorphic is backed by alphabet and a variety of other investors and its goal is to solve all disease, which is very exciting."
+  },
+  {
+   "start": 61.14,
+   "end": 70.62,
+   "text": "As a topic, we're going to talk a little bit about the role of AI in the future of biofarma, human health, longevity, and Max, of course, has a background in machine learning."
+  },
+  {
+   "start": 70.62,
+   "end": 73.22,
+   "text": "He has a PhD in the topic working on machine vision."
+  },
+  {
+   "start": 73.22,
+   "end": 78.34,
+   "text": "Eventually, he sold a company to Google DeepMind, rose up the ranks there and now is president of Isomorphic."
+  },
+  {
+   "start": 78.34,
+   "end": 80.34,
+   "text": "So, very excited to have this conversation."
+  },
+  {
+   "start": 80.34,
+   "end": 82.34,
+   "text": "Max, thank you so much for joining us at Antipriors."
+  },
+  {
+   "start": 82.34,
+   "end": 84.34,
+   "text": "No, such a pleasure to be here. Thank you."
+  },
+  {
+   "start": 84.34,
+   "end": 90.34,
+   "text": "Isomorphic, I think, is one of the more fascinating companies right now that's happening in technology in general."
+  },
+  {
+   "start": 90.34,
+   "end": 103.9,
+   "text": "Alphabet is a major shareholder, and sort of sponsor, Demis, who pioneered a lot of models at DeepMind and other places, which I believe you sold a company to before, really helped with the inception and set up and now running out of the company."
+  },
+  {
+   "start": 103.9,
+   "end": 110.66,
+   "text": "And you folks are tackling one of the biggest problems that's left for humanity to tackle, which is human health."
+  },
+  {
+   "start": 110.66,
+   "end": 115.94,
+   "text": "Could you tell me a bit about how you came to work on this company and what was the motive force to starting it?"
+  },
+  {
+   "start": 115.94,
+   "end": 119.34,
+   "text": "I was part of the founding team of Isomorphic Labs."
+  },
+  {
+   "start": 119.34,
+   "end": 121.82,
+   "text": "I was a DeepMind for a long time beforehand."
+  },
+  {
+   "start": 121.82,
+   "end": 131.54,
+   "text": "Personally, I was working on early days of generative models, language models, DeepMind force, my learning, all of the big game playing challenge problems."
+  },
+  {
+   "start": 131.54,
+   "end": 135.5,
+   "text": "Those were my jam, my AlphaGo Alpha Star."
+  },
+  {
+   "start": 135.5,
+   "end": 142.14,
+   "text": "And it got to the point where we were going after these like, quote unquote, impossible problems at that point in time."
+  },
+  {
+   "start": 142.14,
+   "end": 144.94,
+   "text": "This is probably 2018, '19."
+  },
+  {
+   "start": 144.94,
+   "end": 147.38,
+   "text": "It's like game playing and AI beat video games."
+  },
+  {
+   "start": 147.38,
+   "end": 152.94,
+   "text": "Exactly. At that point in time, we were still trying to prove to the world that AI was even a thing, right?"
+  },
+  {
+   "start": 152.94,
+   "end": 156.22,
+   "text": "And so we were going after these impossible problems."
+  },
+  {
+   "start": 156.22,
+   "end": 161.22,
+   "text": "And I could see firsthand, just systematically how to solve these."
+  },
+  {
+   "start": 161.22,
+   "end": 174.1,
+   "text": "And it got to the point for me personally where it's like, okay, sure, we're not at AGI yet, but we clearly have this amazing set of technologies in deep learning and reinforcement learning."
+  },
+  {
+   "start": 174.1,
+   "end": 178.18,
+   "text": "And what are the problems we really need to be focusing this stuff on?"
+  },
+  {
+   "start": 178.18,
+   "end": 181.34,
+   "text": "And I was thinking all of this, of course, Demis was thinking all of this."
+  },
+  {
+   "start": 181.34,
+   "end": 186.9,
+   "text": "The same time we're seeing the Alpha Fold results, the first embers of that starting to emerge."
+  },
+  {
+   "start": 186.9,
+   "end": 197.14,
+   "text": "And really starting to see, for us, this was the first proof of concepts that you could get a deep learning model that generalizes in a meaningful space in biology."
+  },
+  {
+   "start": 197.14,
+   "end": 212.3,
+   "text": "And so that was really the proof of concepts that gave us conviction that actually now is the right time to go after this, the big mission of changing the way that we think about human health, going after solving all disease."
+  },
+  {
+   "start": 212.3,
+   "end": 215.7,
+   "text": "And that's going to take a really substantial effort."
+  },
+  {
+   "start": 215.7,
+   "end": 224.42,
+   "text": "And that warrants its own company, its own culture, specific people of different disciplines coming together for this and the ability to run really fast on that."
+  },
+  {
+   "start": 224.42,
+   "end": 228.3,
+   "text": "And so that was the genesis of isomorphic labs in about 2021."
+  },
+  {
+   "start": 228.3,
+   "end": 230.3,
+   "text": "That's amazing. Yeah."
+  },
+  {
+   "start": 230.3,
+   "end": 233.02,
+   "text": "Your background really started off more on the deep learning side and modeling side."
+  },
+  {
+   "start": 233.02,
+   "end": 236.9,
+   "text": "And I believe you sold the company to DeepMind and was it 2014?"
+  },
+  {
+   "start": 236.9,
+   "end": 238.9,
+   "text": "Yeah, that's right. Quite early."
+  },
+  {
+   "start": 238.9,
+   "end": 243.26,
+   "text": "I mean, you were at the stuff before people realized how important it was or many people realized how important it was."
+  },
+  {
+   "start": 243.26,
+   "end": 246.1,
+   "text": "Tell me a little bit more about sort of the journey you took, how you got there."
+  },
+  {
+   "start": 246.1,
+   "end": 248.1,
+   "text": "Yeah, I've got you. What got you into it at the beginning with?"
+  },
+  {
+   "start": 248.1,
+   "end": 257.46,
+   "text": "Yeah, I mean, I come from an engineering background, ended up almost by accident doing a PhD in computer vision."
+  },
+  {
+   "start": 257.46,
+   "end": 259.94,
+   "text": "And this was actually just at the turning point."
+  },
+  {
+   "start": 259.94,
+   "end": 263.66,
+   "text": "I think I started my PhD pre-AlexNet."
+  },
+  {
+   "start": 263.66,
+   "end": 265.66,
+   "text": "Because AlexNet was 2012?"
+  },
+  {
+   "start": 265.66,
+   "end": 268.9,
+   "text": "Yeah, exactly. And then I saw that emerge."
+  },
+  {
+   "start": 268.9,
+   "end": 270.74,
+   "text": "I was like, wow, this is awesome."
+  },
+  {
+   "start": 270.74,
+   "end": 278.42,
+   "text": "I remember speaking to Jan LeCoon about convolutional neural confidence."
+  },
+  {
+   "start": 278.42,
+   "end": 286.26,
+   "text": "And I was like, we need to translate this into the core computer vision space that we were working on in Oxford."
+  },
+  {
+   "start": 286.26,
+   "end": 288.22,
+   "text": "And yes, ended up developing all of these methods."
+  },
+  {
+   "start": 288.22,
+   "end": 296.78,
+   "text": "We ended up having the image network of 2014, best object recognition, text detection, all of this sort of stuff."
+  },
+  {
+   "start": 296.78,
+   "end": 306.58,
+   "text": "And I had built a company in this space computer vision as a service and trying to raise money at that point in time, you know, Demis and DeepMind had just sold to Google."
+  },
+  {
+   "start": 306.58,
+   "end": 312.62,
+   "text": "So trying to raise money very quickly ended up just speaking to Demis and Sarbus asking for angel investment."
+  },
+  {
+   "start": 312.62,
+   "end": 316.42,
+   "text": "And he was like, well, why don't you just come to DeepMind to solve AGI?"
+  },
+  {
+   "start": 316.42,
+   "end": 322.74,
+   "text": "Yeah. But so I began the journey into DeepMind and everything there."
+  },
+  {
+   "start": 322.74,
+   "end": 335.38,
+   "text": "Yeah, amazing. And your focus now is basically a vertically integrated company that's doing everything for models, the biology, and the ideas to find drugs that can help people with different aspects of human health."
+  },
+  {
+   "start": 335.38,
+   "end": 345.38,
+   "text": "And so if you look at the pharma industry, one of the things that I think is really striking, like I've graph this out in the past where if you look at the number of new drug approvals per year, it's roughly flat."
+  },
+  {
+   "start": 345.38,
+   "end": 347.14,
+   "text": "But that's despite an explosion in knowledge."
+  },
+  {
+   "start": 347.14,
+   "end": 350.26,
+   "text": "So all these scientific papers have sort of expaneted in terms of the number of papers."
+  },
+  {
+   "start": 350.26,
+   "end": 354.26,
+   "text": "You know, the number of things have gone up 10, 20 extra in that period."
+  },
+  {
+   "start": 354.26,
+   "end": 357.18,
+   "text": "The number of new modalities, the type of new drugs that you can do has gone up."
+  },
+  {
+   "start": 357.18,
+   "end": 363.1,
+   "text": "So there's antibody-based drugs, there's small molecules, there's proteins, there's peptides, there's all these new ways you can treat drugs."
+  },
+  {
+   "start": 363.1,
+   "end": 364.5,
+   "text": "The price has gone way up, right?"
+  },
+  {
+   "start": 364.5,
+   "end": 372.3,
+   "text": "It went from 100, if you $100 million per drug to 1.5 billion, it went from eight or nine years to 15 years."
+  },
+  {
+   "start": 372.3,
+   "end": 374.46,
+   "text": "So every metric has gotten worse."
+  },
+  {
+   "start": 374.46,
+   "end": 380.1,
+   "text": "All the number of things have gotten flat, the knowledge base has exploded, the number of types of molecules that you can do has gone up."
+  },
+  {
+   "start": 380.1,
+   "end": 384.1,
+   "text": "Why has that? Why has it been so static despite all that progress in other ways?"
+  },
+  {
+   "start": 384.1,
+   "end": 393.86,
+   "text": "Yeah, it's crazy to see just how it keeps getting harder and harder to make new medicines more and more expensive, longer and longer."
+  },
+  {
+   "start": 393.86,
+   "end": 397.86,
+   "text": "And you know, I think there's probably a number of reasons behind this."
+  },
+  {
+   "start": 397.86,
+   "end": 413.7,
+   "text": "The thing that I really think quite a lot about is that the way that we actually make medicines in general in industry and as a species, forever has been a very, very empirical process."
+  },
+  {
+   "start": 413.7,
+   "end": 423.5,
+   "text": "At the very beginning, it was, and this was a long time ago, like 100 years ago, the medicines that we came up with, they came about by chance."
+  },
+  {
+   "start": 423.5,
+   "end": 431.1,
+   "text": "It just happened to stumble upon something that people realized had some physiological effects and people adopted it."
+  },
+  {
+   "start": 431.1,
+   "end": 434.26,
+   "text": "Things got a bit more sophisticated. It's a bit more empirical trial and error."
+  },
+  {
+   "start": 434.26,
+   "end": 436.46,
+   "text": "Yeah, a lot of medicines, we just guessed, right?"
+  },
+  {
+   "start": 436.46,
+   "end": 437.86,
+   "text": "Like aspirin, I think, for a long time."
+  },
+  {
+   "start": 437.86,
+   "end": 439.86,
+   "text": "We had no idea how it worked. Exactly."
+  },
+  {
+   "start": 439.86,
+   "end": 443.02,
+   "text": "aspirin, we didn't know how it worked, how it's seen to know how it worked."
+  },
+  {
+   "start": 443.02,
+   "end": 457.94,
+   "text": "And the way we've been making medicines and still, like how the large part of the industry makes medicines is this very empirically driven process, empirical as in you need to know, you have a hypothesis on how a disease might work."
+  },
+  {
+   "start": 457.94,
+   "end": 464.62,
+   "text": "You have a hypothesis on what a good molecule design could be, but you have to make it and test it in the real world and do this very iteratively."
+  },
+  {
+   "start": 464.62,
+   "end": 468.9,
+   "text": "That's slow. It's really, really difficult to get signal out of that."
+  },
+  {
+   "start": 468.9,
+   "end": 472.42,
+   "text": "And the space biology is really, really big and complex."
+  },
+  {
+   "start": 472.42,
+   "end": 478.38,
+   "text": "These are like big, the cell is a big complex chaotic system, super high dimensional."
+  },
+  {
+   "start": 478.38,
+   "end": 489.22,
+   "text": "And then molecule design, whether it's small molecules, antibodies, peptides, they're really again, really high dimensional objects, combinatorally large design problems."
+  },
+  {
+   "start": 489.22,
+   "end": 498.02,
+   "text": "And the only tools we've got available to us is basically trial and error screening processes."
+  },
+  {
+   "start": 498.02,
+   "end": 507.98,
+   "text": "And so that limits, to me, the complexity of solution that you can find in a finite period of time or a finite amount of money that you spend on that empirical work."
+  },
+  {
+   "start": 507.98,
+   "end": 520.7,
+   "text": "And so I think what you've seen over time is the low hanging fruit of medicines that can be found with our empirical process of designing medicines are being found."
+  },
+  {
+   "start": 520.7,
+   "end": 528.58,
+   "text": "We're finding the low hanging fruit, but then it's getting harder and harder to ratchet up the complexity and find things that are out of reach for this empirical process."
+  },
+  {
+   "start": 528.58,
+   "end": 536.18,
+   "text": "That's interesting. But don't you think, so if I look at any other industry, often what happens is the age of the industry impacts the rate of change in it."
+  },
+  {
+   "start": 536.18,
+   "end": 541.94,
+   "text": "In other words, the older the industry, the slower it moves, things become more bureaucratic, there's more regulatory capture, etc."
+  },
+  {
+   "start": 541.94,
+   "end": 548.94,
+   "text": "I think the last time there was a biopharmac company that was worth over $50 billion besides Moderna."
+  },
+  {
+   "start": 548.94,
+   "end": 555.3,
+   "text": "And I think Moderna was almost an accident in COVID was the 1980s, I think, with Regeneron."
+  },
+  {
+   "start": 555.3,
+   "end": 562.66,
+   "text": "And so it's been almost 40 years since we've had a new tens of billions of dollar biotech built."
+  },
+  {
+   "start": 562.66,
+   "end": 564.46,
+   "text": "Regeneron, vertex, you know."
+  },
+  {
+   "start": 564.46,
+   "end": 566.46,
+   "text": "Amgine was that era too?"
+  },
+  {
+   "start": 566.46,
+   "end": 568.3,
+   "text": "Is that really 80s?"
+  },
+  {
+   "start": 568.3,
+   "end": 575.7,
+   "text": "And so how much do you think is just like regulatory issues or bureaucratic organizations or just like that natural aging?"
+  },
+  {
+   "start": 575.7,
+   "end": 579.42,
+   "text": "I think that happens everywhere. It was often the total Tesla that was, you know."
+  },
+  {
+   "start": 579.42,
+   "end": 582.74,
+   "text": "Yeah, we talked about maybe the science side of it."
+  },
+  {
+   "start": 582.74,
+   "end": 589.62,
+   "text": "I think there's a big cultural aspect of just how can you like keep innovating as an industry?"
+  },
+  {
+   "start": 589.62,
+   "end": 592.54,
+   "text": "How can you keep moving really, really fast?"
+  },
+  {
+   "start": 592.54,
+   "end": 605.42,
+   "text": "And I think as well, and this is related to the sort of like science and technical parties, what are the mechanisms that actually give you economies of scale on the innovation side, on the research and development side?"
+  }
+ ]
+}

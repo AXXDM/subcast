@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-shared-article"
+description = "Enables the shared_article command without any pre-configured scope."
+commands.allow = ["shared_article"]
+
+[[permission]]
+identifier = "deny-shared-article"
+description = "Denies the shared_article command without any pre-configured scope."
+commands.deny = ["shared_article"]

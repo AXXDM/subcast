@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dub-test"
+description = "Enables the dub_test command without any pre-configured scope."
+commands.allow = ["dub_test"]
+
+[[permission]]
+identifier = "deny-dub-test"
+description = "Denies the dub_test command without any pre-configured scope."
+commands.deny = ["dub_test"]

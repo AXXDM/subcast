@@ -99,9 +99,9 @@ pub fn set_overrides(v: &Value) {
 pub async fn fill(source: &str, show_name: &str, eps: &mut [Episode]) -> bool {
     if is_audio_only(source) { return true; }
     if !eps.iter().any(|e| e.video_id.is_none()) { return false; }
-    // Bounded: a slow YouTube never holds up the show's page for long.
-    let Ok(Some(channel)) = tokio::time::timeout(Duration::from_secs(20), channel_for(source, show_name, eps)).await else { return false };
-    let Ok(vids) = tokio::time::timeout(Duration::from_secs(15), channel_videos(&channel)).await else { return false };
+    // Bounded: a slow YouTube never holds up the show's page (or refresh_all's per-show budget) for long.
+    let Ok(Some(channel)) = tokio::time::timeout(Duration::from_secs(10), channel_for(source, show_name, eps)).await else { return false };
+    let Ok(vids) = tokio::time::timeout(Duration::from_secs(10), channel_videos(&channel)).await else { return false };
     if vids.is_empty() { return false; }
 
     let mut used: std::collections::HashSet<String> = eps.iter().filter_map(|e| e.video_id.clone()).collect();
@@ -128,7 +128,9 @@ pub async fn fill(source: &str, show_name: &str, eps: &mut [Episode]) -> bool {
             probe_ids.push(vids[j].id.clone());
         }
     }
-    let wide = check_widescreen_batch(&probe_ids).await;
+    let wide = tokio::time::timeout(Duration::from_secs(8), check_widescreen_batch(&probe_ids))
+        .await
+        .unwrap_or_default();
 
     let mut assigned: std::collections::HashSet<String> = eps.iter().filter_map(|e| e.video_id.clone()).collect();
     let resolved = resolve_real_videos(eps, &vids, &matched, &matched_vid_indices, &wide, &mut assigned);

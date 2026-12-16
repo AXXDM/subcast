@@ -1,11 +1,15 @@
 // 设置 › 学英语: one switch, and the details only once it is on.
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useStore } from "../store";
-import { t } from "../lib/i18n";
+import { api, type ShadowStatus } from "../lib/api";
+import { t, tr } from "../lib/i18n";
 import { LEVELS, loadDict, useDict } from "../lib/dict";
+import { normalizeShadowPauseSec } from "../lib/shadowing";
 import { useWords } from "../lib/words";
 import { exportWords } from "./Learn";
+import { Seg } from "./ReadingSettings";
+import { ShadowPausePicker } from "./Shadowing";
 import { ask } from "../lib/confirm";
 import type { LearnLevel } from "../lib/settings";
 
@@ -16,7 +20,23 @@ export function LearnSettings() {
   const count = useWords((w) => Object.keys(w.words).length);
   const known = useWords((w) => Object.keys(w.known).length);
   const dictFailed = useDict((d) => d.failed);
+  const [shadowStatus, setShadowStatus] = useState<ShadowStatus | null>(null);
   useEffect(() => { void useWords.getState().load(); if (s.learnOn) void loadDict(); }, [s.learnOn]);
+  useEffect(() => {
+    if (!s.learnOn) return;
+    let alive = true;
+    const loadStatus = async () => {
+      try {
+        const st = await api.shadowStatus(s.asrModel);
+        if (alive) setShadowStatus(st);
+      } catch {
+        const ok = await api.shadowReady(s.asrModel).catch(() => false);
+        if (alive) setShadowStatus({ kind: ok ? "local" : "none", id: null, name: null });
+      }
+    };
+    void loadStatus();
+    return () => { alive = false; };
+  }, [s.learnOn, s.asrModel, s.asrEngine]);
 
   const exportAs = (kind: "anki" | "csv") => exportWords(kind, Object.values(useWords.getState().words).sort((x, y) => y.added - x.added));
 
@@ -53,6 +73,38 @@ export function LearnSettings() {
             <div className="ls-row">
               <label className="check"><input type="checkbox" checked={s.learnAi} onChange={(e) => void save({ learnAi: e.target.checked })} /> {t("用 AI 解释「在这句里」的意思")}</label>
               <button className="link-btn small" onClick={() => useStore.getState().openSettings("ai")}>{t("用「AI」页的默认模型")}</button>
+            </div>
+          </div>
+        </section>
+        <section className="setup-block">
+          <p className="setup-title">{t("跟读练习")}</p>
+          <div className="ls-group">
+            <div className="ls-row sg-row">
+              <div className="sg-text">
+                <p className="sg-title">{t("跟读模式")}</p>
+                <p className="muted small sg-sub">{t("打分模式不设自动倒计时，每句可反复练习；定时模式会在每句后自动倒计时继续。")}</p>
+              </div>
+              <Seg value={s.shadowScore !== false ? "score" : "timed"} options={[["score", t("打分")], ["timed", t("定时")]]} onChange={(v) => void save({ shadowScore: v === "score" })} />
+            </div>
+            <div className="ls-row sg-row">
+              <div className="sg-text">
+                <p className="sg-title">{t("跟读打分模型")}</p>
+                <p className="muted small sg-sub">
+                  {shadowStatus?.kind === "local"
+                    ? t("本机语音模型已就绪，开启跟读即可实时打分。")
+                    : shadowStatus?.kind === "cloud"
+                      ? t("已接入 {name} 语音识别，开启跟读即可自动打分。", { name: tr(shadowStatus.name || shadowStatus.id || "") })
+                      : t("下载本机语音模型，或配置 DeepSeek 等云端 API Key 后，跟读时即可自动识别并打分。")}
+                </p>
+              </div>
+              <button type="button" className="link-btn small" onClick={() => useStore.getState().openSettings("asr")}>{shadowStatus && shadowStatus.kind !== "none" ? t("管理识别引擎") : t("前往 设置 › 语音识别")}</button>
+            </div>
+            <div className="ls-row sg-row ls-pause-row">
+              <div className="sg-text">
+                <p className="sg-title">{t("定时停顿时长")}</p>
+                <p className="muted small sg-sub">{t("仅在「定时」模式生效；智能模式按原句时长留出约 1.8 倍开口时间（最少 5 秒）。")}</p>
+              </div>
+              <ShadowPausePicker value={normalizeShadowPauseSec(s.shadowPauseSec)} onChange={(v) => void save({ shadowPauseSec: v })} />
             </div>
           </div>
         </section>

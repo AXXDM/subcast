@@ -41,20 +41,37 @@ export function splitSentences(text: string): [number, number][] {
 }
 
 /** Blocks whose text is read; a block holding another of these is left to its children. */
-const BLOCKS = "p, h2, h3, h4, li, blockquote, figcaption";
+/** Blocks whose text is read; a block holding another of these is left to its children. */
+const BLOCKS = "h1, p, h2, h3, h4, li, blockquote, figcaption";
 
-/** Wraps every sentence of the article's readable blocks in `<span class="ra-s" data-s="N">` (a sentence that
- *  crosses a link or bold text gets several spans with the same N). Timestamp markers ([data-t]) are skipped.
- *  Returns the new HTML and the sentences' text, index = N. */
-export function markSentences(html: string): { html: string; sentences: string[] } {
-  const doc = new DOMParser().parseFromString(`<div>${html}</div>`, "text/html");
-  const root = doc.body.firstElementChild!;
+/** Wraps every sentence of readable blocks inside `root` in `<span class="ra-s" data-s="N">` (a sentence
+ *  that crosses a link or bold text gets several spans with the same N). Interactive / chrome elements
+ *  (`button`, `[data-t]`, `.stamp`, `.stamp-range`, `code`, `pre`, `.ed-masthead`, `.aw-live-foot`) are skipped.
+ *  Safe to call repeatedly (e.g. React StrictMode): returns already-marked sentences without double-wrapping. */
+export function markElementSentences(root: Element): string[] {
+  const existing = root.querySelectorAll<HTMLElement>(".ra-s[data-s]");
+  if (existing.length > 0) {
+    const grouped: string[] = [];
+    for (const span of Array.from(existing)) {
+      const idx = Number(span.dataset.s);
+      if (!Number.isFinite(idx)) continue;
+      grouped[idx] = `${grouped[idx] ?? ""}${span.textContent ?? ""}`;
+    }
+    return grouped.map((s) => s ?? "");
+  }
+
+  const doc = root.ownerDocument ?? document;
   const sentences: string[] = [];
   const blocks = Array.from(root.querySelectorAll(BLOCKS)).filter((b) => !b.querySelector(BLOCKS));
   for (const block of blocks) {
+    if (block.closest(".ed-masthead, .aw-live-foot")) continue;
     const nodes: Text[] = [];
     const walker = doc.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
-      acceptNode: (n) => (n.parentElement?.closest("[data-t], code, pre") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+      acceptNode: (n) => (
+        n.parentElement?.closest("[data-t], button, .stamp, .stamp-range, code, pre, .ed-masthead, .aw-live-foot")
+          ? NodeFilter.FILTER_REJECT
+          : NodeFilter.FILTER_ACCEPT
+      ),
     });
     for (let n = walker.nextNode(); n; n = walker.nextNode()) nodes.push(n as Text);
     const text = nodes.map((n) => n.data).join("");
@@ -84,6 +101,14 @@ export function markSentences(html: string): { html: string; sentences: string[]
       node.replaceWith(...parts);
     }
   }
+  return sentences;
+}
+
+/** Wraps every sentence of the article's readable blocks in `<span class="ra-s" data-s="N">`. */
+export function markSentences(html: string): { html: string; sentences: string[] } {
+  const doc = new DOMParser().parseFromString(`<div>${html}</div>`, "text/html");
+  const root = doc.body.firstElementChild!;
+  const sentences = markElementSentences(root);
   return { html: root.innerHTML, sentences };
 }
 

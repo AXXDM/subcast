@@ -40,6 +40,8 @@ export function setLang(setting: LangSetting | undefined) {
 }
 
 export const lang = () => current;
+/** Target Chinese variant for subtitles and translations: Traditional Chinese when the UI is zh-TW, else Simplified. */
+export const targetZh = (): "zh-CN" | "zh-TW" => (current === "zh-TW" ? "zh-TW" : "zh-CN");
 /** Chinese interfaces get machine-translated titles and notes; others show the originals. */
 export const isChineseUi = () => current === "zh-CN" || current === "zh-TW";
 

@@ -1,6 +1,6 @@
 [package]
 name = "subcast"
-version = "0.3.10"
+version = "0.3.28"
 license = "AGPL-3.0-only"
 description = "SubCast · 声渡 — overseas podcasts and YouTube with bilingual subtitles and AI Q&A"
 authors = ["Qiaomu"]
@@ -39,6 +39,21 @@ uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-updater = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-core-foundation = "0.3.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSURL", "NSDictionary", "NSError", "NSObject", "NSGeometry", "NSThread", "NSValue"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSGraphics", "NSWindow", "NSView", "NSResponder", "NSPrintInfo", "NSPrintOperation", "objc2-core-foundation"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKWebpagePreferences", "WKWebsiteDataStore", "WKNavigation", "WKNavigationDelegate", "objc2-app-kit", "objc2-core-foundation"] }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
+
+[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies]
+webkit2gtk = { version = "2", features = ["v2_40"] }
+gtk = { version = "0.18", features = ["v3_24"] }
 
 [target.'cfg(unix)'.dependencies]
 # The login shell, for the PATH new terminals use (clipath.rs).

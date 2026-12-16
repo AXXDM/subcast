@@ -335,13 +335,13 @@ function Ears({ weeks }: { weeks: { label: string; total: number; plain: number 
 /** Optional: the listener's model reads a short summary and writes a portrait. Cached per range until asked again. */
 function Portrait({ rows, range, rangeName }: { rows: ListenRow[]; range: Range; rangeName: string }) {
   const settings = useStore((s) => s.settings);
-  const provider = providerFor(settings, "chat");
+  const provider = providerFor(settings, "default");
   const [text, setText] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [ready, setReady] = useState<boolean | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-  useEffect(() => { void llmReady("chat").then(setReady); }, [settings.chatProvider, settings.chatModel, settings.providers]);
+  useEffect(() => { void llmReady("default").then(setReady); }, [settings.defaultProvider, settings.defaultModel, settings.chatProvider, settings.chatModel, settings.providers]);
   useEffect(() => {
     abortRef.current?.abort();
     abortRef.current = null;

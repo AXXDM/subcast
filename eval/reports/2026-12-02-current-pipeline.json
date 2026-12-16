@@ -1,0 +1,296 @@
+{
+ "label": "current-pipeline",
+ "date": "2026-12-02",
+ "node": "v24.21.0",
+ "translate": null,
+ "judge": null,
+ "fixtures": [
+  {
+   "id": "asrcloud-nopriors-robinhood",
+   "kind": "asr",
+   "source": "cloud",
+   "cues": 85,
+   "engine": "llm",
+   "segmentation": {
+    "cues": 85,
+    "coveragePct": 100,
+    "missingTokens": 0,
+    "duplicatedTokens": 0,
+    "words": {
+     "avg": 18.55,
+     "p95": 40,
+     "max": 51
+    },
+    "seconds": {
+     "avg": 6.46,
+     "p95": 14.62,
+     "max": 21.27
+    },
+    "under1s": 0,
+    "overSilence1s": null,
+    "overlaps": 0
+   },
+   "translation": {
+    "translated": 85,
+    "translatedPct": 100,
+    "halfSentencePct": 0,
+    "zhChars": {
+     "avg": 29.61,
+     "p95": 61,
+     "max": 91
+    },
+    "over16Pct": 81.2,
+    "over32Pct": 35.3,
+    "over9cpsPct": 2.4,
+    "terms": {
+     "checked": 4,
+     "consistentPct": 75,
+     "inconsistent": [
+      "Agentic Trading→智能体交易 (1/2)"
+     ]
+    }
+   },
+   "chrF": null,
+   "run": null,
+   "mqm": null
+  },
+  {
+   "id": "asrwhisper-nopriors-isomorphic",
+   "kind": "asr",
+   "source": "whisper",
+   "cues": 106,
+   "engine": "google",
+   "segmentation": {
+    "cues": 106,
+    "coveragePct": 100,
+    "missingTokens": 0,
+    "duplicatedTokens": 0,
+    "words": {
+     "avg": 17.58,
+     "p95": 39,
+     "max": 45
+    },
+    "seconds": {
+     "avg": 5.71,
+     "p95": 12.88,
+     "max": 15.84
+    },
+    "under1s": 0,
+    "overSilence1s": null,
+    "overlaps": 0
+   },
+   "translation": {
+    "translated": 106,
+    "translatedPct": 100,
+    "halfSentencePct": 0,
+    "zhChars": {
+     "avg": 30.89,
+     "p95": 63,
+     "max": 103
+    },
+    "over16Pct": 84,
+    "over32Pct": 37.7,
+    "over9cpsPct": 8.5,
+    "terms": {
+     "checked": 0,
+     "consistentPct": null,
+     "inconsistent": []
+    }
+   },
+   "chrF": null,
+   "run": null,
+   "mqm": null
+  },
+  {
+   "id": "ytauto-dwarkesh-liar",
+   "kind": "youtube-auto",
+   "source": "youtube-auto",
+   "cues": 68,
+   "engine": "llm",
+   "segmentation": {
+    "cues": 68,
+    "coveragePct": 100,
+    "missingTokens": 0,
+    "duplicatedTokens": 0,
+    "words": {
+     "avg": 28.4,
+     "p95": 37,
+     "max": 38
+    },
+    "seconds": {
+     "avg": 8.86,
+     "p95": 10.1,
+     "max": 10.3
+    },
+    "under1s": 0,
+    "overSilence1s": null,
+    "overlaps": 0
+   },
+   "translation": {
+    "translated": 68,
+    "translatedPct": 100,
+    "halfSentencePct": 89.7,
+    "zhChars": {
+     "avg": 51.21,
+     "p95": 65,
+     "max": 77
+    },
+    "over16Pct": 100,
+    "over32Pct": 100,
+    "over9cpsPct": 0,
+    "terms": {
+     "checked": 13,
+     "consistentPct": 100,
+     "inconsistent": []
+    }
+   },
+   "chrF": null,
+   "run": null,
+   "mqm": null
+  },
+  {
+   "id": "ytauto-dwarkesh-rsi",
+   "kind": "youtube-auto",
+   "source": "youtube-auto",
+   "cues": 70,
+   "engine": "llm",
+   "segmentation": {
+    "cues": 70,
+    "coveragePct": 100,
+    "missingTokens": 0,
+    "duplicatedTokens": 0,
+    "words": {
+     "avg": 27.46,
+     "p95": 38,
+     "max": 43
+    },
+    "seconds": {
+     "avg": 8.68,
+     "p95": 10.3,
+     "max": 10.8
+    },
+    "under1s": 0,
+    "overSilence1s": null,
+    "overlaps": 0
+   },
+   "translation": {
+    "translated": 70,
+    "translatedPct": 100,
+    "halfSentencePct": 91.4,
+    "zhChars": {
+     "avg": 49.04,
+     "p95": 66,
+     "max": 77
+    },
+    "over16Pct": 100,
+    "over32Pct": 97.1,
+    "over9cpsPct": 0,
+    "terms": {
+     "checked": 5,
+     "consistentPct": 60,
+     "inconsistent": [
+      "AGI→通用人工智能 (1/2)",
+      "verifiable proxies→可验证代理指标 (3/4)"
+     ]
+    }
+   },
+   "chrF": null,
+   "run": null,
+   "mqm": null
+  },
+  {
+   "id": "ytmanual-dwarkesh-christiano",
+   "kind": "youtube",
+   "source": "youtube",
+   "cues": 67,
+   "engine": "llm",
+   "segmentation": {
+    "cues": 67,
+    "coveragePct": 100,
+    "missingTokens": 0,
+    "duplicatedTokens": 0,
+    "words": {
+     "avg": 28.88,
+     "p95": 67,
+     "max": 71
+    },
+    "seconds": {
+     "avg": 8.68,
+     "p95": 21.04,
+     "max": 22.32
+    },
+    "under1s": 0,
+    "overSilence1s": null,
+    "overlaps": 0
+   },
+   "translation": {
+    "translated": 67,
+    "translatedPct": 100,
+    "halfSentencePct": 9,
+    "zhChars": {
+     "avg": 51.3,
+     "p95": 115,
+     "max": 129
+    },
+    "over16Pct": 97,
+    "over32Pct": 52.2,
+    "over9cpsPct": 7.5,
+    "terms": {
+     "checked": 5,
+     "consistentPct": 100,
+     "inconsistent": []
+    }
+   },
+   "chrF": null,
+   "run": null,
+   "mqm": null
+  },
+  {
+   "id": "ytmanual-thompson-kaifulee",
+   "kind": "youtube",
+   "source": "youtube",
+   "cues": 69,
+   "engine": "llm",
+   "segmentation": {
+    "cues": 69,
+    "coveragePct": 100,
+    "missingTokens": 0,
+    "duplicatedTokens": 0,
+    "words": {
+     "avg": 25.06,
+     "p95": 54,
+     "max": 61
+    },
+    "seconds": {
+     "avg": 8.35,
+     "p95": 20.42,
+     "max": 24.02
+    },
+    "under1s": 0,
+    "overSilence1s": null,
+    "overlaps": 0
+   },
+   "translation": {
+    "translated": 69,
+    "translatedPct": 100,
+    "halfSentencePct": 1.4,
+    "zhChars": {
+     "avg": 44.14,
+     "p95": 97,
+     "max": 112
+    },
+    "over16Pct": 88.4,
+    "over32Pct": 62.3,
+    "over9cpsPct": 4.3,
+    "terms": {
+     "checked": 4,
+     "consistentPct": 100,
+     "inconsistent": []
+    }
+   },
+   "chrF": null,
+   "run": null,
+   "mqm": null
+  }
+ ]
+}
