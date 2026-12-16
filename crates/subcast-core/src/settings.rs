@@ -55,7 +55,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset { id: "opencode-go", name: "OpenCode Go", group: "relay", protocol: "openai", base_url: "https://opencode.ai/zen/go/v1", model: "deepseek-v4.1-flash", needs_key: true, models: &["deepseek-v4.1-flash", "glm-5.3-flash", "kimi-k3", "longcat-2.0", "mimo-v2.6-flash"] },
     ProviderPreset { id: "anthropic", name: "Claude（Anthropic）", group: "provider", protocol: "anthropic", base_url: "https://api.anthropic.com", model: "claude-opus-5-5", needs_key: true, models: &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"] },
     ProviderPreset { id: "openai", name: "OpenAI", group: "provider", protocol: "openai", base_url: "https://api.openai.com/v1", model: "gpt-5.6-luna", needs_key: true, models: &["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"] },
-    ProviderPreset { id: "google-gemini", name: "Google Gemini", group: "provider", protocol: "openai", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3.5-flash", needs_key: true, models: &["gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview"] },
+    ProviderPreset { id: "google-gemini", name: "Google Gemini", group: "provider", protocol: "openai", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-4-hydrogen", needs_key: true, models: &["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"] },
     ProviderPreset { id: "moonshot", name: "Kimi（月之暗面）", group: "provider", protocol: "openai", base_url: "https://api.moonshot.cn/v1", model: "kimi-k3", needs_key: true, models: &["kimi-k3", "kimi-k2.6"] },
     ProviderPreset { id: "zhipu", name: "智谱 GLM", group: "provider", protocol: "openai", base_url: "https://open.bigmodel.cn/api/paas/v4", model: "", needs_key: true, models: &[] },
     ProviderPreset { id: "qwen-cn", name: "通义千问（百炼）", group: "provider", protocol: "openai", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "", needs_key: true, models: &[] },
@@ -164,6 +164,7 @@ pub fn defaults_json() -> Value {
         ("guideModel", "".into()),
         ("chaptersModel", "".into()),
         ("translateModel", "".into()),
+        ("cliMaxConcurrency", 3.into()),
         ("aiConfigUpdatedAt", 0.into()),
         ("chatPrompt", "".into()),
         ("chatPromptOn", true.into()),
@@ -287,6 +288,17 @@ pub fn parse_cli_value(raw: &str) -> Value {
     Value::String(raw.to_string())
 }
 
+pub fn normalize_model_id(provider_id: &str, base_url: &str, model: &str) -> String {
+    let trimmed = model.trim();
+    let is_gemini = provider_id == "google-gemini"
+        || base_url.to_ascii_lowercase().contains("generativelanguage.googleapis.com");
+    if is_gemini {
+        trimmed.strip_prefix("models/").unwrap_or(trimmed).to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ResolvedProvider {
     pub provider: llm::Provider,
@@ -318,13 +330,13 @@ fn resolve_id_from_settings(s: &Value, id: &str, model_override: Option<&str>) -
     }
     let p = &s["providers"][id];
     if p.is_object() {
-        let model = model_override
-            .filter(|m| !m.is_empty())
-            .or_else(|| p["model"].as_str().filter(|m| !m.is_empty()))
-            .unwrap_or("")
-            .to_string();
         let protocol = p["protocol"].as_str().unwrap_or("openai").to_string();
         let base_url = p["baseUrl"].as_str().unwrap_or("").to_string();
+        let raw_model = model_override
+            .filter(|m| !m.is_empty())
+            .or_else(|| p["model"].as_str().filter(|m| !m.is_empty()))
+            .unwrap_or("");
+        let model = normalize_model_id(id, &base_url, raw_model);
         let group = p["group"].as_str().unwrap_or("provider").to_string();
         let needs_key = p["needsKey"].as_bool().unwrap_or(group != "local");
         if protocol == "cli" || !base_url.is_empty() || !model.is_empty() {
@@ -336,12 +348,13 @@ fn resolve_id_from_settings(s: &Value, id: &str, model_override: Option<&str>) -
         }
     }
     if let Some(preset) = PROVIDER_PRESETS.iter().find(|x| x.id == id) {
+        let raw_model = model_override.filter(|m| !m.is_empty()).unwrap_or(preset.model);
         return Some(ResolvedProvider {
             provider: llm::Provider {
                 id: preset.id.into(),
                 protocol: preset.protocol.into(),
                 base_url: preset.base_url.into(),
-                model: model_override.filter(|m| !m.is_empty()).unwrap_or(preset.model).into(),
+                model: normalize_model_id(preset.id, preset.base_url, raw_model),
             },
             group: preset.group.into(),
             needs_key: preset.needs_key,
@@ -518,5 +531,16 @@ mod tests {
         set_path(&mut v, "providers.openai.model", Value::String("gpt-5".into())).unwrap();
         assert_eq!(get_path(&v, "providers.openai.model").unwrap(), &json!("gpt-5"));
         assert_eq!(get_path(&v, "customGuiFlag.nested").unwrap(), &json!(42));
+    }
+
+    #[test]
+    fn google_gemini_defaults_to_gemini_4_and_strips_models_prefix() {
+        let preset = PROVIDER_PRESETS.iter().find(|p| p.id == "google-gemini").unwrap();
+        assert_eq!(preset.model, "gemini-4-hydrogen");
+        assert_eq!(preset.models, &["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"]);
+        assert_eq!(normalize_model_id("google-gemini", preset.base_url, "models/gemini-4-neon"), "gemini-4-neon");
+        assert_eq!(normalize_model_id("openrouter", "https://openrouter.ai/api/v1", "models/foo"), "models/foo");
+        let defs = defaults_json();
+        assert_eq!(defs["cliMaxConcurrency"], 3);
     }
 }

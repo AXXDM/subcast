@@ -450,7 +450,8 @@ pub async fn chat_with_thinking(
                         .iter()
                         .map(|m| json!({"role": m.role, "content": m.content})),
                 );
-                let mut body = json!({ "model": p.model, "messages": msgs, "stream": true });
+                let effective_model = crate::settings::normalize_model_id(&p.id, &p.base_url, &p.model);
+                let mut body = json!({ "model": effective_model, "messages": msgs, "stream": true });
                 if stream_usage {
                     body["stream_options"] = json!({ "include_usage": true });
                 }

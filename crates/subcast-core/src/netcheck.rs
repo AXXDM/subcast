@@ -39,6 +39,7 @@ async fn reach(id: &'static str, url: &str) -> Check {
 
 /// Runs every check at once; about 10 s at most.
 pub async fn run(data: &Path) -> Vec<Check> {
+    net::refresh_system_proxy();
     let own = net::proxy();
     let used = net::effective_proxy();
     let proxy = Check {

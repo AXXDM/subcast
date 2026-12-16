@@ -15,6 +15,23 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.3.28",
+    date: "2026-12-14",
+    items: [
+      { kind: "fix", text: tk("修复 Windows 系统代理在分协议格式（如 http=...;https=...）或启动后开启/切换代理时 SubCast 静默直连导致无法访问 YouTube 的问题，并支持 SOCKS 远端 DNS 解析与动态刷新") },
+    ],
+  },
+  {
+    version: "0.3.27",
+    date: "2026-12-14",
+    items: [
+      { kind: "fix", text: tk("修复 Windows 启动与生词本预取时因残留残缺 ffmpeg 反复弹出缺失 DLL 系统错误框的问题，屏蔽子进程弹窗、自动校验跳过损坏副本并隔离 yt-dlp 路径") },
+      { kind: "new", text: tk("跟读打分支持 DeepSeek 等已配置的云端语音识别，未下载本机模型时自动使用已配好的云端 API Key，停顿后单次识别并显示加载状态") },
+      { kind: "new", text: tk("视频播放器新增双语字幕颜色自定义与实时样式预览浮层") },
+      { kind: "improve", text: tk("升级本机 CLI AI 进程池并发与 FIFO 排队回收机制，更新 Gemini 默认模型配置") },
+    ],
+  },
+  {
     version: "0.3.26",
     date: "2026-12-10",
     items: [

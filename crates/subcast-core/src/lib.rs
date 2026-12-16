@@ -74,3 +74,19 @@ pub mod youtube;
 
 pub use ctx::{CoreCtx, FnSink, NoopSink, ProgressEvent, ProgressSink};
 pub use model::*;
+
+/// Suppresses OS missing-DLL / critical error modal popups on Windows for this process and child processes.
+#[cfg(windows)]
+pub fn suppress_windows_error_dialogs() {
+    const MODE: u32 = 0x0001 | 0x0002 | 0x8000;
+    unsafe extern "system" {
+        fn SetErrorMode(uMode: u32) -> u32;
+    }
+    unsafe {
+        SetErrorMode(MODE);
+    }
+}
+
+/// No-op on non-Windows platforms.
+#[cfg(not(windows))]
+pub fn suppress_windows_error_dialogs() {}
